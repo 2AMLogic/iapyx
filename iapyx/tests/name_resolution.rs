@@ -17279,6 +17279,9 @@ fn an_undeclared_name_in_an_implicit_net_position_declares_a_net() {
     // nested or not; a selected one is not, nor is its slice size.
     for (left, nets, reported) in [
         ("{<<{x, y}}", &["x", "y"][..], &[][..]),
+        ("{>>{(x), y}}", &["x", "y"], &[]),
+        ("{>>{(x[0]), y}}", &["y"], &["`x` is not declared"]),
+        ("{>>{(~x), y}}", &["y"], &["`x` is not declared"]),
         ("{<<2{x, y}}", &["x", "y"], &[]),
         ("{<<{{x, y}, z}}", &["x", "y", "z"], &[]),
         ("{<<{{>>{x, y}}, z}}", &["x", "y", "z"], &[]),

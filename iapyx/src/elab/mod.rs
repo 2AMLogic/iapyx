@@ -51,7 +51,6 @@ use crate::design::{
     Sources, StmtId, SubroutineId, Type, TypeId,
 };
 use crate::directives::NetTypeHistory;
-use crate::typing::pattern_target::PatternTarget;
 use crate::typing::scope::{identifier_key, DelayCorner};
 use clocking::DefaultClaim;
 use hierarchical::{HierarchicalNames, References};
@@ -86,6 +85,16 @@ impl SourceFile {
         self.source
             .clone()
             .unwrap_or_else(|| SourceUnit::file(&self.name, self.parse.source().into()))
+    }
+
+    /// A write to a call result, even inside a concatenation, gives a parser
+    /// error at the start of the target without an error node. Planning and
+    /// lowering must both skip that target.
+    fn rejects_assignment_target(&self, target: &SyntaxNode) -> bool {
+        let start = target.text_range().start;
+        self.parse.diagnostics().iter().any(|diagnostic| {
+            diagnostic.severity == iapyx_syntax::Severity::Error && diagnostic.range.start == start
+        })
     }
 }
 
@@ -271,9 +280,9 @@ pub(crate) struct Elaborator<'a> {
     /// plain name (IEEE 1364-2005 §12.3.2), by definition and by the index
     /// of the port among the definition's ports.
     port_selects: HashMap<(DefId, usize), PortExpression>,
-    /// Self-determined values of nonliteral operands in instance-array connections.
-    /// The design keeps the original expression when a port takes it whole.
-    array_constants: HashMap<ExprId, i128>,
+    /// Nonliteral select operands and replication counts folded in their
+    /// original scope. A connection keeps its expression for later checks.
+    folded_operands: HashMap<ExprId, i128>,
     /// Self-determined types of array operands whose layout is not in the
     /// design: operators, system functions and selects beyond a single vector.
     array_types: HashMap<ExprId, crate::typing::DataType>,
@@ -435,7 +444,7 @@ fn lower(
         port_data: HashMap::new(),
         port_conflicts: std::collections::HashSet::new(),
         port_selects: HashMap::new(),
-        array_constants: HashMap::new(),
+        folded_operands: HashMap::new(),
         array_types: HashMap::new(),
         zero_replications: std::collections::HashSet::new(),
         replications_alone: Vec::new(),
@@ -1479,7 +1488,7 @@ impl Elaborator<'_> {
                         site.expect("gate instance"),
                         &scope.name,
                         kind,
-                        scope.element.clone(),
+                        scope.element.as_ref(),
                     );
                 }
                 return;
@@ -1514,7 +1523,7 @@ impl Elaborator<'_> {
                         def,
                         node,
                         instantiation,
-                        scope.element.clone(),
+                        scope.element.is_some(),
                     ),
                     _ => (Vec::new(), None),
                 };
@@ -1536,7 +1545,11 @@ impl Elaborator<'_> {
                     time_scale: None,
                     loc,
                 });
-                if parent.is_none() {
+                if let Some(parent) = parent {
+                    if self.design().def(def).kind == DefKind::Udp {
+                        self.bind_terminals(parent, instance, scope.element.as_ref());
+                    }
+                } else {
                     self.builder.add_root(instance);
                 }
                 let Some(module) = module else { return };
@@ -2234,37 +2247,6 @@ impl Elaborator<'_> {
         self.builder.add_type(Type::of(element))
     }
 
-    /// An assignment pattern written as the target of an assignment, bare
-    /// or after its type (IEEE 1800-2017 §10.9, Annex A.8.5): the pattern
-    /// deconstructs the value into its members, which the design does not
-    /// hold yet. It is reported where it stands, as a target, so that the
-    /// write is neither dropped nor read as a concatenation of bits or as
-    /// the call its type would be alone. `None` for a pattern that is read
-    /// for its value.
-    fn pattern_target(&mut self, ctx: Ctx, node: &SyntaxNode) -> Option<ExprId> {
-        let driven = ctx.implicit_nets == ImplicitNets::Target;
-        if !driven && !ctx.destination {
-            return None;
-        }
-        let pattern = PatternTarget::cast(node)?;
-        // A continuous assignment still declares its implicit nets (§6.10)
-        // even though the write itself cannot be lowered yet.
-        if driven {
-            for path in pattern.paths() {
-                if let Some(name) = expr::implicit_name(&path) {
-                    self.expression_object(ctx, name, self.loc(&path), true);
-                }
-            }
-        }
-        let loc = self.loc(node);
-        self.unsupported(
-            Section::SvExpressions,
-            loc,
-            "an assignment pattern as the target of an assignment",
-        );
-        Some(self.unread_expr(loc))
-    }
-
     /// The left-hand side of an assignment as an expression of the design.
     pub(crate) fn lower_destination(&mut self, ctx: Ctx, node: &SyntaxNode) -> ExprId {
         let ctx = Ctx {
@@ -2275,18 +2257,9 @@ impl Elaborator<'_> {
     }
 
     pub(crate) fn assignment_target(&mut self, ctx: Ctx, node: &SyntaxNode) -> ExprId {
-        // SystemVerilog diagnoses a write to a call result at the start
-        // of the target, including a call nested in a concatenation.
         let loc = self.loc(node);
         if ctx.implicit_nets == ImplicitNets::Target
-            && self.hierarchy.files[self.unit as usize]
-                .parse
-                .diagnostics()
-                .iter()
-                .any(|diagnostic| {
-                    diagnostic.severity == iapyx_syntax::Severity::Error
-                        && diagnostic.range.start == node.text_range().start
-                })
+            && self.hierarchy.files[self.unit as usize].rejects_assignment_target(node)
         {
             return self.unread_expr(loc);
         }

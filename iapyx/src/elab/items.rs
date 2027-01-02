@@ -9,14 +9,15 @@ use iapyx_syntax::SyntaxNode;
 
 use super::array::{self, whole};
 use super::expr::AssignmentKind;
+use super::hierarchical::Check;
 use super::plan::ArrayElement;
 use super::{Ctx, DefId, Elaborator, ImplicitNets, PortExpression};
 use crate::body_rules::{self, Body};
 use crate::connections::{match_connections, Matched, Reached, Refusal};
 use crate::design::{
     Assign, Charge, Code, Connection, Construct, DefKind, Delay, Diagnostic, Direction, Drive,
-    Expr, ExprId, ExprKind, GateKind, Instance, Loc, NetProps, ObjKind, ObjectId, Port, Process,
-    ProcessKind, Section, Select, StmtId, Strength, VectorKind,
+    Expr, ExprId, ExprKind, GateKind, Instance, InstanceId, Loc, NetProps, ObjKind, ObjectId, Port,
+    Process, ProcessKind, Section, Select, StmtId, Strength, VectorKind,
 };
 use crate::typing::scope::identifier_key;
 
@@ -249,22 +250,21 @@ impl Elaborator<'_> {
         });
     }
 
-    /// Lower connections in the instantiating scope. A primitive's terminals
-    /// are always scalar, so an array element can take its share here. A
-    /// module waits for its port declarations ([`Self::split_array_ports`]).
+    /// Lower connections in the instantiating scope. A primitive binds its
+    /// terminals once the instance exists. A module waits for its port
+    /// declarations ([`Self::split_array_ports`]).
     pub(super) fn instance_inputs(
         &mut self,
         ctx: Ctx,
         def: DefId,
         node: &SyntaxNode,
         instantiation: &ast::Instantiation,
-        element: Option<ArrayElement>,
+        array: bool,
     ) -> (Vec<Connection>, Option<Delay>) {
         let instance = ast::Instance::from_syntax(node.clone());
-        let connection = ctx.connection(element.is_some());
+        let connection = ctx.connection(array);
         if self.design().def(def).kind == DefKind::Udp {
             let terminals = self.primitive_terminals(connection, node, &instance, def);
-            let terminals = self.array_terminals(terminals, element, "primitive");
             (terminals, self.primitive_delay(ctx, instantiation))
         } else {
             (self.connections(connection, &instance, def), None)
@@ -826,7 +826,7 @@ impl Elaborator<'_> {
         node: &SyntaxNode,
         name: &str,
         kind: GateKind,
-        element: Option<ArrayElement>,
+        element: Option<&ArrayElement>,
     ) {
         let instance = ast::Instance::from_syntax(node.clone());
         let drive = self.drive_strength(inst.syntax());
@@ -867,7 +867,6 @@ impl Elaborator<'_> {
                 loc,
             });
         }
-        let terminals = self.array_terminals(terminals, element, "gate");
         let gate = self.builder.add_instance(Instance {
             def,
             name: name.to_owned(),
@@ -886,6 +885,7 @@ impl Elaborator<'_> {
             time_scale: None,
             loc,
         });
+        self.bind_terminals(ctx, gate, element);
         self.builder.add_process(Process {
             kind: ProcessKind::Gate {
                 instance: gate,
@@ -925,42 +925,76 @@ impl Elaborator<'_> {
         None
     }
 
-    /// Gates and user-defined primitives have one-bit terminals (IEEE
-    /// 1800 §28.3.6 and clause 29). Split only after binding by position
-    /// or name, leaving the other terminals connected on a width error.
-    fn array_terminals(
+    /// Bind after the instance has an ID so that a check waiting on a
+    /// hierarchical name can disconnect the same terminal once it resolves.
+    /// Only single instances read hierarchical names in connections.
+    pub(super) fn bind_terminals(
         &mut self,
-        mut terminals: Vec<Connection>,
-        element: Option<ArrayElement>,
-        kind: &str,
-    ) -> Vec<Connection> {
-        let Some(element) = element else {
-            return terminals;
+        ctx: Ctx,
+        instance: InstanceId,
+        element: Option<&ArrayElement>,
+    ) {
+        for index in 0..self.design().instance(instance).connections.len() {
+            let terminal = &self.design().instance(instance).connections[index];
+            if terminal.expr.is_some_and(|expr| self.awaits_type(expr)) {
+                self.check_later(ctx, Check::Terminal { instance, index });
+            } else {
+                self.check_terminal(instance, index, element);
+            }
+        }
+    }
+
+    /// Gates and user-defined primitives have one-bit terminals. Reject
+    /// unpacked arrays before splitting a packed value among the elements.
+    pub(super) fn check_terminal(
+        &mut self,
+        instance: InstanceId,
+        index: usize,
+        element: Option<&ArrayElement>,
+    ) {
+        let inst = self.design().instance(instance);
+        let terminal = &inst.connections[index];
+        let Some(actual) = terminal.expr else { return };
+        let loc = terminal.loc;
+        let def = self.design().def(inst.def);
+        let (kind, clause) = match def.kind {
+            DefKind::Gate(_) => ("gate", "IEEE 1800 §28.3.6"),
+            DefKind::Udp => ("primitive", "IEEE 1800 clause 29"),
+            _ => unreachable!("only gates and primitives have terminals"),
         };
-        for terminal in &mut terminals {
-            let Some(actual) = terminal.expr else {
-                continue;
-            };
-            terminal.expr = match self.array_share(actual, 1, &element, terminal.loc) {
-                array::Share::Whole => Some(actual),
+        if let Some(dims) = self.array_dims_of(actual) {
+            let name = &def.name;
+            let text = self.design().expr_text(actual);
+            self.error(
+                Code::Connection,
+                loc,
+                format!(
+                    "a terminal of the {kind} `{name}` takes a value with no unpacked \
+                     dimension, and `{text}` has `{dims}` ({clause})"
+                ),
+            );
+            self.builder.set_connection(instance, index, None);
+        } else if let Some(element) = element {
+            let share = match self.array_share(actual, 1, element, loc) {
+                array::Share::Whole => return,
                 array::Share::Part(part) => Some(part),
                 array::Share::Unconnected => None,
                 array::Share::Mismatch(found) => {
                     let text = self.design().expr_text(actual);
                     self.error(
                         Code::Connection,
-                        terminal.loc,
+                        loc,
                         format!(
                             "a terminal of a {kind} array of {} {kind}s takes `1` bit, to each {kind}, or `{}` bits, split between them, and `{text}` has {found}",
                             element.count,
-                            whole(1, &element),
+                            whole(1, element),
                         ),
                     );
                     None
                 }
             };
+            self.builder.set_connection(instance, index, share);
         }
-        terminals
     }
 
     // ---- strengths and delays -------------------------------------------

@@ -66,7 +66,7 @@ pub(crate) use operators::{
     is_unsized_literal, replication_count_error, zero_count_select, EMPTY_BRACES,
     NO_POSITIVE_OPERAND,
 };
-pub(crate) mod pattern_target;
+mod pattern_target;
 pub(crate) mod reductions;
 pub mod scope;
 pub(crate) mod system;

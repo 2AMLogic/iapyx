@@ -2075,7 +2075,7 @@ fn import_parts(item: &SyntaxNode) -> (Option<String>, Option<String>, bool) {
 /// a stream or an assignment pattern (IEEE 1800 §6.10, §10.9, §11.4.14.3).
 /// The index of a select and the slice size of a stream are constants
 /// there (§10.3.1, §11.4.14.2), which no net is.
-fn assigned_net_names(written: &SyntaxNode, names: &mut Vec<SyntaxNode>) {
+pub(crate) fn assigned_net_names(written: &SyntaxNode, names: &mut Vec<SyntaxNode>) {
     match ast::expr_kind(written.clone()) {
         Some(ast::ExprKind::Path(path)) => names.push(path.syntax().clone()),
         Some(ast::ExprKind::TypedPattern(typed)) => {
@@ -2086,6 +2086,11 @@ fn assigned_net_names(written: &SyntaxNode, names: &mut Vec<SyntaxNode>) {
         Some(ast::ExprKind::Pattern(pattern)) => {
             for member in pattern.values() {
                 assigned_net_names(&member, names);
+            }
+        }
+        Some(ast::ExprKind::Paren(paren)) => {
+            if let Some(inner) = paren.inner() {
+                assigned_net_names(&inner, names);
             }
         }
         Some(ast::ExprKind::Concat(concat)) => {
