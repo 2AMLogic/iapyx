@@ -38979,6 +38979,93 @@ fn an_untaken_concatenation_target_is_checked_by_the_types_of_its_operands() {
     }
 }
 
+/// What an operand selects is judged by its declared type on every path: in
+/// a statement that runs, in a branch that is not taken and in a function
+/// that is typed and not run, whatever the right-hand side is. A select of a
+/// real is an error and not an operand of no known type (IEEE 1800-2017
+/// §6.12), and so are a slice of an unpacked array, which is no integral
+/// variable (§7.4.6, §7.10.1), and a select of one bit (§11.5.1). A slice of
+/// a packed array keeps its rows, so a member of a row is a variable. No
+/// guarded index or bound is read.
+#[test]
+fn a_select_in_a_concatenation_target_is_judged_alike_on_every_path() {
+    const NOT_A_VARIABLE: &str = "the assignment target shall be a variable";
+    const NO_REAL_BITS: &str = "`real` has no bits to select";
+    const ONE_BIT: &str = "a bit select reads one bit, which no select writes again";
+    const QUEUE_SLICE: &str = "an operand of a concatenation that is assigned shall be of an \
+                               integral type, and `q[0:1]` has type `byte $ [$]`";
+    let locals = "real x; real xs[2]; byte q[$:7] = '{1, 2, 3}; int m[4]; int d[]; string str; \
+                  logic [3:0] v; logic [1:0][3:0] w; struct { int y; } u; bit [3:0] a; \
+                  struct packed { bit [3:0] x, y; } [3:0] p;";
+    for (target, expected) in [
+        ("{x[0], a}", Some(NO_REAL_BITS)),
+        ("{a, {x[1:0]}}", Some(NO_REAL_BITS)),
+        ("{xs[1][0], a}", Some(NO_REAL_BITS)),
+        (
+            "{u[0], a}",
+            Some("`struct { int y }` has no bits to select"),
+        ),
+        ("{q[0:1], a}", Some(QUEUE_SLICE)),
+        ("{q[0:1][0], a}", Some(NOT_A_VARIABLE)),
+        ("{m[0:1], a}", Some(NOT_A_VARIABLE)),
+        ("{m[1+:2], a}", Some(NOT_A_VARIABLE)),
+        (
+            "{d[0:1], a}",
+            Some("an element of an array is selected by one index"),
+        ),
+        (
+            "{m[$], a}",
+            Some("`$` selects the last element of a queue, and `int $ [0:3]` is not a queue"),
+        ),
+        ("{str[0:1], a}", Some("`string` has no bits to select")),
+        ("{v[0][0], a}", Some(ONE_BIT)),
+        ("{w[1][0][0], a}", Some(ONE_BIT)),
+        ("{v[1:0].size, a}", Some(NOT_A_VARIABLE)),
+        ("{p[1:0][0].x, a}", None),
+        ("{p[1:0][1], p[3].y[1:0], w[1:0][0][2], v[1+:2], a}", None),
+        ("{m[3][7:0], q[$], str[0], a}", None),
+    ] {
+        for value in ["8'hff", "'{default: 1}"] {
+            for (body, outer, result) in [
+                (format!("{target} = {value};"), "return g();", 42),
+                (format!("if (0) {target} = {value};"), "return g();", 42),
+                (format!("{target} = {value};"), "return 0 && g();", 0),
+            ] {
+                let source = format!(
+                    "module m; function automatic int g(); {locals} str = \"ab\"; {body} \
+                     return 42; endfunction function automatic int f(); {outer} endfunction \
+                     endmodule"
+                );
+                let (scope, mut diagnostics) = module_reporting_sv(&source);
+                let returned = eval_sv_diags(&scope, "f()", &mut diagnostics);
+                let messages = diagnostics.messages();
+                match expected {
+                    Some(message) => {
+                        assert_eq!(returned, None, "{outer} {body}");
+                        assert_eq!(messages, [message], "{outer} {body}");
+                    }
+                    None => {
+                        assert!(messages.is_empty(), "{outer} {body}: {messages:?}");
+                        let returned = returned.and_then(|value| value.to_i128());
+                        assert_eq!(returned, Some(result), "{outer} {body}");
+                    }
+                }
+            }
+        }
+    }
+    // An index or a bound the condition guards is not read.
+    let (value, diagnostics) = concat_target_call(
+        "function automatic int never(); return never(); endfunction",
+        "int",
+        &format!(
+            "{locals} if (0) {{p[never()].x, m[never()][3:0], v[0:3], w[never()+:1], a}} = 1; \
+             {{p[1:0][0].x, a}} = 8'hc5; return {{p[0], a}};"
+        ),
+    );
+    assert!(diagnostics.is_empty(), "{:?}", diagnostics.messages());
+    assert_eq!(value.and_then(|value| value.to_i128()), Some(0xc05));
+}
+
 /// An operator and a step read an operand that names no element as an
 /// expression reads it: an unknown key of an associative array reads the
 /// `default` an assignment pattern gave the array (IEEE 1800-2017 §7.8,

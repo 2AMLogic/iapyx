@@ -6,4 +6,5 @@
   are variables of the function, its name, selects, elements and members of
   them, and concatenations of these; an assignment operator, `++` and `--`
   take one too. An operand that names no variable, or one of a type that is
-  not integral, is one error at the operand.
+  not integral, is one error at the operand, in a branch that is not taken
+  too.

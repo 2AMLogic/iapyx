@@ -1760,68 +1760,59 @@ fn a_concatenation_target_writes_its_operands_in_source_order() {
 /// Annex A.8.5). Each other operand is one error at the operand, in a
 /// statement that runs and in one that does not, as a name the function may
 /// not assign is. An operand of a type that is not integral has no bits to
-/// take (§5.1.14): it is an error of the types, which this layer reports
-/// where the statement runs, as it reports the type of any statement.
+/// take (§5.1.14), and a real has none to select (§4.8).
 #[test]
 fn a_concatenation_target_reports_what_it_may_not_name() {
     let no_variable = "what a concatenation assigns shall be a variable, a select of one or a \
                        concatenation of these";
-    // The statement, the operand the error stands at, what the error says,
-    // and whether it is reported where the statement does not run too.
-    let cases: [(&str, &str, &str, bool); 8] = [
+    // The statement, the operand the error stands at and what the error
+    // says.
+    let cases = [
         // A parameter of the scope is not the function's to assign.
-        (
-            "{r, P} = a;",
-            "P",
-            "shall only assign its own variables",
-            true,
-        ),
+        ("{r, P} = a;", "P", "shall only assign its own variables"),
         (
             "{r, top.q} = a;",
             "top.q",
             "shall not assign a hierarchical name",
-            true,
         ),
         // A literal, a parenthesized name, an operator and a replication
         // name no variable, in a nested concatenation as in the outer one.
-        ("{r, 2'b00} = a;", "2'b00", no_variable, true),
-        ("{(r), q} = a;", "(r)", no_variable, true),
-        ("{r + 1, q} = a;", "r + 1", no_variable, true),
-        ("{r, {2{q}}} = a;", "{2{q}}", no_variable, true),
-        ("{r, {q, 1'b1}} = a;", "1'b1", no_variable, true),
+        ("{r, 2'b00} = a;", "2'b00", no_variable),
+        ("{(r), q} = a;", "(r)", no_variable),
+        ("{r + 1, q} = a;", "r + 1", no_variable),
+        ("{r, {2{q}}} = a;", "{2{q}}", no_variable),
+        ("{r, {q, 1'b1}} = a;", "1'b1", no_variable),
         (
             "{r, x} = a;",
             "x",
             "an operand of a concatenation that is assigned shall be of an integral type, and \
              `x` has type `real`",
-            false,
         ),
+        ("{x[0], r} = a;", "[0]", "`real` has no bits to select"),
+        ("{r, x[1:0]} = a;", "[1:0]", "`real` has no bits to select"),
+        // A bit has no bit of its own (§5.2.1), and no index is read.
+        ("{r[a][0], q} = a;", "[0]", "a bit select reads one bit"),
     ];
-    for (statement, at, expected, everywhere) in cases {
-        for guard in ["", "if (a > 100) "] {
+    for (statement, at, expected) in cases {
+        for (guard, call) in [("", "f(1)"), ("if (a > 100) ", "f(1)"), ("", "0 && f(1)")] {
             let source = format!(
                 "parameter P = 1; function [7:0] f; input [7:0] a; reg [1:0] r, q; real x; \
                  begin r = 0; q = 0; {guard}{statement} f = {{r, q}}; end endfunction"
             );
             let scope = scope_of(&source);
-            let node = expr("f(1)");
+            let node = expr(call);
             let mut diagnostics = Diagnostics::new();
             let value = with_scope(&scope, &mut diagnostics, |evaluator| {
                 evaluator.evaluate(&node, None)
             });
-            if !guard.is_empty() && !everywhere {
-                assert_eq!(value, Some(Value::int(0, 8, Sign::Unsigned)), "{statement}");
-                assert!(diagnostics.is_empty(), "{:?}", diagnostics.messages());
-                continue;
-            }
-            assert_eq!(value, None, "{guard}{statement}");
+            assert_eq!(value, None, "{call} {guard}{statement}");
             let [error] = diagnostics.errors() else {
-                panic!("{guard}{statement}: {:?}", diagnostics.messages());
+                panic!("{call} {guard}{statement}: {:?}", diagnostics.messages());
             };
             assert!(diagnostics.unsupported_constructs().is_empty());
             assert!(
                 error.message.contains(expected),
-                "{guard}{statement}: {}",
+                "{call} {guard}{statement}: {}",
                 error.message
             );
             // The error stands at the operand: it is as long as the operand
@@ -1829,7 +1820,7 @@ fn a_concatenation_target_reports_what_it_may_not_name() {
             assert_eq!(
                 error.range.end.as_usize() - error.range.start.as_usize(),
                 at.len(),
-                "{guard}{statement}: reported at {:?}",
+                "{call} {guard}{statement}: reported at {:?}",
                 error.range
             );
         }

@@ -3325,9 +3325,16 @@ What a concatenation may not name is an error in a statement that does not
 run too: a literal, a replication or a select of a concatenation among the
 operands, a replication `{2{a}}` in place of the concatenation, a constant
 of the scope, the value of a method, as `q.size`, and an operand whose type
-is not integral. Both references refuse `{2{a}} = 1;`. In a branch that is
-not taken the operands are checked by their declared types and no index is
-read, as the condition can guard the indices too.
+is not integral, in Verilog-2005 as in SystemVerilog. Both references
+refuse `{2{a}} = 1;`. The operands are checked by their declared types, and
+in a branch that is not taken no index or bound is read, as the condition
+can guard them too: a select of a real, as `x[0]`, a slice of an unpacked
+array, as `q[0:1]`, and a select of one bit, as `v[0][0]`, are errors there,
+and a member of an element of a slice of a packed array, as `p[1:0][0].x`,
+is a variable. The right-hand side does not decide which of these is
+reported. Both references refuse `{x, b} = 1;` and `{x[0], b} = 1;` with
+`real x` in a branch that is not taken
+(`untaken_real_operands_of_a_concatenation_target_are_refused_by_both`).
 
 An assignment pattern on the right-hand side is one for a vector of the
 width of the concatenation (§10.9), as Verilator reads it. The vector is

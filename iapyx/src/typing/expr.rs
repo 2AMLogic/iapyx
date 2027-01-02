@@ -188,8 +188,21 @@ pub(crate) fn index_number(bits: &Vec4, sign: Sign) -> Result<Option<i128>, i128
         .map(|number| number as i128))
 }
 
-fn selects_one_bit(ty: &DataType) -> bool {
+pub(super) fn selects_one_bit(ty: &DataType) -> bool {
     ty.bit_width() == Some(1) && ty.packed_dims().is_empty()
+}
+
+/// The message for a select that an array does not have.
+const ONE_INDEX: &str = "an element of an array is selected by one index";
+
+/// The message for `[$]` after what is not a queue (IEEE 1800-2017 §7.10.1).
+fn no_last_element(ty: &DataType) -> String {
+    format!("`$` selects the last element of a queue, and `{ty}` is not a queue")
+}
+
+/// The message for a select of a type without bits.
+fn no_bits(ty: &DataType) -> String {
+    format!("`{ty}` has no bits to select")
 }
 
 /// What a select of a value takes from it.
@@ -218,6 +231,19 @@ pub(crate) enum Selected {
     /// §7.8), the key read in the index type; `None` for a key that is not
     /// known, which names no entry.
     Key(Option<Value>),
+}
+
+/// What a select takes by the declared type alone, without its indices.
+pub(super) enum DeclaredSelection {
+    /// What one index selects: an element of an unpacked array, a byte of a
+    /// string, or a bit or an element of an integral type.
+    One(DataType),
+    /// A slice of a queue, a queue without a bound, or a part select of an
+    /// integral type, given as wide as what it selects from, since its
+    /// bounds are not read.
+    Slice(DataType),
+    /// A slice of a fixed unpacked array.
+    FixedSlice,
 }
 
 /// Whether `node` holds a call, which can write a variable of the frame
@@ -2090,12 +2116,7 @@ impl Evaluator<'_> {
                 .flatten();
             if let Some(dollar) = last {
                 if !matches!(array.dims.first(), Some(ArrayDimension::Queue { .. })) {
-                    return Err(self.error(
-                        dollar,
-                        format!(
-                            "`$` selects the last element of a queue, and `{ty}` is not a queue"
-                        ),
-                    ));
+                    return Err(self.error(dollar, no_last_element(ty)));
                 }
                 return Ok(Selected::Last);
             }
@@ -2120,10 +2141,7 @@ impl Evaluator<'_> {
                         _ => {}
                     }
                 }
-                return Err(self.error(
-                    select.text_range(),
-                    "an element of an array is selected by one index",
-                ));
+                return Err(self.error(select.text_range(), ONE_INDEX));
             }
             // The key of an associative array is read in the index type of
             // a declared one and on its own for the wildcard `*` (IEEE
@@ -2156,7 +2174,7 @@ impl Evaluator<'_> {
             // outside the string, as `getc` does (IEEE 1800-2017 §6.16,
             // Table 6-9). A string has no other select.
             if exprs.len() != 1 || operator.is_some() {
-                return Err(self.error(select.text_range(), "`string` has no bits to select"));
+                return Err(self.error(select.text_range(), no_bits(ty)));
             }
             let index = self
                 .string_index_for(&exprs[0], want)
@@ -2164,7 +2182,7 @@ impl Evaluator<'_> {
             return Ok(Selected::StringByte(index));
         }
         if ty.bit_width().is_none() {
-            return Err(self.error(select.text_range(), format!("`{ty}` has no bits to select")));
+            return Err(self.error(select.text_range(), no_bits(ty)));
         }
         let layout = PackedLayout::of(ty);
         // A select of a packed array counts elements of its first dimension
@@ -2262,6 +2280,51 @@ impl Evaluator<'_> {
             tag: None,
         };
         Ok(Selected::Bits(selection, selected_type))
+    }
+
+    /// What `select` takes of a value of type `ty` by the rules of
+    /// [`Self::selection`] that need no index: where a statement may not
+    /// run, a condition can guard its indices and bounds.
+    pub(super) fn declared_selection(
+        &mut self,
+        ty: &DataType,
+        select: &SyntaxNode,
+    ) -> Result<DeclaredSelection, Evaluated> {
+        use DeclaredSelection::*;
+        if *ty == DataType::Error {
+            return Ok(One(DataType::Error));
+        }
+        let exprs: Vec<SyntaxNode> = ast::exprs(select).collect();
+        let operator = part_select_operator(select);
+        let one_index = exprs.len() == 1 && operator.is_none();
+        if let Some(array) = ty.array() {
+            return match array.dims.first() {
+                Some(ArrayDimension::Queue { .. }) if exprs.len() == 2 && operator.is_none() => {
+                    let mut slice = array.clone();
+                    slice.dims[0] = ArrayDimension::Queue { bound: None };
+                    Ok(Slice(DataType::Array(slice)))
+                }
+                Some(ArrayDimension::Fixed(_)) if exprs.len() == 2 => Ok(FixedSlice),
+                _ if !one_index => Err(self.error(select.text_range(), ONE_INDEX)),
+                Some(ArrayDimension::Queue { .. }) => Ok(One(array.element_type())),
+                _ => match last_index(&exprs[0]) {
+                    Some(dollar) => Err(self.error(dollar, no_last_element(ty))),
+                    None => Ok(One(array.element_type())),
+                },
+            };
+        }
+        if *ty == DataType::String && one_index {
+            return Ok(One(DataType::Vector(VectorType::scalar(ElementType::Byte))));
+        }
+        if ty.bit_width().is_none() {
+            return Err(self.error(select.text_range(), no_bits(ty)));
+        }
+        let layout = PackedLayout::of(ty);
+        if one_index {
+            return Ok(One(layout.selected(None)));
+        }
+        let range = layout.range;
+        Ok(Slice(layout.selected(Some(range))))
     }
 
     /// The selected range replaces the outer dimension of a fixed array.

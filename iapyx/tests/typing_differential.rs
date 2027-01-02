@@ -11066,3 +11066,50 @@ fn the_references_part_from_the_grammar_of_a_concatenation_target() {
         assert!(refusal.contains("syntax error"), "{refusal}");
     }
 }
+
+/// A real among the operands of a concatenation that is assigned, and a
+/// select of one, are refused in a branch that is not taken by both
+/// references (IEEE 1364-2005 §5.1.14, §4.8; IEEE 1800-2017 §11.4.12,
+/// §6.12). This crate reports each as one error, whichever the right-hand
+/// side is.
+#[test]
+fn untaken_real_operands_of_a_concatenation_target_are_refused_by_both() {
+    let needs_both = "the run pins that each reference refuses a real in a concatenation target \
+                      in a branch that is not taken";
+    let have_iverilog = have_reference("iverilog", needs_both);
+    let have_verilator = have_reference("verilator", needs_both);
+    let dir = Scratch::new("iapyx-typing-differential", "concat-untaken-real");
+    for (name, operand, expected, at) in [
+        (
+            "whole",
+            "x",
+            "an operand of a concatenation that is assigned shall be of an integral type, and \
+             `x` has type `real`",
+            "x",
+        ),
+        ("selected", "x[0]", "`real` has no bits to select", "[0]"),
+        ("integral", "r", "", ""),
+    ] {
+        let items = format!(
+            "function integer f; input integer a; real x; reg r, b; \
+             begin if (a > 100) {{{operand}, b}} = 1; f = 42; end endfunction \
+             localparam integer N = f(1);"
+        );
+        let refused = !expected.is_empty();
+        if refused {
+            let (message, reported) = one_pattern_error(name, &items);
+            assert_eq!((message.as_str(), reported.as_str()), (expected, at));
+        } else {
+            let scope = typing_common::scope_of_sv(&items);
+            assert_eq!(typing_common::eval_sv(&scope, "N").to_i128(), Some(42));
+        }
+        if have_iverilog {
+            let refusal = iverilog_refusal(&dir, &format!("iv_{name}"), &items);
+            assert_eq!(refusal.is_some(), refused, "{name}: {refusal:?}");
+        }
+        if have_verilator {
+            let refusal = verilator_refusal(&dir, &format!("vl_{name}"), &items);
+            assert_eq!(refusal.is_some(), refused, "{name}: {refusal:?}");
+        }
+    }
+}

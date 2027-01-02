@@ -1111,7 +1111,12 @@ impl<'a> Evaluator<'a> {
             if !self.check_writable(operand) {
                 return None;
             }
-            // The value of a method, as `q.size`, is no variable.
+            // The rules of a statement that may not run hold here too, so
+            // the right-hand side does not decide which of them reports.
+            let declared = operand.name().and_then(|name| self.scope.lookup(&[name]));
+            if let Some(Binding::Value { ty, .. }) = declared {
+                self.check_concat_operand(operand, ty).ok()?;
+            }
             let ty = self.type_of_write_target(operand);
             if ty == DataType::Error {
                 return None;
@@ -1586,6 +1591,7 @@ impl<'a> Evaluator<'a> {
                     | SyntaxKind::TAGGED_EXPR
                     | SyntaxKind::MEMBER_EXPR
             ) || Self::array_braces(&node)
+                || assigns_concatenation(&node)
                 || dotted_method(&node).is_some()
                 || predicate_of(&node).is_some()
                 || ast::CaseStmt::cast(node).is_some_and(|case| case.is_matches())
@@ -5888,11 +5894,7 @@ impl Frame<'_> {
         for (position, step) in steps.iter().enumerate() {
             let member = step.kind() == SyntaxKind::PATH_NAME;
             if bit && !member {
-                return report(
-                    evaluator,
-                    step.text_range(),
-                    "a bit select reads one bit, which no select writes again",
-                );
+                return report(evaluator, step.text_range(), REPEATED_BIT_SELECT);
             }
             bit = false;
             let packed = ty.is_integral() && !member;
@@ -6926,6 +6928,17 @@ fn predicate_of(node: &SyntaxNode) -> Option<Vec<case_matches::Term>> {
 /// an array before the name (IEEE 1800-2017 Annex A.8.2).
 fn bare_write(node: &SyntaxNode) -> Option<ast::PathExpr> {
     ast::PathExpr::cast(node.clone()).filter(|path| bare_write_name(path).is_some())
+}
+
+/// The error for a select of the one bit a bit select leaves, in what a
+/// statement writes.
+const REPEATED_BIT_SELECT: &str = "a bit select reads one bit, which no select writes again";
+
+/// Whether `node` is a left-hand side that is a concatenation, whose
+/// operands shall be of integral types in either language (IEEE 1364-2005
+/// §5.1.14; IEEE 1800-2017 §11.4.12), which their declarations tell.
+fn assigns_concatenation(node: &SyntaxNode) -> bool {
+    node.kind() == SyntaxKind::LVALUE && node.child_node(SyntaxKind::CONCAT).is_some()
 }
 
 /// A possible method on a named receiver (IEEE 1800-2017 Annex A.8.2).

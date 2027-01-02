@@ -9,10 +9,10 @@
 //! operand takes the most significant bits and each one after it the bits
 //! below, converted to its own type as an assignment to it converts them.
 
-use super::{report, whole_expression, Flow, Frame, Part, Ran, Target};
+use super::{report, whole_expression, Flow, Frame, Part, Ran, Target, REPEATED_BIT_SELECT};
 use crate::typing::{
     evaluator::Unwrapped,
-    expr::{part_select_operator, value_selections, Selected},
+    expr::{selects_one_bit, value_selections, DeclaredSelection, Selected},
     literal::MAX_WIDTH,
     operators::Operand,
     DataType, Evaluator, Sign, Value,
@@ -33,6 +33,9 @@ pub(super) const STREAM_TARGET: &str =
 /// and a replication that stands where the concatenation would.
 pub(crate) const NO_VARIABLE: &str = "what a concatenation assigns shall be a variable, a select \
                                       of one or a concatenation of these";
+
+/// An operand that selects what is no part of its variable.
+const NOT_A_VARIABLE: &str = "the assignment target shall be a variable";
 
 /// What a concatenation on the left-hand side names.
 #[derive(Default)]
@@ -123,6 +126,65 @@ struct Piece {
     path: Target,
     width: u32,
     range: TextRange,
+}
+
+impl Evaluator<'_> {
+    /// Checks that what an operand of a concatenation that is assigned
+    /// selects in its variable, which is of type `ty`, is a part of the
+    /// variable and of an integral type. The declared types alone decide
+    /// it: no index is read, since a condition that guards the statement
+    /// can guard its indices too. `Err` when the operand was reported.
+    pub(super) fn check_concat_operand(
+        &mut self,
+        operand: &ast::PathExpr,
+        mut ty: DataType,
+    ) -> Result<(), ()> {
+        let range = operand.syntax().text_range();
+        // A bit select leaves one bit, which no select writes again. A slice
+        // has no member, and one of a queue is a value of its own, of which
+        // nothing is selected to be written.
+        let mut bit = false;
+        let mut slice = false;
+        for step in value_selections(operand.syntax(), 1) {
+            let step = step.map_err(|(at, message)| self.diags.error(at, message))?;
+            let member = step.kind() == SyntaxKind::PATH_NAME;
+            // The value of a method, as `q.size`, is no variable.
+            let method = member
+                && matches!(
+                    ty,
+                    DataType::String | DataType::Enum(_) | DataType::Array(_)
+                );
+            if method || (slice && (member || ty.array().is_some())) {
+                return report(self, range, NOT_A_VARIABLE);
+            }
+            if bit && !member {
+                return report(self, step.text_range(), REPEATED_BIT_SELECT);
+            }
+            bit = false;
+            slice = false;
+            if member {
+                ty = match self.member_selection(&ty, &step).map_err(|_| ())? {
+                    Selected::Member(_, member) | Selected::Bits(_, member) => member,
+                    _ => return Err(()),
+                };
+                continue;
+            }
+            let packed = ty.is_integral();
+            ty = match self.declared_selection(&ty, &step).map_err(|_| ())? {
+                DeclaredSelection::One(selected) => selected,
+                DeclaredSelection::Slice(selected) => {
+                    slice = true;
+                    selected
+                }
+                DeclaredSelection::FixedSlice => return report(self, range, NOT_A_VARIABLE),
+            };
+            bit = packed && selects_one_bit(&ty);
+        }
+        if ty != DataType::Error && !ty.is_integral() {
+            return report(self, range, not_integral(operand.syntax().text(), &ty));
+        }
+        Ok(())
+    }
 }
 
 impl Frame<'_> {
@@ -273,11 +335,8 @@ impl Frame<'_> {
     }
 
     /// Checks the operands of a concatenation that is assigned in a
-    /// statement that may not run, by their declared types alone: no index
-    /// is read, since a condition that guards the statement can guard its
-    /// indices too. Each operand shall be of an integral type, and a name
-    /// after a `.` in it shall be a member and not a method, whose value is
-    /// no variable. `Err` when an operand was reported.
+    /// statement that may not run, by their declared types alone. `Err`
+    /// when an operand was reported.
     pub(super) fn check_concat_types(
         &self,
         evaluator: &mut Evaluator<'_>,
@@ -286,41 +345,8 @@ impl Frame<'_> {
         // What names no variable was reported with the names of the body.
         let operands = concat_target_operands(concat).map_err(|_| ())?;
         for operand in &operands.variables {
-            let range = operand.syntax().text_range();
-            // `None` once a select has taken bits or a slice, of which no
-            // name selects a member.
-            let mut ty = operand.name().and_then(|name| self.declared(name));
-            if ty.is_none() {
-                continue;
-            }
-            for step in value_selections(operand.syntax(), 1) {
-                let step = step.map_err(|_| ())?;
-                let one_index =
-                    ast::exprs(&step).count() == 1 && part_select_operator(&step).is_none();
-                ty = match (step.kind(), ty) {
-                    (
-                        SyntaxKind::PATH_NAME,
-                        None | Some(DataType::String | DataType::Enum(_) | DataType::Array(_)),
-                    ) => {
-                        return report(
-                            evaluator,
-                            range,
-                            "the assignment target shall be a variable",
-                        );
-                    }
-                    (SyntaxKind::PATH_NAME, Some(ty)) => {
-                        match evaluator.member_selection(&ty, &step).map_err(|_| ())? {
-                            Selected::Member(_, member) | Selected::Bits(_, member) => Some(member),
-                            _ => None,
-                        }
-                    }
-                    (_, Some(DataType::Array(array))) if one_index => Some(array.element_type()),
-                    (_, Some(DataType::PackedArray(array))) if one_index => Some(array.row()),
-                    _ => None,
-                };
-            }
-            if let Some(ty) = ty.filter(|ty| *ty != DataType::Error && !ty.is_integral()) {
-                return report(evaluator, range, not_integral(operand.syntax().text(), &ty));
+            if let Some(ty) = operand.name().and_then(|name| self.declared(name)) {
+                evaluator.check_concat_operand(operand, ty)?;
             }
         }
         Ok(())

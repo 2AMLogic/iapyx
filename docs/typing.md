@@ -669,8 +669,9 @@ them, and the operands are written in source order. An assignment operator,
 `++` and `--` read the operands as that one vector first. An operand that
 names no variable is an error at the operand wherever the statement stands
 (`concat_target_operands`, which the pass over a body that does not run
-calls too); one of a type that is not integral is an error where the
-statement is typed. A streaming concatenation there (§11.4.14.3) is not
+calls too), and so is one that selects what is no part of its variable or
+is of a type that is not integral, which the declared types tell without
+reading an index (`Evaluator::check_concat_operand`), in either language. A streaming concatenation there (§11.4.14.3) is not
 read and is reported as unsupported.
 A `foreach` gives each loop variable, in nested loops, the indices of one
 dimension of an array the function names, from the left bound of its range
