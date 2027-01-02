@@ -909,12 +909,13 @@ fn evaluate_value(
                 }
             }
         },
-        _ if Evaluator::reaches_assignment_pattern(node) => {
-            // A pattern takes its shape from the declaration, including for
-            // an instance override read in the parent's scope (§10.9): at
-            // the top of the value, and in a branch of a conditional or a
-            // corner of a `min:typ:max` there, which the declaration
-            // reaches as it reaches the value (§10.8).
+        _ if Evaluator::reaches_assignment_pattern(node)
+            || matches!(ty, ResolvedType::Array { .. })
+                && Evaluator::has_array_concatenation(node) =>
+        {
+            // A pattern or unpacked concatenation takes its shape from the
+            // declaration, including for an override read in the parent's
+            // scope. Conditional arms and delay corners inherit it (§10.8).
             let target = const_fn::declared_parameter_type(ty);
             plain(cx.expression(node, target.as_ref()).value)
         }
