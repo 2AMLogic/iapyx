@@ -274,6 +274,12 @@ pub trait Resolver {
         }
     }
 
+    /// [`Self::constant_name`] of the name read at `at`. A resolver that
+    /// knows where its declarations stand skips those after the read.
+    fn constant_name_at(&self, name: &str, _at: TextRange) -> ConstantName {
+        self.constant_name(name)
+    }
+
     /// The error of reading `name` as a value where the scope declares
     /// something that is no value to read, as a genvar outside its loop is
     /// (IEEE 1800-2017 §27.4). `None` for every other name, one the scope
@@ -609,6 +615,13 @@ impl Resolver for LocalScope<'_> {
             }
             Some(_) => ConstantName::Variable,
             None => self.parent.constant_name(name),
+        }
+    }
+
+    fn constant_name_at(&self, name: &str, at: TextRange) -> ConstantName {
+        match self.local(name) {
+            Some(_) => self.constant_name(name),
+            None => self.parent.constant_name_at(name, at),
         }
     }
 
