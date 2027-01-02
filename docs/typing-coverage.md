@@ -952,9 +952,9 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - a cast to `string`, which takes a string or integral operand with no unknown bit;
 - and `void'`, which reads its operand and gives no value, as a function declared `void` does, so a value of that type gives no other type a value;
 - a cast stands before the member, the method call or the select of a `primary`, `e_t'(2).name()` and `string'(S).len()` (Annex A.8.1), which are read as on any other value;
-- a cast of an unpacked array or struct to a type that matches its own or is equivalent to it (§6.22.1, §6.22.2) gives what a variable of the cast's type holds once assigned the operand (§6.24.1): the type is the cast's, so `$left` and `$right` give the bounds it declares, the parts keep their order and each is converted to its part of that type;
-- fixed-size arrays are equivalent by the length of each dimension and by their element types, `int` and `bit signed [31:0]` among them, a struct is equivalent to its own type alone, and queues are one kind whatever their bounds, a bounded one keeping no element past its bound (§7.10.5);
-- `const'` gives an unpacked operand its own type, and `type(a)'(b)` names the type of `a` as a typedef does
+- An explicit cast of an unpacked array or struct to a matching or equivalent type (§6.22.1, §6.22.2) gives the value an assignment to that type would store (§6.24.1). In `type(a)'(b)`, the destination type is that of `a`. `$left` and `$right` give its declared bounds. The parts keep their order as each is converted to its destination type.
+- Fixed-size arrays are equivalent when each dimension has the same length and the element types are equivalent, as `int` and `bit signed [31:0]` are. An unpacked struct is equivalent only to its own type. Queue bounds do not affect equivalence. A bounded destination drops elements past its bound (§7.10.5).
+- `const'` preserves an unpacked operand's type and value (§6.24.1). In `const'(c ? a : b)` the selected queue keeps all its elements even when the other arm has a smaller bound.
 
 **What is not done**
 
@@ -993,11 +993,13 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - `tests/typing_sv.rs::a_void_cast_has_the_type_and_no_value`
 - `tests/typing_sv.rs::a_function_input_is_no_size_of_a_size_cast`
 - `tests/typing_sv.rs::a_cast_to_an_equivalent_unpacked_type_gives_what_an_assignment_gives`
+- `tests/typing_sv.rs::a_const_cast_preserves_the_selected_queue`
 - `tests/typing_sv.rs::nested_aggregate_casts_bound_operand_lookups`
 - `tests/typing_sv.rs::a_cast_of_an_unpacked_value_gives_a_pattern_in_its_operand_no_type`
 - `tests/typing_sv.rs::casting_an_aggregate_is_reported`
 - `tests/elaboration.rs::a_cast_to_an_equivalent_unpacked_type_is_read_where_a_constant_is_read`
 - `tests/typing_differential.rs::casts_to_an_equivalent_unpacked_type_match_the_plain_assignment`
+- `tests/typing_differential.rs::a_const_cast_of_a_queue_conditional_matches_verilator`
 - `tests/typing_differential.rs::a_queue_cast_keeps_element_order_when_the_bound_and_ranges_change`
 - `tests/typing_differential.rs::the_references_refuse_a_cast_to_an_equivalent_unpacked_type`
 
@@ -5836,8 +5838,8 @@ A cast of an expression that is assignment compatible with the cast's type
 gives what a variable of that type holds once assigned the expression (IEEE
 1800-2017 §6.24.1), and an unpacked array or struct is assignment compatible
 with a type that matches its own or is equivalent to it (§6.22.2, §6.22.3).
-This crate reads such a cast where a constant expression stands. Neither
-reference reads it, so neither gives a value to compare.
+This crate reads such a cast where a constant expression stands. Both
+references reject the casts in the table below.
 
 | Construct, in a function | Icarus Verilog 13.0 | Verilator 5.054 | This crate |
 |---|---|---|---|
@@ -5865,13 +5867,19 @@ on plain assignment but puts 9 first and 7 second. Icarus Verilog 13.0
 rejects the declarations. Measured on 2027-01-02 and checked for Verilator in
 `tests/typing_differential.rs::a_queue_cast_keeps_element_order_when_the_bound_and_ranges_change`.
 
+For `int a[$:1] = '{1};` and `int b[$] = '{7, 8, 9};`, assigning
+`const'(0 ? a : b)` to an unbounded queue keeps all three elements
+(§6.24.1). Verilator 5.054 agrees at run time. Icarus Verilog 13.0 rejects
+the `const'` syntax. Measured on 2027-01-02 and checked for Verilator in
+`tests/typing_differential.rs::a_const_cast_of_a_queue_conditional_matches_verilator`.
+
 ## How the table is kept true
 
 - On 2027-01-01,
   `casts_to_an_equivalent_unpacked_type_match_the_plain_assignment` compared
   four functions that cast an unpacked array or struct to a type equivalent
   to its own against Verilator 5.054 running the plain assignment. All four
-  agreed. Both references refuse the cast itself.
+  agreed. Both references reject the casts with explicit target types.
 - On 2027-01-01,
   `with_ranges_match_verilators_stream_of_the_elements_they_name` compared
   12 streams containing a `with` range against Verilator 5.054 streaming

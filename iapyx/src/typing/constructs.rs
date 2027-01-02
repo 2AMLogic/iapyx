@@ -287,8 +287,8 @@ impl Evaluator<'_> {
         // A tagged union expression takes the type the cast writes (IEEE
         // 1800-2017 §11.9), which is read first. A signing cast and a
         // `const` cast write none.
-        let gives_type =
-            size.is_none() && operand_cast(node).is_none() && Self::reaches_tagged(&inner);
+        let from_operand = operand_cast(node);
+        let gives_type = size.is_none() && from_operand.is_none() && Self::reaches_tagged(&inner);
         let written_type = if gives_type {
             match self.cast_type(cast, &DataType::Error, &expression, None) {
                 // A type that failed is the one error.
@@ -305,9 +305,8 @@ impl Evaluator<'_> {
         // A cast that takes its type from its operand -- a signing cast or
         // `const` -- gives a stream no width of its own, so such a stream
         // does not stand where a dynamically sized operand is read.
-        let from_operand = operand_cast(node).is_some();
         let cast_operand = |ev: &mut Self, ctx: Context, want: bool| {
-            if from_operand {
+            if from_operand.is_some() {
                 ev.value_of_node(&inner, ctx, want)
             } else {
                 ev.with_stream_source(&inner, |ev| ev.value_of_node(&inner, ctx, want))
@@ -352,8 +351,6 @@ impl Evaluator<'_> {
             if !want {
                 return Evaluated::new(cast_type, None);
             }
-            // Convert as an assignment to the cast's type (§6.24.1),
-            // keeping the parts in order under the destination's bounds.
             let evaluated = read(self, SELF);
             if evaluated.ty == DataType::Error {
                 return Self::poison();
@@ -368,7 +365,14 @@ impl Evaluator<'_> {
                 self.cannot_take(inner.text_range(), inner.text(), &evaluated.ty, &cast_type);
                 return Self::poison();
             }
-            let value = evaluated.value.map(|value| value.convert_to(&cast_type));
+            // `const'` preserves the operand's value (§6.24.1). A conditional
+            // can carry the unselected arm's queue bound in its type. Only
+            // an explicit destination applies its bounds (§7.10.5).
+            let value = if matches!(from_operand, Some(WrittenCast::Const)) {
+                evaluated.value
+            } else {
+                evaluated.value.map(|value| value.convert_to(&cast_type))
+            };
             return Evaluated::new(cast_type, value);
         }
         if !cast_type.is_integral() && !cast_type.is_real() && cast_type != DataType::String {

@@ -6388,10 +6388,10 @@ fn unpacked_tagged_choices_match_explicit_branches() {
 
 /// A cast of an unpacked array or struct to a type that matches its own or
 /// is equivalent to it gives what a variable of that type holds once
-/// assigned the operand (IEEE 1800-2017 §6.22.2, §6.24.1). Neither
-/// reference reads the cast, so Verilator runs the same functions with the
-/// plain assignment: Icarus Verilog 13.0 reads no unpacked struct, and it
-/// is not asked. The struct is a type of the module, as Verilator 5.054
+/// assigned the operand (IEEE 1800-2017 §6.22.2, §6.24.1). Both references
+/// reject the casts with explicit targets. Verilator runs the same functions
+/// with plain assignments. Icarus Verilog 13.0 rejects unpacked structs.
+/// The struct is a type of the module, as Verilator 5.054
 /// stops with an internal error on a typedef in a function it runs
 /// (`Unknown node type reached emitter: TYPEDEF`).
 #[test]
@@ -6421,6 +6421,30 @@ fn casts_to_an_equivalent_unpacked_type_match_the_plain_assignment() {
         &fixture,
         &cases,
         &plain,
+    );
+}
+
+/// Verilator 5.054 reads the `const'` cast itself at run time (§6.24.1).
+/// Icarus Verilog 13.0 rejects the syntax.
+#[test]
+fn a_const_cast_of_a_queue_conditional_matches_verilator() {
+    let fixture = Fixture {
+        language: Language::SystemVerilog,
+        declarations: "",
+        functions: "function automatic int pick_queue(input bit take_short);
+                      int a[$:1] = '{1};
+                      int b[$] = '{7, 8, 9};
+                      int r[$];
+                      r = const'(take_short ? a : b);
+                      return 10 * r.size() + r[$];
+                    endfunction",
+    };
+    compare_at_runtime(
+        &["verilator"],
+        "const-queue-cast",
+        "const casts of a queue conditional",
+        &fixture,
+        &cases_of(&["pick_queue(0)", "pick_queue(1)"]),
     );
 }
 

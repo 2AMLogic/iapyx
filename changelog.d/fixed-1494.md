@@ -1,8 +1,6 @@
-- A cast of an unpacked array or struct to a type that matches its own or is
-  equivalent to it, `a_t'(b)`, `type(a)'(b)` and `const'(b)`, is now read
-  where a constant expression stands: it gives what a variable of that type
-  holds once assigned the operand, under the bounds the type declares (IEEE
-  1800-2017 §6.22.2, §6.24.1). It was reported as not supported while the
-  §6.24 row of `docs/typing-coverage.md` said done. The row is now partial
-  and names what is still not read: a bit-stream cast of an unpacked array
-  or struct and a cast between kinds of array.
+- Constant expressions now accept casts of unpacked arrays and structs to
+  matching or equivalent types (IEEE 1800-2017 §6.22.2, §6.24.1). The casts
+  `a_t'(b)` and `type(a)'(b)` apply the destination's bounds as an assignment
+  does. A `const'` cast preserves the operand's value, including every element
+  of a selected queue. The §6.24 row of `docs/typing-coverage.md` now lists
+  the remaining gaps in bit-stream casts and casts between kinds of array.

@@ -24162,10 +24162,11 @@ fn casting_an_aggregate_is_reported() {
 /// keeps no element past its bound (§7.10.5). `const'` gives its operand's
 /// own type (§6.24.1).
 ///
-/// Neither pinned reference gives a value to compare. Icarus Verilog 13.0
-/// refuses `type(a)'(b)` as a syntax error, a named array cast with `Array
-/// b needs an array index here.`, an unpacked struct and an unpacked array
-/// parameter. Verilator 5.054 refuses the array cast, `Operator CAST expects
+/// Neither pinned reference evaluates the casts with explicit targets.
+/// Icarus Verilog 13.0 rejects `type(a)'(b)` as a syntax error and a named
+/// array cast with `Array b needs an array index here.` It also rejects
+/// unpacked structs and unpacked array parameters.
+/// Verilator 5.054 refuses the array cast, `Operator CAST expects
 /// a numeric Cast expr operand`, and stops with an internal error on the
 /// struct cast. Each value below is what the plain assignment gives, which
 /// Verilator 5.054 reads as this crate does: `12`, `34`, and `7` and `9`
@@ -24300,6 +24301,33 @@ fn a_cast_to_an_equivalent_unpacked_type_gives_what_an_assignment_gives() {
         assert!(diagnostics.is_empty(), "{body}: {:?}", diagnostics.all());
         assert_eq!(eval_sv(&scope, "P").to_i128(), Some(expected), "{body}");
     }
+}
+
+/// The first arm gives the conditional its type, but its queue bound
+/// applies only when an explicit cast names that destination (§6.24.1).
+#[test]
+fn a_const_cast_preserves_the_selected_queue() {
+    for (cast, size, last) in [
+        ("const'(0 ? A : B)", 3, 9),
+        ("const'(1 ? B : A)", 3, 9),
+        ("const'(1 ? A : B)", 1, 1),
+        ("const'(0 ? B : A)", 1, 1),
+        ("type(A)'(0 ? A : B)", 2, 8),
+    ] {
+        let scope = scope_of_sv(&format!(
+            "localparam int A[$:1] = '{{1}}, B[$] = '{{7, 8, 9}};
+             localparam int R[$] = {cast};"
+        ));
+        assert_eq!(eval_sv(&scope, "R.size()").to_i128(), Some(size), "{cast}");
+        assert_eq!(eval_sv(&scope, "R[$]").to_i128(), Some(last), "{cast}");
+    }
+
+    // The same distinction holds for a queue inside a fixed array.
+    let scope = scope_of_sv(
+        "localparam int A[1][$:1] = '{'{1}};
+         localparam int B[1][$] = '{'{7, 8, 9}};",
+    );
+    assert_eq!(eval_sv(&scope, "const'(0 ? A : B)"), eval_sv(&scope, "B"));
 }
 
 /// A type query needs one walk down the casts. Evaluating a value also
