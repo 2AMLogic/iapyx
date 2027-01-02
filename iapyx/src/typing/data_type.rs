@@ -607,6 +607,26 @@ pub enum DataType {
 }
 
 impl DataType {
+    /// Whether the type could not be read, or is an aggregate with a part
+    /// that could not: a diagnostic was reported of it, and a query of the
+    /// whole says nothing more. Aliases of one typedef share its members,
+    /// which are read once however often the typedef is repeated.
+    pub(crate) fn is_failed(&self) -> bool {
+        let mut read = std::collections::HashSet::new();
+        let mut pending = vec![self];
+        while let Some(ty) = pending.pop() {
+            match ty {
+                Self::Error => return true,
+                Self::Array(array) => pending.push(&array.element),
+                Self::Struct(record) if read.insert(record.members.as_ptr()) => {
+                    pending.extend(record.members.iter().map(|member| &member.ty));
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
     /// The scalar `bit`.
     pub fn bit() -> Self {
         Self::Vector(VectorType::scalar(ElementType::Bit))
