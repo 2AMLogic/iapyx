@@ -4627,11 +4627,14 @@ fn element(value: &Value, index: usize) -> &Value {
 /// IEEE 1800-2017 §11.4.11 reads both arms of a conditional under an
 /// ambiguous condition, `x` or `z`, and compares them for logical equality
 /// (§11.4.5). Two arms of one unpacked type that agree give their common
-/// value; two that differ give what Table 7-1 gives an aggregate, its default
-/// members and elements (Table 6-7): `x` in a four-state part, 0 in a
-/// two-state one, 0.0 in a real, the empty string and the first name of an
-/// enumeration. An arm with an unknown bit compares unknown, which is not
-/// equal, so two arms of one value that holds one give the default.
+/// value. Two arrays of one length that differ are combined element by
+/// element: one that agrees with the element at its position is kept, and
+/// one that does not takes what Table 7-1 gives its type. Two structs that
+/// differ give what Table 7-1 gives the struct, the default of each member:
+/// `x` in a four-state part, 0 in a two-state one, 0.0 in a real, the empty
+/// string and the first name of an enumeration. A part with an unknown bit
+/// compares unknown, which is not equal, so two arms of one value that holds
+/// one differ, and the element that holds it takes its default.
 /// Verilator 5.054 takes the false arm for each ambiguous condition instead,
 /// and Icarus Verilog 13.0 reads no array as an operand of `?:`;
 /// `docs/typing-coverage.md` records the disagreement.
@@ -4674,8 +4677,11 @@ fn an_ambiguous_condition_with_unpacked_branches_gives_the_common_value_or_the_d
         assert_eq!(read("E : D"), ints(0, 0), "{condition}");
         let same = read("M : M");
         assert_eq!(element(&same, 1), &ints(3, 4), "{condition}");
+        // The element of a matrix is a row (§7.4.5): the one that agrees is
+        // kept, and the one that differs takes its default whole, the element
+        // of it that agrees too.
         let other = read("M : N");
-        assert_eq!(element(&other, 0), &ints(0, 0), "{condition}");
+        assert_eq!(element(&other, 0), &ints(1, 2), "{condition}");
         assert_eq!(element(&other, 1), &ints(0, 0), "{condition}");
         assert_eq!(
             read("S : S"),
@@ -4707,7 +4713,8 @@ fn an_ambiguous_condition_with_unpacked_branches_gives_the_common_value_or_the_d
         assert_eq!(members[4], ints(0, 0), "{condition}");
         assert_eq!(members[5], eval_sv(&scope, "ea"), "{condition}");
         // An unknown bit is not equal to itself under `==`, so two arms of
-        // one value that holds one give the default.
+        // one value that holds one differ: the element that holds it takes
+        // the default of its type, `x`, and the known one beside it is kept.
         let bits = |a: u8, b: u8| {
             Value::Array(vec![
                 Value::int(i128::from(a), 1, Sign::Unsigned),
@@ -4715,12 +4722,13 @@ fn an_ambiguous_condition_with_unpacked_branches_gives_the_common_value_or_the_d
             ])
         };
         assert_eq!(read("L : L"), bits(1, 0), "{condition}");
-        let unknown = read("U : U");
-        assert!(
-            [0, 1]
-                .into_iter()
-                .all(|index| element(&unknown, index).is_unknown()),
-            "{condition}: {unknown:?}"
+        assert_eq!(
+            read("U : U"),
+            Value::Array(vec![
+                Value::unknown(1, Sign::Unsigned),
+                Value::int(0, 1, Sign::Unsigned),
+            ]),
+            "{condition}"
         );
         // The conditional has the type of its arms where no value is read.
         assert_eq!(typed_sv(&scope, &format!("{condition} ? D : E")), ty("D"));
@@ -4734,8 +4742,142 @@ fn an_ambiguous_condition_with_unpacked_branches_gives_the_common_value_or_the_d
     assert_eq!(eval_sv(&scope, "CQ.s"), Value::string(""));
     assert_eq!(eval_sv(&scope, "CQ.m[0]").to_i128(), Some(0));
     assert_eq!(eval_sv(&scope, "CU[0]"), Value::unknown(1, Sign::Unsigned));
+    assert_eq!(eval_sv(&scope, "CU[1]"), Value::int(0, 1, Sign::Unsigned));
     assert_eq!(typed_sv(&scope, "runtime_pick ? D : E"), ty("D"));
     assert_eq!(ty("V"), ty("D"));
+}
+
+/// IEEE 1800-2017 §11.4.11 combines two arrays that differ under an
+/// ambiguous condition element by element, where neither is associative and
+/// both hold the same number of elements: an element that matches the one at
+/// its position is returned, and one that does not gives what Table 7-1
+/// gives the type of the element. So `'{1, 2}` and `'{1, 4}` give `'{1, 0}`,
+/// where the default of the whole array, `'{0, 0}`, was given before. A
+/// known condition reads the arm it selects.
+///
+/// The elements correspond by position, whatever bounds each array was
+/// declared with (§6.22.2). The element is what one index reads (§7.4.5): a
+/// vector that differs in one bit is defaulted whole, the bits that agree
+/// too, and so is a struct that differs in one member.
+#[test]
+fn an_ambiguous_condition_combines_arrays_of_one_length_element_by_element() {
+    let scope = scope_of_sv(
+        "typedef struct { int a; byte b; } s_t; \
+         localparam int D[2] = '{1, 2}, E[2] = '{1, 4}, G[2] = '{3, 2}, H[2] = '{3, 4}; \
+         localparam logic [3:0] A[2:1] = '{4'hc, 4'ha}; localparam logic [3:0] B[-1:0] = '{4'hd, 4'ha}; \
+         localparam logic [3:0] W[2] = '{4'b1x00, 4'ha}; \
+         localparam s_t SA[2] = '{'{1, 2}, '{3, 4}}, SB[2] = '{'{1, 2}, '{3, 5}}; \
+         localparam real RA[2] = '{1.5, 2.5}, RB[2] = '{1.5, 3.5}; \
+         localparam string TA[2] = '{\"ab\", \"cd\"}, TB[2] = '{\"ab\", \"ce\"}; \
+         localparam logic X = 1'bx, Z = 1'bz; localparam logic [1:0] X2 = 2'bx0; \
+         localparam int CX[2] = X ? D : E, CZ[2] = Z ? E : D;",
+    );
+    let ints = |a: i128, b: i128| {
+        Value::Array(vec![
+            Value::int(a, 32, Sign::Signed),
+            Value::int(b, 32, Sign::Signed),
+        ])
+    };
+    let record = |a: i128, b: i128| {
+        Value::Struct(vec![
+            Value::int(a, 32, Sign::Signed),
+            Value::int(b, 8, Sign::Signed),
+        ])
+    };
+    let nibbles = Value::Array(vec![
+        Value::unknown(4, Sign::Unsigned),
+        Value::int(0xa, 4, Sign::Unsigned),
+    ]);
+    assert_eq!(eval_sv(&scope, "1 ? D : E"), ints(1, 2));
+    assert_eq!(eval_sv(&scope, "0 ? D : E"), ints(1, 4));
+    for condition in ["X", "Z", "X2", "1'bx", "1'bz"] {
+        let read = |arms: &str| eval_sv(&scope, &format!("{condition} ? {arms}"));
+        // The element that agrees is kept, in either position and whichever
+        // arm is written first; the other takes the default of an `int`.
+        assert_eq!(read("D : E"), ints(1, 0), "{condition}");
+        assert_eq!(read("E : D"), ints(1, 0), "{condition}");
+        assert_eq!(read("D : G"), ints(0, 2), "{condition}");
+        assert_eq!(read("D : H"), ints(0, 0), "{condition}");
+        // `A[2]` stands beside `B[-1]` and `A[1]` beside `B[0]`. The vectors
+        // `4'hc` and `4'hd` differ in one bit and give `4'hx`, not `4'b110x`.
+        assert_eq!(read("A : B"), nibbles, "{condition}");
+        assert_eq!(read("B : A"), nibbles, "{condition}");
+        // An element with an unknown bit is not equal to itself.
+        assert_eq!(read("W : W"), nibbles, "{condition}");
+        // Each element takes the default of its own type.
+        assert_eq!(
+            read("SA : SB"),
+            Value::Array(vec![record(1, 2), record(0, 0)]),
+            "{condition}"
+        );
+        assert_eq!(
+            read("RA : RB"),
+            Value::Array(vec![Value::Real(1.5), Value::Real(0.0)]),
+            "{condition}"
+        );
+        assert_eq!(
+            read("TA : TB"),
+            Value::Array(vec![Value::string("ab"), Value::string("")]),
+            "{condition}"
+        );
+    }
+    assert_eq!(eval_sv(&scope, "CX"), ints(1, 0));
+    assert_eq!(eval_sv(&scope, "CZ"), ints(1, 0));
+}
+
+/// The same rule in a constant function, for the function of #1492: a
+/// fixed-size array, and a dynamic array and a queue, which keep their two
+/// elements when the arms hold as many. Two variable-size arms of different
+/// lengths give what Table 7-1 gives the type, an array of no element.
+#[test]
+fn an_ambiguous_condition_combines_the_arrays_of_a_constant_function_element_by_element() {
+    let scope = scope_of_sv(
+        "function automatic int f(); int d[2] = '{1, 2}; int e[2] = '{1, 4}; int g[2]; \
+         g = 1'bx ? d : e; return g[0] * 10 + g[1]; endfunction \
+         function automatic int high(); int d[2] = '{1, 2}; int e[2] = '{1, 4}; int g[2]; \
+         g = 1'bz ? d : e; return g[0] * 10 + g[1]; endfunction \
+         function automatic int fixed(input logic c); int d[2] = '{1, 2}; int e[2] = '{1, 4}; int g[2]; \
+         g = c ? d : e; return g[0] * 10 + g[1]; endfunction \
+         function automatic int dynamic(input logic c, input int first, input int count); \
+         int d[] = '{1, 2}; int e[]; int g[]; \
+         if (count == 2) e = '{first, 4}; else e = '{first}; \
+         g = c ? d : e; if (g.size() != 2) return g.size(); \
+         return 200 + g[0] * 10 + g[1]; endfunction \
+         function automatic int queued(input logic c, input int first, input int count); \
+         int q[$]; int r[$]; int s[$]; q.push_back(1); q.push_back(2); \
+         r.push_back(first); if (count == 2) r.push_back(4); \
+         s = c ? q : r; if (s.size() != 2) return s.size(); \
+         return 200 + s[0] * 10 + s[1]; endfunction \
+         localparam int P = f(), HIGH = high();",
+    );
+    for (call, value) in [
+        ("P", 10),
+        ("HIGH", 10),
+        ("fixed(1'bx)", 10),
+        ("fixed(1'bz)", 10),
+        ("fixed(1'b1)", 12),
+        ("fixed(1'b0)", 14),
+        // Two elements are kept: the one that agrees, and the default of the
+        // one that does not.
+        ("dynamic(1'bx, 1, 2)", 210),
+        ("dynamic(1'bz, 1, 2)", 210),
+        ("dynamic(1'bx, 3, 2)", 200),
+        ("dynamic(1'bx, 1, 1)", 0),
+        ("dynamic(1'bz, 1, 1)", 0),
+        ("dynamic(1'b1, 1, 2)", 212),
+        ("dynamic(1'b0, 1, 2)", 214),
+        ("dynamic(1'b0, 1, 1)", 1),
+        ("queued(1'bx, 1, 2)", 210),
+        ("queued(1'bz, 1, 2)", 210),
+        ("queued(1'bx, 3, 2)", 200),
+        ("queued(1'bx, 1, 1)", 0),
+        ("queued(1'bz, 1, 1)", 0),
+        ("queued(1'b1, 1, 2)", 212),
+        ("queued(1'b0, 1, 2)", 214),
+        ("queued(1'b0, 1, 1)", 1),
+    ] {
+        assert_eq!(eval_sv(&scope, call).to_i128(), Some(value), "{call}");
+    }
 }
 
 /// The same rule in a constant function: a local of an unpacked type takes
@@ -4800,12 +4942,25 @@ fn an_ambiguous_condition_with_unpacked_branches_reads_both_arms() {
          function automatic int same_pops(); int idx[$]; int a[2][2] = '{'{5, 6}, '{7, 8}}; int f[2]; \
          idx.push_back(0); idx.push_back(0); \
          f = 1'bx ? a[idx.pop_front()] : a[idx.pop_front()]; return idx.size() * 100 + f[0] * 10 + f[1]; endfunction \
+         function automatic int part_pops(input logic c); int idx[$]; int a[2][2] = '{'{5, 6}, '{5, 8}}; \
+         int f[2]; idx.push_back(0); idx.push_back(1); \
+         f = c ? a[idx.pop_front()] : a[idx.pop_front()]; return idx.size() * 100 + f[0] * 10 + f[1]; endfunction \
          localparam int AMBIGUOUS = pops(1'bx), KNOWN = pops(1'b1), BOTH = same_pops(); \
          localparam int D[2] = '{5, 6}; localparam logic X = 1'bx; int RT[2]; logic runtime_pick;",
     );
     assert_eq!(eval_sv(&scope, "AMBIGUOUS").to_i128(), Some(0));
     assert_eq!(eval_sv(&scope, "KNOWN").to_i128(), Some(156));
     assert_eq!(eval_sv(&scope, "BOTH").to_i128(), Some(56));
+    // Each arm pops once and the rows are combined: the first element, which
+    // agrees, is kept. A known condition pops once, for the arm it selects.
+    for (call, value) in [
+        ("part_pops(1'bx)", 50),
+        ("part_pops(1'bz)", 50),
+        ("part_pops(1'b1)", 156),
+        ("part_pops(1'b0)", 156),
+    ] {
+        assert_eq!(eval_sv(&scope, call).to_i128(), Some(value), "{call}");
+    }
     let mut diagnostics = Diagnostics::new();
     assert_eq!(
         eval_sv_diags(&scope, "1 ? D : RT", &mut diagnostics),
