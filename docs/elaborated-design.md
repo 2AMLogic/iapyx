@@ -278,6 +278,11 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   `` `default_nettype none `` elaboration reports the directive at that
   identifier and declares nothing.
 
+  The directive can be used only outside of design elements (IEEE 1800
+  §22.8), and of module definitions in Verilog-2005 (IEEE 1364-2005
+  §19.2). One written inside is an error at the directive, and the type
+  in force before it stays in force.
+
   An input expression can declare a net for a bare name or an operand of
   an operator, concatenation, replication, call or select index. For
   example, `leaf u(.p(~x));` declares `x` and `leaf v(.p(w[i]));` can

@@ -1,0 +1,3 @@
+| Construct | Icarus Verilog 13.0 | Verilator 5.054 | iapyx | Clause |
+|---|---|---|---|---|
+| A packed dimension after the operator in `var type(x) [1:0] pv;`, an unknown name in `var type(nope) v;` and a void function call in `var type(f()) v;` | refuses each with `syntax error` | rejects the range, the unknown name and the use of a void function as a value | reports each error at the brackets, name or call respectively | Annex A.2.2.1 gives `type ( expression )` no packed dimension. A void function returns no value (IEEE 1800 §13.4). Measured on 2027-01-02 in `tests/elaboration_differential/declarations_typed_by_the_type_operator.rs::a_range_after_the_type_operator_and_an_operand_of_no_type_are_refused`. |

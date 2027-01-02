@@ -1509,6 +1509,7 @@ impl Evaluator<'_> {
         let previous = self.lookup_site.and_then(|site| {
             site.replace(Some(LookupSite {
                 path: node.clone(),
+                type_reference: self.in_type_reference && !want,
                 diagnosed: false,
             }))
         });

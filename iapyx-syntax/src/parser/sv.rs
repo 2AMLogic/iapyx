@@ -244,11 +244,23 @@ impl<'s> Parser<'s> {
     }
 
     /// The optional `: name` after `endmodule`, `endpackage`,
-    /// `endinterface` or another declaration terminator (§A.1.3, §13.3, §13.4).
+    /// `endprimitive` or another closing keyword. The label is one
+    /// identifier (§A.1.2, §A.2.7, §A.5.1): a keyword and a scoped name are
+    /// none.
     pub(super) fn end_label(&mut self) {
-        if self.at(COLON) && matches!(self.nth(1), IDENT | ESCAPED_IDENT | KW_new) {
+        if self.eat(COLON) {
+            self.name();
+        }
+    }
+
+    /// The optional label after `endfunction`: the name of the function, or
+    /// the `new` of a constructor (§A.1.9, §A.2.6).
+    pub(super) fn function_end_label(&mut self) {
+        if self.at(COLON) && self.nth(1) == KW_new {
             self.bump();
             self.method_name();
+        } else {
+            self.end_label();
         }
     }
 
@@ -257,10 +269,10 @@ impl<'s> Parser<'s> {
     /// it closes (§A.4.2, §A.6.11), so one after a block with none is
     /// reported at the label.
     pub(super) fn optional_name_end_label(&mut self, named: bool, block: &str) {
-        if !named && self.at(COLON) && matches!(self.nth(1), IDENT | ESCAPED_IDENT | KW_new) {
+        if !named && self.at(COLON) && matches!(self.nth(1), IDENT | ESCAPED_IDENT) {
             self.bump();
             self.error(format!("a closing label requires a named {block}"));
-            self.method_name();
+            self.name();
             return;
         }
         self.end_label();

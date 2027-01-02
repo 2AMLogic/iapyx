@@ -513,6 +513,7 @@ impl<'a> FormalTypes<'a> {
         let pending = match ast::Item::from_node(item.clone()) {
             ast::Item::Param(decl) => Pending::Parameters(decl),
             ast::Item::Typedef(decl) => Pending::Typedef(decl),
+            ast::Item::Event(decl) => Pending::Event(decl),
             ast::Item::Var(decl) if self.waits_ahead(waiting, &decl) => return Some(false),
             ast::Item::Var(decl) => Pending::Variable(decl),
             _ => return Some(false),
@@ -613,6 +614,19 @@ impl<'a> FormalTypes<'a> {
         match pending {
             Pending::Completion(index) => self.read_completion(evaluator, declaring, frame, *index),
             Pending::Variable(decl) => self.read_variable(evaluator, declaring, frame, decl),
+            Pending::Event(decl) => {
+                // An event can supply a later port's type, including its
+                // dimensions, but cannot complete an earlier direction.
+                for item in event_items(decl) {
+                    if let Some(name) = item.name() {
+                        let ty = frame.read_declarations(evaluator, |inner| {
+                            inner.with_dimensions(&DataType::Event, &item)
+                        });
+                        frame.bind_argument_type(name, Some(&ty));
+                    }
+                }
+                Some(())
+            }
             Pending::Parameters(decl) => frame
                 .declare_parameters(evaluator, decl, FrameMode::CheckConstant)
                 .ok(),
@@ -687,6 +701,9 @@ impl<'a> FormalTypes<'a> {
                 .map(str::to_owned)
                 .collect(),
             Pending::Variable(decl) => declared_names(decl.syntax()),
+            Pending::Event(decl) => event_items(decl)
+                .filter_map(|item| item.name().map(|name| identifier_key(name).to_owned()))
+                .collect(),
             Pending::Parameters(decl) => declared_names(decl.syntax()),
             Pending::Typedef(decl) => declared_names(decl.syntax()),
         };
@@ -699,7 +716,9 @@ impl<'a> FormalTypes<'a> {
                 continue;
             }
             let local = match &pending {
-                Pending::Variable(_) => Local::Variable(Binding::variable(DataType::Error), None),
+                Pending::Variable(_) | Pending::Event(_) => {
+                    Local::Variable(Binding::variable(DataType::Error), None)
+                }
                 Pending::Typedef(_) => Local::ConstantOrType(Binding::Type(DataType::Error)),
                 _ => Local::ConstantOrType(Binding::Value {
                     ty: DataType::Error,
@@ -868,6 +887,7 @@ enum Pending {
     /// A variable declaration at its place, one that completes an argument
     /// included.
     Variable(ast::VarDecl),
+    Event(SyntaxNode),
     Parameters(ast::ParamDecl),
     Typedef(ast::TypedefDecl),
 }
@@ -899,6 +919,11 @@ fn read_now(scope: &Bindings, frame: &Frame<'_>) -> Bindings {
         }
     }
     scope
+}
+
+fn event_items(decl: &SyntaxNode) -> impl Iterator<Item = ast::DeclItem> {
+    decl.child_nodes(SyntaxKind::DECL_ITEM)
+        .filter_map(ast::DeclItem::cast)
 }
 
 /// The names a declaration of the body declares, the members of an enum it
