@@ -19518,6 +19518,144 @@ fn a_constant_function_runs_with_the_parameters_of_each_instance() {
     assert_eq!(value("top.blk.R"), integer(8));
 }
 
+/// Each branch of an `if` is a statement or a null statement (IEEE
+/// 1364-2005 §9.4; IEEE 1800-2017 §12.4): in a constant function a lone `;`
+/// where the condition holds runs nothing, and the statement after `else`
+/// runs where it does not hold, as with `begin end` in its place. The values
+/// select the generate blocks of the hierarchy (#1515).
+#[test]
+fn a_null_first_branch_of_an_if_leaves_the_else_branch_of_a_constant_function() {
+    for null in [";", "begin end"] {
+        let program = format!(
+            concat!(
+                "module top;\n",
+                "  function integer f(input integer c);\n",
+                "    begin f = 5; if (c) {null} else f = 9; end\n",
+                "  endfunction\n",
+                "  localparam P1 = f(1), P2 = f(0);\n",
+                "  if (P1 == 5) begin : right wire w; end\n",
+                "  if (P1 == 9) begin : wrong wire w; end\n",
+                "endmodule\n",
+            ),
+            null = null
+        );
+        for (language, found) in both_languages(&program) {
+            let context = format!("{language}, `{null}`: {}", found.render());
+            assert!(found.diagnostics.is_empty(), "{context}");
+            assert!(found.design.is_complete(), "{context}");
+            let integer = |n: u64| Some(Const::int(n, 32, true));
+            assert_eq!(value_of(&found, "top.P1"), integer(5), "{context}");
+            assert_eq!(value_of(&found, "top.P2"), integer(9), "{context}");
+            assert!(
+                matches!(found.design.find("top.right.w"), Some(Found::Object(_))),
+                "{context}"
+            );
+            assert_eq!(found.design.find("top.wrong"), None, "{context}");
+            assert_eq!(found.design.find("top.wrong.w"), None, "{context}");
+        }
+    }
+}
+
+/// A null statement written as a branch is not a branch left out: the
+/// statement beside it keeps its side of the condition, an `if` of one null
+/// branch runs nothing, and an `else` after a null branch belongs to the
+/// nearest `if` (IEEE 1364-2005 §9.4; IEEE 1800-2017 §12.4).
+#[test]
+fn a_written_null_branch_of_an_if_is_told_from_an_absent_else_in_a_constant_function() {
+    // The statement after `f = 5;`, and `f(a, b)` for (0, 0), (0, 1), (1, 0)
+    // and (1, 1).
+    for (body, expected) in [
+        ("if (a) f = 9; else ;", [5, 5, 9, 9]),
+        ("if (a) ;", [5, 5, 5, 5]),
+        ("if (a) ; else f = 9;", [9, 9, 5, 5]),
+        ("if (a) ; else ;", [5, 5, 5, 5]),
+        ("if (a) if (b) ; else f = 9;", [5, 5, 9, 5]),
+        ("if (a) if (b) ; else ; else f = 9;", [9, 9, 5, 5]),
+        ("if (a) ; else if (b) ; else f = 9;", [9, 5, 5, 5]),
+    ] {
+        let program = format!(
+            concat!(
+                "module top;\n",
+                "  function integer f(input integer a, input integer b);\n",
+                "    begin f = 5; {body} end\n",
+                "  endfunction\n",
+                "  localparam P00 = f(0, 0), P01 = f(0, 1), P10 = f(1, 0), P11 = f(1, 1);\n",
+                "endmodule\n",
+            ),
+            body = body
+        );
+        for (language, found) in both_languages(&program) {
+            let context = format!("{language}, `{body}`: {}", found.render());
+            assert!(found.diagnostics.is_empty(), "{context}");
+            let values = ["top.P00", "top.P01", "top.P10", "top.P11"]
+                .map(|path| displayed(&parameter_value(&found, path)));
+            assert_eq!(values, expected.map(|value| value.to_string()), "{context}");
+        }
+    }
+}
+
+/// The branch a call does not run is checked and not executed, on either
+/// side of a null branch: a system function that is not constant is
+/// accepted where the call skips it and reported where the call runs it,
+/// and a name no scope declares is reported in both (IEEE 1800-2017 §13.4.3).
+#[test]
+fn the_branch_beside_a_null_branch_is_checked_where_a_constant_call_skips_it() {
+    let program = |body: &str, call: &str| {
+        format!(
+            concat!(
+                "module top;\n",
+                "  function automatic int f(input int c);\n",
+                "    f = 5;\n",
+                "    {body}\n",
+                "  endfunction\n",
+                "  localparam int P = {call};\n",
+                "endmodule\n",
+            ),
+            body = body,
+            call = call
+        )
+    };
+    // The body, the call that skips its assignment and the call that runs it.
+    for (body, skips, runs) in [
+        ("if (c) ; else f = $random();", "f(1)", "f(0)"),
+        ("if (c) f = $random(); else ;", "f(0)", "f(1)"),
+        ("if (c) begin end else f = $random();", "f(1)", "f(0)"),
+    ] {
+        let found = systemverilog(&program(body, skips));
+        assert!(found.diagnostics.is_empty(), "`{body}`: {}", found.render());
+        assert_eq!(
+            displayed(&parameter_value(&found, "top.P")),
+            "5",
+            "`{body}`"
+        );
+        let found = systemverilog(&program(body, runs));
+        let column = 5 + body.find("$random").unwrap();
+        assert_eq!(
+            problems(&found, Severity::Error),
+            [format!(
+                "top.sv:4:{column}: `$random` is not a constant system function"
+            )],
+            "`{body}`"
+        );
+    }
+    for (body, call) in [
+        ("if (c) ; else f = absent;", "f(1)"),
+        ("if (c) ; else f = absent;", "f(0)"),
+        ("if (c) f = absent; else ;", "f(0)"),
+        ("if (c) f = absent; else ;", "f(1)"),
+    ] {
+        let found = systemverilog(&program(body, call));
+        let column = 5 + body.find("absent").unwrap();
+        assert_eq!(
+            problems(&found, Severity::Error),
+            [format!(
+                "top.sv:4:{column}: `absent` is not a name this scope knows"
+            )],
+            "`{body}` called as `{call}`"
+        );
+    }
+}
+
 /// A system function written as an override gives the child's parameter its
 /// value, with or without a function of the design among its arguments.
 #[test]

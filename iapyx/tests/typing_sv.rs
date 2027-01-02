@@ -6340,6 +6340,8 @@ fn a_constant_function_iterates_with_foreach() {
          function automatic int fe_long(); longint v; int n = 0; foreach (v[i]) n++; return n; endfunction \
          function automatic int fe_vec(); logic [3:0] v; int n = 0; foreach (v[i]) n = n * 10 + i; return n; endfunction \
          function automatic int fe_enum(); e2_t e; int n = 0; foreach (e[i]) n = n * 10 + i; return n; endfunction \
+         function automatic int fe_packed_enum(); e2_t [2:1] a[2]; int n = 0; \
+         foreach (a[, i, j]) n = n * 100 + i * 10 + j; return n; endfunction \
          function automatic int fe_empty_body(); int L[3]; int n = 0; foreach (L[i]) ; foreach (L[i]) n++; return n; endfunction \
          function automatic int fe_one(); int L[2:2]; int n = 0; \
          foreach (L[i]) begin L[i] = i * 3; n = n * 10 + i; end return n * 10 + L[2]; endfunction \
@@ -6394,6 +6396,7 @@ fn a_constant_function_iterates_with_foreach() {
         ("fe_long()", 64),
         ("fe_vec()", 3_210),
         ("fe_enum()", 10),
+        ("fe_packed_enum()", 21_201_110),
         ("fe_empty_body()", 3),
         ("fe_one()", 26),
         ("fe_no_variable()", 7),
@@ -16773,6 +16776,44 @@ fn a_runtime_system_function_in_an_index_of_an_untaken_statement_is_accepted() {
     );
 }
 
+/// A null statement as the first branch of an `if` leaves the statement
+/// after `else` its side of the condition where typing folds the condition
+/// without running the function: the index in a branch the condition leaves
+/// is excused, and the index in the branch it takes is read, in a call an
+/// operand skips as in one that runs, as with `begin end` for the `;`.
+#[test]
+fn a_runtime_system_function_beside_a_null_branch_is_excused_where_the_condition_leaves_it() {
+    for null in [";", "begin end"] {
+        let scope = scope_of_sv(&format!(
+            "function automatic int left(); int c[2]; \
+               if (1) {null} else return c[$random()]; return 1; endfunction \
+             function automatic int taken(); int c[2]; \
+               if (0) {null} else return c[$random()]; return 1; endfunction"
+        ));
+        for call in ["left()", "1 || left()"] {
+            let mut diagnostics = Diagnostics::new();
+            assert_eq!(
+                eval_sv_diags(&scope, call, &mut diagnostics).and_then(|value| value.to_i128()),
+                Some(1),
+                "{call} with `{null}`"
+            );
+            assert!(
+                diagnostics.is_empty(),
+                "{call} with `{null}`: {diagnostics:?}"
+            );
+        }
+        for call in ["taken()", "1 || taken()"] {
+            let mut diagnostics = Diagnostics::new();
+            eval_sv_diags(&scope, call, &mut diagnostics);
+            assert_eq!(
+                diagnostics.messages(),
+                ["`$random` is not a constant system function"],
+                "{call} with `{null}`"
+            );
+        }
+    }
+}
+
 /// Where the statement runs, the evaluator reads the index, and a module
 /// variable there is reported as a bare read of it is. A type query reads
 /// the declared type alone.
@@ -26157,6 +26198,12 @@ fn foreach_headers_are_checked_without_executing_the_loop_or_call() {
             "nested after an empty loop variable",
             "k",
         ),
+        (
+            "typedef int row_t[string]; row_t a[2];",
+            "a[, j]",
+            "associative array, nested after an empty loop variable",
+            "j",
+        ),
         ("int a[2][int];", "a[i, a]", "hides the array name", "a"),
         ("int a[2][];", "a[i, a]", "hides the array name", "a"),
         ("int a[2];", "a[a]", "hides the array name", "a"),
@@ -32034,6 +32081,12 @@ fn the_wildcard_index_type_takes_no_key_iterator_and_no_foreach() {
             foreach.clone(),
         ),
         (
+            "typedef int row_t[*]; row_t a[2]; int n = 0;",
+            "foreach (a[, j]) n++;",
+            "j",
+            foreach.clone(),
+        ),
+        (
             "int a[*][2]; int n = 0;",
             "foreach (a[i, j]) n++;",
             "i",
@@ -36608,6 +36661,68 @@ fn misuses_of_a_matches_condition_are_errors() {
             diagnostics.messages()
         );
         assert!(!diagnostics.errors().is_empty(), "{source}");
+    }
+}
+
+/// A null statement is the first branch of a `matches` condition as any
+/// other statement is: the `else` branch runs where the predicate does not
+/// hold, and the variables of the pattern end before it, so a name there is
+/// the one declared outside the pattern, or an error where none is, whether
+/// or not the call runs the branch (IEEE 1800-2017 §12.6.2).
+#[test]
+fn a_null_first_branch_of_a_matches_condition_leaves_the_else_branch() {
+    let scope = scope_of_sv(
+        "function automatic int f(input int c); \
+           f = 5; \
+           if (c matches 1) ; else f = 9; \
+         endfunction \
+         function automatic int g(input int c); \
+           int t = 40; \
+           g = 5; \
+           if (c matches .t &&& t == 1) ; else g = t; \
+         endfunction \
+         function automatic int h(input int c); \
+           h = 5; \
+           if (c matches .t &&& t == 1) h = t + 1; else ; \
+         endfunction",
+    );
+    for (call, expected) in [
+        ("f(1)", 5),
+        ("f(0)", 9),
+        ("g(1)", 5),
+        // The `else` branch reads the local the pattern variable shadows.
+        ("g(0)", 40),
+        ("h(1)", 2),
+        ("h(0)", 5),
+    ] {
+        assert_eq!(eval_sv(&scope, call).to_i128(), Some(expected), "{call}");
+    }
+    // A call that runs the `;`, one that runs the `else` branch, and one an
+    // operand skips, whose body is checked without a frame.
+    for call in ["f(1)", "f(0)", "1 || f(1)"] {
+        let source = format!(
+            "module m; function automatic int f(input int c); f = 5; \
+             if (c matches .t &&& t == 1) ; else f = t; endfunction \
+             localparam int R = {call}; endmodule"
+        );
+        let (scope, diagnostics) = module_reporting_sv(&source);
+        let [error] = diagnostics.errors() else {
+            panic!("{call}: {diagnostics:?}");
+        };
+        assert!(
+            diagnostics.unsupported_constructs().is_empty(),
+            "{call}: {diagnostics:?}"
+        );
+        assert_eq!(
+            error.message, "`t` is not a name this scope knows",
+            "{call}"
+        );
+        assert_eq!(
+            error.range.start.as_usize(),
+            source.find("f = t;").unwrap() + 4,
+            "{call}"
+        );
+        assert!(scope.get("R").and_then(Binding::value).is_none(), "{call}");
     }
 }
 
