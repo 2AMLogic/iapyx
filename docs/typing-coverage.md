@@ -1726,12 +1726,12 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 
 **Rules**
 
-- `$size`, `$left`, `$right`, `$high`, `$low`, `$increment`, `$dimensions`, `$unpacked_dimensions` read a dimension of a type, dimension 1 the outermost;
-- the outermost dimension of a dynamic array and of a queue is `[0:size-1]` where a value is read, by the elements the array holds (§7.5.1, §7.10.1): `$size` gives their number, `$left` and `$low` give 0, `$right` and `$high` the index of the last element and `-1` where it holds none, and `$increment` gives `-1` at every length;
-- only length-dependent results of the outermost dimension read the value;
-- a runtime `$size` query of a dynamic array or queue expression is typed `int` without a value, and reports an error at the argument if a constant size is required but unavailable;
-- all eight queries reject a type identifier or type reference for an array with a variable-sized dimension, including queries of a fixed dimension (§20.7).
-- The dimension may be any expression (Syntax 20-8): where elaboration reads the query as the design runs it, one only a run-time value gives is typed without its value, and a constant expression refuses it.
+- `$dimensions` and `$unpacked_dimensions` return the total and unpacked dimension counts as `int`. Both are zero for a scalar `bit` or a `real`.
+- `$size`, `$left`, `$right`, `$high`, `$low` and `$increment` return a signed, four-state, 32-bit `integer`. An omitted selector means dimension 1, the outermost. IEEE 1800-2017 §20.7 gives `'x` for an out-of-range selector and for an operand with zero dimensions.
+- The outermost dimension of a dynamic array or queue is `[0:size-1]` (§7.5.1, §7.10.1). `$size` gives the element count. `$right` and `$high` give the index of the last element or `-1` for an empty array. Only these three results need the length. `$left` and `$low` give 0, and `$increment` gives `-1` at every length.
+- A runtime `$size` query of a dynamic array or queue expression has type `integer` without a value. It reports an error at the argument if a constant size is required but unavailable.
+- All eight queries reject a type identifier or type reference for an array with a variable-sized dimension, including queries of a fixed dimension (§20.7).
+- The selector must be an integral expression (Syntax 20-8). A runtime selector needs only a type during elaboration. A constant query requires a known selector.
 - An expression may select a fixed dimension or its outermost dynamic array or queue dimension (§20.7.1).
 - A string value stands as the packed constant of its characters, one byte each and one NUL byte for none (IEEE 1364-2005 §2.6.1; IEEE 1800-2017 §5.9), as Icarus Verilog 13.0 reads it, and only bounds that depend on its byte length read the value;
 - a type named with packed dimensions after it, `T [1:0]`, is a packed array of it (A.2.2.1, §7.4.1);
@@ -1741,12 +1741,14 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 
 - `array_query`
 - `query_dimensions`
+- `query_bound`
 - `read_dimension`
 - `query_arguments`
 - `type_or_expression`
 
 **Tests**
 
+- `tests/typing_sv.rs::a_missing_dimension_returns_an_all_x_integer`
 - `tests/typing_sv.rs::array_query_functions_read_the_dimensions`
 - `tests/typing_sv.rs::array_queries_read_the_elements_a_dynamic_array_or_a_queue_holds`
 - `tests/typing_sv.rs::array_queries_report_what_breaks_a_rule_where_it_is_written`
@@ -5485,7 +5487,7 @@ queries are answered by the type. Where the length is unavailable,
 `$right` and `$high` keep the bound unknown, and a known empty array still
 reads -1. For a dynamic array or queue
 expression, `$size`, `$right` and `$high` of the outermost dimension are typed
-`int` without a value, as `size` is, and report an error when a constant is
+`integer` without a value and report an error when a constant is
 required but unavailable; where the constant is only optional, as in a
 replication count or an indexed part-select base, the typing falls back to
 the runtime reading, as `q.size()` does. Given `typedef int dyn_t[]`, both
@@ -5550,7 +5552,7 @@ before. Neither reference reads a constant of either type:
 | `$increment` of a dynamic array and of a queue that hold none, one, and two or more elements | `-1` and `0`; `0` and `0`; the number of elements less one, and `0` | `-1` for each | `-1` for each (§20.7); covered by the rule tests and compared with Verilator in `array_queries_of_dynamic_arrays_and_queues_match_verilator_at_runtime` |
 | `$size(m, 2)` for `int m[][]` whose rows hold one, two and three elements | not measured | `3`, the size of the last row | an error at `m` even during type checking (§20.7.1): the requested dimension is nested and dynamically sized |
 | `localparam int N = $size(D);` for `localparam int D[] = '{1, 2, 3}` | `sorry: unpacked array parameters are not supported yet` | `Expecting expression to be constant, but can't convert a CONSDYNARRAY to constant` | 3 |
-| `int n = $size(q); int m = $right(d); int k = $increment(q);` for a queue and a dynamic array of the module, read at run time | reads `0`, `-1` and `0` | accepts them, and reads `0`, `-1` and `-1` | typed `int` without a value, as `q.size()` is; `$right` and `$high` also have no value; `$left`, `$low` and `$increment` read `0`, `0` and `-1` without a value |
+| `int n = $size(q); int m = $right(d); int k = $increment(q);` for a queue and a dynamic array of the module, read at run time | reads `0`, `-1` and `0` | accepts them, and reads `0`, `-1` and `-1` | Each query returns an `integer`. `$size`, `$right` and `$high` need the runtime length. `$left`, `$low` and `$increment` give `0`, `0` and `-1` at any length. |
 | `$bits(d)` of a dynamic array | not measured | `Unsupported: $bits for dynamic array`, then an internal fault | an error at `d` |
 | A `foreach` whose loop variable takes the elements of a dynamic array or a queue in a later dimension, `foreach (d[i, j])` over `int d[][]` of rows of 1, 2 and 3 elements, the body writing and then summing the elements; under a fixed-size array, a queue and an associative array, above a fixed size and a packed dimension, at three levels | not measured | reads them at run time, as `foreach_over_nested_dynamic_arrays_and_queues_match_verilator_at_runtime` compares | reads them in a constant function |
 | `foreach (d[i, j])` over `int d[][]` of three rows of two elements whose body gives the row it iterates `new[5]` at `j == 0`, `n` counting the passes | not measured | `15` | `6`: the bound taken when the loop over each row starts |
