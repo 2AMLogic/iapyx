@@ -3336,6 +3336,20 @@ reported. Both references refuse `{x, b} = 1;` and `{x[0], b} = 1;` with
 `real x` in a branch that is not taken
 (`untaken_real_operands_of_a_concatenation_target_are_refused_by_both`).
 
+In such a branch a part select has a width only where it is written in
+numbers, as in `v[0+:1]` or `v[3:2]`. Then `v[0+:1][0]` is an error, `v[0+:2][0]`
+is not, also where `v` has one bit, and an assignment pattern is checked for
+the width of the concatenation. A width that a parameter or a call gives, and
+the bounds of a reversed select, are left to where the statement runs, with an
+assignment pattern on the right-hand side as with any other source: `if (0)
+{a[0+:width()], b} = '{default: 1};` does not call `width`. Of the pattern only
+the calls in it are checked then. In a call that is not evaluated, as in
+`0 && f()`, the bounds are read, as those of every assignment in the function
+are. `the_width_of_a_part_select_in_a_concatenation_target_is_the_one_written`
+compares the written widths with both references: Verilator refuses
+`{a[0+:1][0], b}` in a branch that is not taken, and Icarus Verilog refuses any
+second select of a vector of one dimension, but only where the statement runs.
+
 An assignment pattern on the right-hand side is one for a vector of the
 width of the concatenation (§10.9), as Verilator reads it. The vector is
 two-state where every operand is and four-state otherwise, as the type of

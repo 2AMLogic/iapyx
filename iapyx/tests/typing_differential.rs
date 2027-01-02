@@ -11067,6 +11067,69 @@ fn the_references_part_from_the_grammar_of_a_concatenation_target() {
     }
 }
 
+/// A part select among the operands of a concatenation that is assigned is
+/// as wide as it is written (IEEE 1800-2017 §11.5.1), which decides whether
+/// a select of it is one of a single bit. Verilator refuses a second select
+/// of `a[0+:1]` in a branch that is not taken and reads one of `a[0+:2]`,
+/// also where `a` has one bit, and this crate does the same. Icarus Verilog
+/// 13.0 skips the branch, and refuses two selects of a vector of one
+/// dimension where the statement runs, whatever the width.
+#[test]
+fn the_width_of_a_part_select_in_a_concatenation_target_is_the_one_written() {
+    let needs_both = "the run pins what each reference makes of a select of a part select in a \
+                      concatenation target";
+    let have_iverilog = have_reference("iverilog", needs_both);
+    let have_verilator = have_reference("verilator", needs_both);
+    let dir = Scratch::new("iapyx-typing-differential", "concat-part-width");
+    for (name, statement, refused, iverilog_refuses) in [
+        ("guarded", "if (0) {a[0+:1][0], b} = 1;", true, false),
+        ("executed", "{a[0+:1][0], b} = 1;", true, true),
+        ("two_bits", "{a[0+:2][1], b} = '1;", false, true),
+    ] {
+        let items = format!(
+            "function automatic int f(); logic [3:0] a, b; a = 0; b = 0; {statement} \
+             return {{a, b}}; endfunction localparam int P = f();"
+        );
+        if refused {
+            let (message, at) = one_pattern_error(name, &items);
+            assert_eq!(
+                (message.as_str(), at.as_str()),
+                (
+                    "a bit select reads one bit, which no select writes again",
+                    "[0]"
+                )
+            );
+        } else {
+            let scope = typing_common::scope_of_sv(&items);
+            assert_eq!(typing_common::eval_sv(&scope, "P").to_i128(), Some(0x2f));
+        }
+        if have_iverilog {
+            let refusal = iverilog_refusal(&dir, &format!("iv_{name}"), &items);
+            assert_eq!(refusal.is_some(), iverilog_refuses, "{name}: {refusal:?}");
+        }
+        if have_verilator {
+            let refusal = verilator_refusal(&dir, &format!("vl_{name}"), &items);
+            assert_eq!(refusal.is_some(), refused, "{name}: {refusal:?}");
+        }
+    }
+    // Verilator evaluates a part select past a vector of one bit at run
+    // time and not where a constant is needed.
+    let body = "logic [0:0] a; logic [3:0] b; {a[0+:2][0], b} = '1;";
+    let scope = typing_common::scope_of_sv(&format!(
+        "function automatic int f(); {body} return {{a, b}}; endfunction"
+    ));
+    assert_eq!(typing_common::eval_sv(&scope, "f()").to_i128(), Some(31));
+    if have_verilator {
+        let source = format!(
+            "module top; initial begin automatic {} $display(\"%0d\", {{a, b}}); $finish; end \
+             endmodule\n",
+            body.replace("; logic", "; automatic logic")
+        );
+        let output = run_verilator(&dir, "past_one_bit", &source);
+        assert_eq!(output.lines().next(), Some("31"), "{output}");
+    }
+}
+
 /// A real among the operands of a concatenation that is assigned, and a
 /// select of one, are refused in a branch that is not taken by both
 /// references (IEEE 1364-2005 §5.1.14, §4.8; IEEE 1800-2017 §11.4.12,

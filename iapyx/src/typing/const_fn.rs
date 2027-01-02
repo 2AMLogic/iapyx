@@ -1095,38 +1095,56 @@ impl<'a> Evaluator<'a> {
     /// The type of a concatenation that is assigned, in a statement that is
     /// typed and not run: each operand names a variable the function may
     /// assign, of an integral type, and the whole is one unsigned vector of
-    /// their widths. `None` when an operand was reported, or is a stream,
+    /// their widths. `Err` when an operand was reported, or is a stream,
     /// which is not read yet.
-    fn concat_target(&mut self, concat: &ast::Concat) -> Option<DataType> {
+    ///
+    /// A condition can guard the indices and the bounds of a `guarded`
+    /// statement, so the declared types alone give the widths there.
+    /// `None` where they do not.
+    fn concat_target(
+        &mut self,
+        concat: &ast::Concat,
+        guarded: bool,
+    ) -> Result<Option<DataType>, ()> {
         let operands = match concat_target::concat_target_operands(concat) {
             Ok(operands) => operands,
             Err(range) => {
                 self.diags.error(range, concat_target::NO_VARIABLE);
-                return None;
+                return Err(());
             }
         };
+        let mut sized = true;
         let mut total = 0u64;
         let mut two_state = true;
         for operand in &operands.variables {
             if !self.check_writable(operand) {
-                return None;
+                return Err(());
             }
             // The rules of a statement that may not run hold here too, so
             // the right-hand side does not decide which of them reports.
-            let declared = operand.name().and_then(|name| self.scope.lookup(&[name]));
-            if let Some(Binding::Value { ty, .. }) = declared {
-                self.check_concat_operand(operand, ty).ok()?;
-            }
-            let ty = self.type_of_write_target(operand);
+            let declared = match operand.name().and_then(|name| self.scope.lookup(&[name])) {
+                Some(Binding::Value { ty, .. }) => self.check_concat_operand(operand, ty)?,
+                _ => None,
+            };
+            let ty = if guarded {
+                // The operands after this one are still checked.
+                let Some(ty) = declared else {
+                    sized = false;
+                    continue;
+                };
+                ty
+            } else {
+                self.type_of_write_target(operand)
+            };
             if ty == DataType::Error {
-                return None;
+                return Err(());
             }
             let Some(width) = ty.bit_width().filter(|_| ty.is_integral()) else {
                 self.diags.error(
                     operand.syntax().text_range(),
                     concat_target::not_integral(operand.syntax().text(), &ty),
                 );
-                return None;
+                return Err(());
             };
             total += u64::from(width);
             two_state &= ty.is_two_state();
@@ -1135,43 +1153,62 @@ impl<'a> Evaluator<'a> {
         // as a stream that is the whole target is. The width it takes is
         // not known, so the right-hand side has no type to be checked in.
         if operands.stream.is_some() {
-            return None;
+            return Err(());
+        }
+        if !sized {
+            return Ok(None);
         }
         match u32::try_from(total) {
             Ok(total) if total <= MAX_WIDTH => {
-                Some(concat_target::concat_target_type(total, two_state))
+                Ok(Some(concat_target::concat_target_type(total, two_state)))
             }
             _ => {
                 self.diags
                     .error(concat.syntax().text_range(), concat_target::too_wide(total));
-                None
+                Err(())
             }
         }
     }
 
     /// Check a write and its operator in a function body without running it.
-    fn check_update(&mut self, node: &SyntaxNode) {
+    /// Gives the expressions whose calls are still to be checked: those of a
+    /// `guarded` write to a concatenation that were not typed, because the
+    /// statement may not run (see [`Self::concat_target`]).
+    fn check_update(&mut self, node: &SyntaxNode, guarded: bool) -> Vec<SyntaxNode> {
         use SyntaxKind::*;
         let Some(target) = node
             .child_node(LVALUE)
             .and_then(|lvalue| ast::Lvalue::from_syntax(lvalue).expr())
         else {
-            return;
+            return Vec::new();
         };
         if ast::PathExpr::cast(target.clone()).is_some_and(|path| !self.check_writable(&path)) {
-            return;
+            return Vec::new();
         }
+        let value = ast::BlockingAssign::cast(node.clone()).and_then(|assign| assign.value());
+        let mut untyped = Vec::new();
         // A concatenation is one unsigned vector of the variables it names
         // (IEEE 1364-2005 §9.2; IEEE 1800-2017 §10.4.1, §11.4.12).
         let ty = match ast::Concat::cast(target.clone()) {
-            Some(concat) => match self.concat_target(&concat) {
-                Some(ty) => ty,
-                None => return,
-            },
+            Some(concat) => {
+                let Ok(ty) = self.concat_target(&concat, guarded) else {
+                    return untyped;
+                };
+                if guarded {
+                    untyped.push(target.clone());
+                }
+                let Some(ty) = ty else {
+                    // Without its width a pattern has no type to be checked
+                    // in. It is checked in full where the statement runs.
+                    untyped.extend(value);
+                    return untyped;
+                };
+                ty
+            }
             None => self.type_of(&target),
         };
         if ty == DataType::Error {
-            return;
+            return untyped;
         }
         let operator = node
             .children_with_tokens()
@@ -1180,7 +1217,6 @@ impl<'a> Evaluator<'a> {
                 DASH2 => Some(DASH),
                 kind => kind.compound_assignment_operator(),
             });
-        let value = ast::BlockingAssign::cast(node.clone()).and_then(|assign| assign.value());
         match (operator, value) {
             (Some(operator), Some(value)) => {
                 let rhs = SyntaxElement::Node(value);
@@ -1195,6 +1231,7 @@ impl<'a> Evaluator<'a> {
             (None, Some(value)) => self.check_assignment(&value, &ty),
             (None, None) => {}
         }
+        untyped
     }
 
     /// Check each referenced body once, including calls reached through
@@ -3028,7 +3065,10 @@ impl Frame<'_> {
                     }
                 }
                 BLOCKING_ASSIGN | INC_DEC_STMT => {
-                    self.read_declarations(evaluator, |inner| inner.check_update(&node));
+                    let guarded = mode == FrameMode::CheckDeclarations;
+                    let untyped = self
+                        .read_declarations(evaluator, |inner| inner.check_update(&node, guarded));
+                    pending.extend(untyped.into_iter().rev().map(Visit::Node));
                     continue;
                 }
                 IF_STMT if evaluator.skipped_reads.is_some() => {

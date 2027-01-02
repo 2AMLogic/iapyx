@@ -38995,8 +38995,8 @@ fn a_select_in_a_concatenation_target_is_judged_alike_on_every_path() {
     const QUEUE_SLICE: &str = "an operand of a concatenation that is assigned shall be of an \
                                integral type, and `q[0:1]` has type `byte $ [$]`";
     let locals = "real x; real xs[2]; byte q[$:7] = '{1, 2, 3}; int m[4]; int d[]; string str; \
-                  logic [3:0] v; logic [1:0][3:0] w; struct { int y; } u; bit [3:0] a; \
-                  struct packed { bit [3:0] x, y; } [3:0] p;";
+                  logic [3:0] v; logic [0:0] o; logic [1:0][3:0] w; struct { int y; } u; \
+                  bit [3:0] a; struct packed { bit [3:0] x, y; } [3:0] p;";
     for (target, expected) in [
         ("{x[0], a}", Some(NO_REAL_BITS)),
         ("{a, {x[1:0]}}", Some(NO_REAL_BITS)),
@@ -39020,6 +39020,17 @@ fn a_select_in_a_concatenation_target_is_judged_alike_on_every_path() {
         ("{str[0:1], a}", Some("`string` has no bits to select")),
         ("{v[0][0], a}", Some(ONE_BIT)),
         ("{w[1][0][0], a}", Some(ONE_BIT)),
+        // The width of a part select is the one written, not the declared
+        // one: one bit of a vector of four, and two over a vector of one.
+        ("{v[0+:1][0], a}", Some(ONE_BIT)),
+        ("{v[3-:2-1][0], a}", Some(ONE_BIT)),
+        ("{v[1:1][0], a}", Some(ONE_BIT)),
+        ("{v[2:0][1+:1][0], a}", Some(ONE_BIT)),
+        ("{v[0+:2][0][0], a}", Some(ONE_BIT)),
+        ("{w[0+:1][0][0][0], a}", Some(ONE_BIT)),
+        ("{v[0+:2][0], v[3:2][1], a}", None),
+        ("{o[0+:2][0], a}", None),
+        ("{w[0+:1][0][0], a}", None),
         ("{v[1:0].size, a}", Some(NOT_A_VARIABLE)),
         ("{p[1:0][0].x, a}", None),
         ("{p[1:0][1], p[3].y[1:0], w[1:0][0][2], v[1+:2], a}", None),
@@ -39053,17 +39064,104 @@ fn a_select_in_a_concatenation_target_is_judged_alike_on_every_path() {
             }
         }
     }
-    // An index or a bound the condition guards is not read.
     let (value, diagnostics) = concat_target_call(
-        "function automatic int never(); return never(); endfunction",
+        "",
         "int",
-        &format!(
-            "{locals} if (0) {{p[never()].x, m[never()][3:0], v[0:3], w[never()+:1], a}} = 1; \
-             {{p[1:0][0].x, a}} = 8'hc5; return {{p[0], a}};"
-        ),
+        &format!("{locals} {{p[1:0][0].x, a}} = 8'hc5; return {{p[0], a}};"),
     );
     assert!(diagnostics.is_empty(), "{:?}", diagnostics.messages());
     assert_eq!(value.and_then(|value| value.to_i128()), Some(0xc05));
+    let (value, diagnostics) = concat_target_call(
+        "",
+        "int",
+        &format!("{locals} {{o[0+:2][0], a}} = '1; return {{o, a}};"),
+    );
+    assert!(diagnostics.is_empty(), "{:?}", diagnostics.messages());
+    assert_eq!(value.and_then(|value| value.to_i128()), Some(31));
+}
+
+/// A condition that guards an assignment to a concatenation can guard the
+/// indices and the bounds of its operands too, so none is read in a branch
+/// that is not taken, whatever the right-hand side is: a call in an index, a
+/// bound or a width does not run, and a reversed part select or a width a
+/// parameter gives is not judged. What needs no bound is still an error
+/// there: an operand that is no integral variable, a pattern that does not
+/// fit a width written in numbers, and a pattern that is the argument of a
+/// call. Where the statement runs the same bounds are read and the pattern
+/// is checked in full.
+#[test]
+fn a_guarded_bound_in_a_concatenation_target_is_not_read() {
+    const DEEP: &str = "constant functions call one another deeper than 64 levels";
+    const REVERSED: &str = "the left bound of a part-select is on the wrong side of its right \
+                            bound for the declared direction";
+    const COUNT: &str = "the assignment pattern has 2 values, and `logic [5:0]` has 6 elements";
+    let declarations = "localparam ONE = 1, TWO = 2; \
+         function automatic int width_of(input int n); if (n == 0) return 2; \
+         return width_of(n - 1); endfunction \
+         function automatic int sum(input int n[2]); return n[0] + n[1]; endfunction";
+    let locals = "logic [3:0] a = 0, b = 0; logic [1:0][3:0] w; int m[4]; real x;";
+    let messages_of = |body: &str| {
+        let (value, diagnostics) =
+            concat_target_call(declarations, "int", &format!("{locals} {body} return 42;"));
+        let value = value.and_then(|value| value.to_i128());
+        assert_eq!(value, diagnostics.is_empty().then_some(42), "{body}");
+        diagnostics.messages()
+    };
+    for (target, where_it_runs) in [
+        ("{a[0+:width_of(65)], b}", DEEP),
+        ("{a[width_of(65)-:2], b}", DEEP),
+        ("{a[width_of(65):0], b}", DEEP),
+        ("{w[0+:width_of(65)], b}", DEEP),
+        ("{m[width_of(65)][1:0], b}", DEEP),
+        ("{a[0:3], b}", REVERSED),
+        (
+            "{a[0+:ONE][0], b}",
+            "a bit select reads one bit, which no select writes again",
+        ),
+        (
+            "{a[0+:0], b}",
+            "the width of an indexed part-select shall be positive",
+        ),
+    ] {
+        for value in ["'1", "'{default: 1}"] {
+            let statement = format!("{target} = {value};");
+            for body in [
+                format!("if (0) {statement}"),
+                format!("if (1) b = 0; else begin {statement} end"),
+            ] {
+                assert!(
+                    messages_of(&body).is_empty(),
+                    "{body}: {:?}",
+                    messages_of(&body)
+                );
+            }
+            assert_eq!(messages_of(&statement), [where_it_runs], "{statement}");
+        }
+    }
+    for (statement, expected) in [
+        // An operand beside one whose width is not known.
+        (
+            "{a[0+:width_of(65)], x} = '{default: 1};",
+            "an operand of a concatenation that is assigned shall be of an integral type, and \
+             `x` has type `real`",
+        ),
+        ("{a[width_of(65)+:2], b} = '{1, 1};", COUNT),
+        (
+            "{m[sum('{1, 2, 3})][3:0], b} = '{default: 1};",
+            "the assignment pattern has 3 values, and `int $ [0:1]` has 2 elements",
+        ),
+        (
+            "{a[0+:width_of(65)], b} = '{default: sum('{1, 2, 3})};",
+            "the assignment pattern has 3 values, and `int $ [0:1]` has 2 elements",
+        ),
+    ] {
+        let body = format!("if (0) {statement}");
+        assert_eq!(messages_of(&body), [expected], "{body}");
+    }
+    // A width only a parameter gives is left to where the statement runs.
+    let statement = "{a[0+:TWO], b} = '{1, 1};";
+    assert!(messages_of(&format!("if (0) {statement}")).is_empty());
+    assert_eq!(messages_of(statement), [COUNT]);
 }
 
 /// An operator and a step read an operand that names no element as an

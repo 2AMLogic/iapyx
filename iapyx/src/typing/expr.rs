@@ -239,9 +239,12 @@ pub(super) enum DeclaredSelection {
     /// string, or a bit or an element of an integral type.
     One(DataType),
     /// A slice of a queue, a queue without a bound, or a part select of an
-    /// integral type, given as wide as what it selects from, since its
-    /// bounds are not read.
+    /// integral type whose width is written in numbers alone.
     Slice(DataType),
+    /// A part select of an integral type whose width only its bounds give,
+    /// which are not read. The type is as wide as what it selects from, so
+    /// it tells what a select of it takes and not how many bits it has.
+    Unsized(DataType),
     /// A slice of a fixed unpacked array.
     FixedSlice,
 }
@@ -2323,8 +2326,67 @@ impl Evaluator<'_> {
         if one_index {
             return Ok(One(layout.selected(None)));
         }
-        let range = layout.range;
-        Ok(Slice(layout.selected(Some(range))))
+        Ok(match self.written_range(&layout, &exprs, operator) {
+            Some(range) => Slice(layout.selected(Some(range))),
+            None => {
+                let range = layout.range;
+                Unsized(layout.selected(Some(range)))
+            }
+        })
+    }
+
+    /// The range a part select of the first dimension of `layout` takes,
+    /// where its width is written in numbers alone: both bounds of
+    /// `[msb:lsb]`, or the width of `[base+:width]`, whose base is not read.
+    /// `None` for any other width, and for one no part select has, which is
+    /// reported where the statement runs.
+    fn written_range(
+        &mut self,
+        layout: &PackedLayout,
+        exprs: &[SyntaxNode],
+        operator: Option<SyntaxKind>,
+    ) -> Option<Range> {
+        let [left, right] = exprs else {
+            return None;
+        };
+        let right = self.written_number(right)?;
+        let range = match operator {
+            None => {
+                let left = self.written_number(left)?;
+                if layout.part_select_reversed(left, right) {
+                    return None;
+                }
+                Range::new(left, right)
+            }
+            Some(_) if right <= 0 => return None,
+            Some(kind) => layout.indexed_range(None, right - 1, kind == SyntaxKind::PLUS_COLON),
+        };
+        let width = range.width().saturating_mul(layout.element_width);
+        checked_width(width, "the select").is_ok().then_some(range)
+    }
+
+    /// The value of a bound written in numbers and operators alone. A name
+    /// gives none, a parameter included, since the condition that guards a
+    /// statement can test it, and neither does a call.
+    fn written_number(&mut self, node: &SyntaxNode) -> Option<i128> {
+        use SyntaxKind::*;
+        let numbers_alone = node.descendants().all(|inner| {
+            matches!(
+                inner.kind(),
+                NUMBER | PAREN_EXPR | UNARY_EXPR | BINARY_EXPR | CONDITIONAL_EXPR
+            )
+        });
+        if !numbers_alone {
+            return None;
+        }
+        // What is wrong with the bound is reported where it is read.
+        let mut unreported = Diagnostics::new();
+        let mut reader = self.in_constant_scope();
+        reader.diags = &mut unreported;
+        match reader.range_bound(node) {
+            Index::Known { number } => Some(number),
+            _ => None,
+        }
     }
 
     /// The selected range replaces the outer dimension of a fixed array.

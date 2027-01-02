@@ -133,18 +133,21 @@ impl Evaluator<'_> {
     /// selects in its variable, which is of type `ty`, is a part of the
     /// variable and of an integral type. The declared types alone decide
     /// it: no index is read, since a condition that guards the statement
-    /// can guard its indices too. `Err` when the operand was reported.
+    /// can guard its indices too. Gives the type of what the operand takes,
+    /// or `None` where only a bound that is not read gives its width. `Err`
+    /// when the operand was reported.
     pub(super) fn check_concat_operand(
         &mut self,
         operand: &ast::PathExpr,
         mut ty: DataType,
-    ) -> Result<(), ()> {
+    ) -> Result<Option<DataType>, ()> {
         let range = operand.syntax().text_range();
         // A bit select leaves one bit, which no select writes again. A slice
         // has no member, and one of a queue is a value of its own, of which
         // nothing is selected to be written.
         let mut bit = false;
         let mut slice = false;
+        let mut sized = true;
         for step in value_selections(operand.syntax(), 1) {
             let step = step.map_err(|(at, message)| self.diags.error(at, message))?;
             let member = step.kind() == SyntaxKind::PATH_NAME;
@@ -162,6 +165,7 @@ impl Evaluator<'_> {
             }
             bit = false;
             slice = false;
+            sized = true;
             if member {
                 ty = match self.member_selection(&ty, &step).map_err(|_| ())? {
                     Selected::Member(_, member) | Selected::Bits(_, member) => member,
@@ -176,14 +180,20 @@ impl Evaluator<'_> {
                     slice = true;
                     selected
                 }
+                DeclaredSelection::Unsized(selected) => {
+                    slice = true;
+                    sized = false;
+                    selected
+                }
                 DeclaredSelection::FixedSlice => return report(self, range, NOT_A_VARIABLE),
             };
-            bit = packed && selects_one_bit(&ty);
+            // A select whose width is not known may leave more than one bit.
+            bit = packed && sized && selects_one_bit(&ty);
         }
         if ty != DataType::Error && !ty.is_integral() {
             return report(self, range, not_integral(operand.syntax().text(), &ty));
         }
-        Ok(())
+        Ok((sized && ty != DataType::Error).then_some(ty))
     }
 }
 
