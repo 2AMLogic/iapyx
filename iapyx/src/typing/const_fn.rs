@@ -4524,30 +4524,22 @@ impl Frame<'_> {
             })
             .ok_or(())?;
         let new = self.value_of(evaluator, value, Some(&write.source))?;
-        self.store_elements(
-            evaluator,
-            &write.members,
-            &write.source,
-            &new,
-            pattern.range(),
-        )
+        self.store_elements(evaluator, &write, &new)
     }
 
-    /// Writes each element of `value`, of type `source`, to the member of a
-    /// pattern target at its position.
+    /// Writes each element of `value` to the pattern member at its position.
     fn store_elements(
         &mut self,
         evaluator: &mut Evaluator<'_>,
-        members: &[pattern_target::Member],
-        source: &DataType,
+        write: &pattern_target::PatternWrite,
         value: &Value,
-        at: TextRange,
     ) -> Ran {
-        let count = members.len();
+        let source = &write.source;
+        let count = write.members.len();
         let Some(elements) = pattern_target::pattern_elements(source, value, count) else {
             return report(
                 evaluator,
-                at,
+                write.at,
                 format!(
                     "the assignment pattern names {count} target{}, and the value of type \
                      `{source}` assigned to it holds another number of elements",
@@ -4555,11 +4547,11 @@ impl Frame<'_> {
                 ),
             );
         };
-        for (member, element) in members.iter().zip(elements) {
+        for (member, element) in write.members.iter().zip(elements) {
             match member {
-                pattern_target::Member::Pattern(inner, ty) => {
-                    let element = element.convert_to(ty);
-                    self.store_elements(evaluator, inner, ty, &element, at)?;
+                pattern_target::Member::Pattern(inner) => {
+                    let element = element.convert_to(&inner.source);
+                    self.store_elements(evaluator, inner, &element)?;
                 }
                 pattern_target::Member::Variable(path) => {
                     let (name, steps) = self.variable_of(evaluator, path)?;

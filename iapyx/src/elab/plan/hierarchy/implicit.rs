@@ -83,9 +83,7 @@ impl Context<'_> {
             let start = pending.len();
             match node.kind() {
                 PATH_EXPR => {
-                    if let Some(name) =
-                        expr::simple_name(&node).filter(|name| !name.starts_with('$'))
-                    {
+                    if let Some(name) = expr::implicit_name(&node) {
                         self.declare_implicit(name, &node);
                     }
                 }
@@ -112,6 +110,10 @@ impl Context<'_> {
                     }
                 }
                 CAST_EXPR => pending.extend(ast::CastExpr::from_syntax(node.clone()).expression()),
+                TYPED_ASSIGN_PATTERN => pending.extend(node.child_node(ASSIGN_PATTERN)),
+                ASSIGN_PATTERN => {
+                    pending.extend(ast::AssignPattern::from_syntax(node.clone()).values())
+                }
                 EXPR | PAREN_EXPR | UNARY_EXPR | BINARY_EXPR | CONDITIONAL_EXPR | CONCAT
                 | MIN_TYP_MAX => {
                     pending.extend(ast::exprs(&node));

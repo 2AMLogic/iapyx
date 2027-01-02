@@ -33199,6 +33199,17 @@ fn a_pattern_target_is_reported_where_it_stands_and_never_dropped() {
         (variables, "initial force a_t'{a, b} = c;", "a_t'{a, b}"),
         (nets, "assign a_t'{a, b} = c;", "a_t'{a, b}"),
         (nets, "assign '{a, b} = c;", "'{a, b}"),
+        // Later reads see the implicit nets declared by the target (§6.10).
+        (
+            "logic w[2];",
+            "assign '{a, b} = w; wire z = a & b;",
+            "'{a, b}",
+        ),
+        (
+            "typedef logic row_t[2]; row_t w[1];",
+            "assign type(w)'{row_t'{a, b}} = w; localparam N = $bits(a); wire z = a & b;",
+            "type(w)'{row_t'{a, b}}",
+        ),
     ] {
         let text = format!("module top;\n  {declarations}\n  {write}\nendmodule\n");
         let found = systemverilog(&text);

@@ -4276,6 +4276,30 @@ fn pattern_targets_take_the_members_of_structs_and_of_packed_values() {
     }
 }
 
+/// A packed pattern supplies the type of every contextual pattern on the
+/// right (§10.8) and the width of an unbased unsized literal (§5.7.1).
+#[test]
+fn packed_pattern_targets_give_their_values_a_context() {
+    for (value, expected) in [
+        ("1 ? '{4'ha, 4'h3} : '{4'h3, 4'ha}", 0xa3),
+        ("0 ? 8'hff : ('{4'h3, 4'ha})", 0x3a),
+        ("('{4'h1, 4'h2} : '{4'h3, 4'h4} : '{4'h5, 4'h6})", 0x34),
+        ("'1", 0xff),
+        ("('0)", 0),
+    ] {
+        let scope = scope_of_sv(&format!(
+            "typedef logic [1:0][3:0] pair_t;
+             function automatic int f();
+               logic [3:0] x, y;
+               pair_t'{{x, y}} = {value};
+               return 16*x+y;
+             endfunction
+             localparam int P = f();"
+        ));
+        assert_eq!(eval_sv(&scope, "P").to_i128(), Some(expected), "{value}");
+    }
+}
+
 /// §10.9 requires of a pattern target the positional notation, and of each
 /// member a bit-stream type that is assignment compatible with the element
 /// it takes and has as many bits. Each rule broken is an error at the
@@ -4311,6 +4335,12 @@ fn pattern_target_errors_locate_the_member_the_pattern_or_the_value() {
         ("a_t'{a, b} = d;", "d", "the target has type"),
         ("a_t'{a, b} = '{3, 4, 5};", "'{3, 4, 5}", "2 elements"),
         ("pair_t'{n, n} = 16'h1234;", "16'h1234", "has 16 bits"),
+        ("pair_t'{n, n} = 1'b1;", "1'b1", "has 1 bit,"),
+        (
+            "pair_t'{n, n} = 1 ? '{4'h1, 4'h2} : 16'h1234;",
+            "1 ? '{4'h1, 4'h2} : 16'h1234",
+            "has 16 bits",
+        ),
         ("'{a, b} = '{3, 4};", "'{3, 4}", "from the other side"),
         ("'{a, b} = 5;", "'{a, b}", "has 32 elements"),
         (
@@ -4386,6 +4416,32 @@ fn a_pattern_target_counts_the_elements_of_a_queue_where_it_runs() {
     assert_eq!(location, "'{a, b}");
     let scope = scope_of_sv(&function("if (0) "));
     assert_eq!(eval_sv(&scope, "P").to_i128(), Some(0));
+
+    let (message, location) = one_diagnostic(
+        "function automatic int f();
+           int a, b, c;
+           int q[2][$] = '{'{1, 2, 3}, '{4}};
+           '{'{a, b}, '{c}} = q;
+           return a;
+         endfunction
+         localparam int P = f();",
+    );
+    assert!(message.contains("names 2 targets"), "{message}");
+    assert_eq!(location, "'{a, b}");
+}
+
+#[test]
+fn nested_pattern_targets_check_names_in_source_order() {
+    let (message, location) = one_diagnostic(
+        "typedef int row_t[2];
+         function automatic int f();
+           int a, m[2][2];
+           '{row_t'{a, first_missing}, second_missing} = m;
+           return a;
+         endfunction
+         localparam int P = f();",
+    );
+    assert_eq!(location, "first_missing", "{message}");
 }
 
 /// A constant function has no nonblocking assignment (IEEE 1800-2017

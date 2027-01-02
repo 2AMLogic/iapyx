@@ -61,20 +61,8 @@ impl PatternTarget {
 
     /// The names the pattern assigns, through the patterns written as its
     /// members, in source order.
-    pub(crate) fn paths(&self) -> Vec<SyntaxNode> {
-        let mut paths = Vec::new();
-        let mut pending = vec![self.pattern.clone()];
-        while let Some(pattern) = pending.pop() {
-            for member in pattern.items().filter_map(|item| item.value()) {
-                let Some(node) = member.node() else { continue };
-                match Self::cast(node) {
-                    Some(nested) => pending.push(nested.pattern),
-                    None if node.kind() == SyntaxKind::PATH_EXPR => paths.push(node.clone()),
-                    None => {}
-                }
-            }
-        }
-        paths
+    pub(crate) fn paths(&self) -> impl Iterator<Item = SyntaxNode> + use<> {
+        crate::lvalue::destination_paths(self.node.clone())
     }
 }
 
@@ -85,12 +73,13 @@ pub(crate) enum Member {
     Variable(ast::PathExpr),
     /// A pattern written as a member, which deconstructs the element it
     /// takes in the type given here.
-    Pattern(Vec<Member>, DataType),
+    Pattern(PatternWrite),
 }
 
 /// A pattern target that follows §10.9: the type its right-hand side is
 /// read in, and the member each of its elements is written to.
 pub(crate) struct PatternWrite {
+    pub(crate) at: TextRange,
     pub(crate) source: DataType,
     pub(crate) members: Vec<Member>,
 }
@@ -116,8 +105,7 @@ impl Evaluator<'_> {
         let members = self.pattern_target_items(&target.pattern)?;
         let source = self.pattern_target_source(target, value)?;
         let at = target.pattern.syntax().text_range();
-        let members = self.pattern_target_members(at, &members, &source)?;
-        Some(PatternWrite { source, members })
+        self.pattern_target_members(at, &members, source)
     }
 
     /// The members of a pattern target: at least one, each at its position
@@ -182,10 +170,9 @@ impl Evaluator<'_> {
         target: &PatternTarget,
         value: Option<&SyntaxNode>,
     ) -> Option<DataType> {
-        let pattern_value = value.filter(|value| contextual(value));
         let Some(written) = &target.written else {
             let value = value?;
-            if pattern_value.is_some() {
+            if whole_expression::<ast::AssignPattern>(value).is_some() {
                 self.diags.error(
                     value.text_range(),
                     "an assignment pattern takes its type from the other side of the \
@@ -204,16 +191,16 @@ impl Evaluator<'_> {
             return Some(ty);
         };
         let reported = self.diags.error_count();
-        self.check_assignment(value, &ty);
-        if self.diags.error_count() != reported {
+        let from = self.checked_assignment_type(value, &ty);
+        if from == DataType::Error || self.diags.error_count() != reported {
             return None;
         }
-        // A packed type takes any integral value by conversion, and the
-        // pattern only one of as many bits.
-        if pattern_value.is_none() && ty.is_integral() {
-            let from = self.type_of(value);
+        // Keep the context that supplied the types of any patterns (§10.8).
+        // An unbased unsized literal fills the target (§5.7.1), even though
+        // its self-determined type has only one bit.
+        if ty.is_integral() && from.is_integral() && !Self::is_unbased_in_context(value) {
             if let (Some(have), Some(take)) = (from.bit_width(), ty.bit_width()) {
-                if from.is_integral() && have != take {
+                if have != take {
                     self.diags.error(
                         value.text_range(),
                         format!(
@@ -235,9 +222,9 @@ impl Evaluator<'_> {
         &mut self,
         at: TextRange,
         members: &[ast::Expr],
-        source: &DataType,
-    ) -> Option<Vec<Member>> {
-        let elements = self.pattern_target_elements(at, source, members.len())?;
+        source: DataType,
+    ) -> Option<PatternWrite> {
+        let elements = self.pattern_target_elements(at, &source, members.len())?;
         let mut written = Vec::with_capacity(members.len());
         let mut valid = true;
         for (member, element) in members.iter().zip(&elements) {
@@ -246,7 +233,11 @@ impl Evaluator<'_> {
                 None => valid = false,
             }
         }
-        valid.then_some(written)
+        valid.then_some(PatternWrite {
+            at,
+            source,
+            members: written,
+        })
     }
 
     /// The types of the elements a value of `source` gives `count` members
@@ -356,8 +347,9 @@ impl Evaluator<'_> {
                 None => element.clone(),
             };
             let inner = nested.pattern.syntax().text_range();
-            let members = self.pattern_target_members(inner, &members, &source)?;
-            return Some(Member::Pattern(members, source));
+            return self
+                .pattern_target_members(inner, &members, source)
+                .map(Member::Pattern);
         }
         match node.map(SyntaxNode::kind) {
             Some(SyntaxKind::PATH_EXPR) => {}
@@ -436,12 +428,6 @@ impl Evaluator<'_> {
 /// `n bits`, in words.
 fn bits(count: u128) -> String {
     format!("{count} bit{}", if count == 1 { "" } else { "s" })
-}
-
-/// Whether the whole of `value` is an assignment pattern without a type,
-/// which has no type of its own (§10.9).
-fn contextual(value: &SyntaxNode) -> bool {
-    whole_expression::<ast::AssignPattern>(value).is_some()
 }
 
 /// The bits of a value of a bit-stream type whose size its type fixes

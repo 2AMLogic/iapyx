@@ -60,10 +60,15 @@ impl ImplicitNets {
         }
     }
 
-    /// Parentheses preserve a destination. Only a concatenation contains
-    /// further lvalues (IEEE 1800 A.8.5), so f(x) and {2{x}} cannot declare x.
+    /// Parentheses preserve a destination. Concatenations and assignment
+    /// patterns contain further lvalues (IEEE 1800 A.8.5).
     pub(super) fn operand(self, kind: SyntaxKind) -> Self {
-        if self == Self::Target && !matches!(kind, EXPR | PAREN_EXPR | CONCAT | PATH_EXPR) {
+        if self == Self::Target
+            && !matches!(
+                kind,
+                EXPR | PAREN_EXPR | CONCAT | PATH_EXPR | ASSIGN_PATTERN | TYPED_ASSIGN_PATTERN
+            )
+        {
             Self::None
         } else {
             self
@@ -2110,6 +2115,11 @@ fn is_operation(node: &SyntaxNode) -> bool {
         ungrouped(node).kind(),
         UNARY_EXPR | BINARY_EXPR | CONDITIONAL_EXPR
     )
+}
+
+/// Only a simple, non-system name can declare an implicit net (§6.10).
+pub(super) fn implicit_name(node: &SyntaxNode) -> Option<&str> {
+    simple_name(node).filter(|name| !name.starts_with('$'))
 }
 
 /// The simple identifier a node is, when it is one: a name with no select.

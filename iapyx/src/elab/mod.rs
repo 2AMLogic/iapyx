@@ -51,6 +51,7 @@ use crate::design::{
     Sources, StmtId, SubroutineId, Type, TypeId,
 };
 use crate::directives::NetTypeHistory;
+use crate::typing::pattern_target::PatternTarget;
 use crate::typing::scope::{identifier_key, DelayCorner};
 use clocking::DefaultClaim;
 use hierarchical::{HierarchicalNames, References};
@@ -2215,9 +2216,16 @@ impl Elaborator<'_> {
     /// hold yet. It is reported where it stands, as a target, so that the
     /// write is neither dropped nor read as a concatenation of bits or as
     /// the call its type would be alone. `None` for any other target.
-    pub(crate) fn pattern_target(&mut self, node: &SyntaxNode) -> Option<ExprId> {
-        if !matches!(node.kind(), ASSIGN_PATTERN | TYPED_ASSIGN_PATTERN) {
-            return None;
+    pub(crate) fn pattern_target(&mut self, ctx: Ctx, node: &SyntaxNode) -> Option<ExprId> {
+        let pattern = PatternTarget::cast(node)?;
+        // A continuous assignment still declares its implicit nets (§6.10)
+        // even though the write itself cannot be lowered yet.
+        if ctx.implicit_nets == ImplicitNets::Target {
+            for path in pattern.paths() {
+                if let Some(name) = expr::implicit_name(&path) {
+                    self.expression_object(ctx, name, self.loc(&path), true);
+                }
+            }
         }
         let loc = self.loc(node);
         self.unsupported(
@@ -2229,7 +2237,7 @@ impl Elaborator<'_> {
     }
 
     pub(crate) fn assignment_target(&mut self, ctx: Ctx, node: &SyntaxNode) -> ExprId {
-        if let Some(unread) = self.pattern_target(node) {
+        if let Some(unread) = self.pattern_target(ctx, node) {
             return unread;
         }
         // SystemVerilog diagnoses a write to a call result at the start

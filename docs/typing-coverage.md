@@ -1440,8 +1440,8 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - a pattern that no assignment-like context gives a type has none (§10.9; §10.8 lists those contexts and admits no other), and is an error at the pattern: the value of a parameter written without a type, an operand of an operator, of `==` beside a value that has a type, of `inside`, of a concatenation, a replication or a stream, of a system function, of a select and of `type`, a condition, the selector and an item of a `case`, the right-hand side of a compound assignment, the operand of a cast, whatever the cast writes, and a branch of a conditional that is the value of a `default` entry, a default correspondence being no assignment-like context (§10.8). A pattern with its type written before it, `T'{...}`, has one wherever it stands;
 - a pattern for a union, unpacked, packed or tagged, is an error at the pattern: it gives values to the elements of an array or to the members of a structure (§10.9.1, §10.9.2), and a union is neither. A `default` that reaches a member that is a union gives it its value as an assignment does, which a packed union takes and an unpacked one does not (§10.9.2);
 - an assignment pattern is the target of a blocking assignment of a function body, `'{a, b} = c;` or after its type, `T'{a, b} = c;` (§10.9, A.6.7.1, A.8.5). It uses the positional notation and names at least one member. Each member is a variable, an element, a member or a select of one, or a pattern of such, of a bit-stream type (§6.24.3) that is assignment compatible with the element it takes and has as many bits;
-- a pattern target after a type takes the elements of that type. The whole right-hand side is assigned to the type, a value with no type of its own, such as `'{3, 4}`, read in it, and an integral value has as many bits as a packed type. A pattern target without a type takes the elements of the right-hand side, which has a type of its own;
-- a constant function writes through a pattern target: the right-hand side is read once, before any member is written, so `T'{b, a} = '{a, b};` swaps the two (§10.4.1), and each member then takes the element at its position, in order. The elements of a dynamic array or of a queue are counted where the write runs;
+- a pattern target after a type takes the elements of that type. The written type applies to the whole right-hand side, including patterns in conditional branches and `min:typ:max` corners (§10.8). An unbased unsized literal such as `'1` fills the packed target (§5.7.1). An integral value with a width of its own must have as many bits as the packed type. A pattern target without a type takes the elements of the right-hand side, which has a type of its own;
+- a constant function writes through a pattern target: the right-hand side is read once, before any member is written, so `T'{b, a} = '{a, b};` swaps the two (§10.4.1), and each member then takes the element at its position, in order. The elements of a dynamic array or of a queue are counted where the write runs. A count mismatch points to the pattern that receives that array or queue, even inside another pattern.
 - each rule a pattern target breaks is an error at the member, the pattern or the value that breaks it, in a statement that does not run too, and an assignment operator or an increment on a pattern target is an error at the pattern. A nonblocking assignment stays refused in a constant function (§13.4.3)
 
 **What is not done**
@@ -1479,6 +1479,7 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - `no_pattern_parts`
 - `check_pattern_target`
 - `pattern_target_source`
+- `checked_assignment_type`
 - `pattern_target_elements`
 - `pattern_target_member`
 - `pattern_elements`
@@ -1500,6 +1501,8 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - `tests/typing_differential.rs::iverilog_reads_a_positional_pattern_for_a_packed_union_as_one_for_a_structure`
 - `tests/typing_sv.rs::pattern_targets_deconstruct_their_value_in_a_constant_function`
 - `tests/typing_sv.rs::pattern_targets_take_the_members_of_structs_and_of_packed_values`
+- `tests/typing_sv.rs::packed_pattern_targets_give_their_values_a_context`
+- `tests/typing_sv.rs::nested_pattern_targets_check_names_in_source_order`
 - `tests/typing_sv.rs::pattern_target_errors_locate_the_member_the_pattern_or_the_value`
 - `tests/typing_sv.rs::a_pattern_target_counts_the_elements_of_a_queue_where_it_runs`
 - `tests/typing_sv.rs::a_nonblocking_assignment_to_a_pattern_stays_refused_in_a_constant_function`

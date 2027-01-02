@@ -220,7 +220,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 
 **Rules**
 
-- An identifier used in the port connections of an instance, in the terminals of a primitive instance or on the left of a continuous assignment, which nothing declares before it in the scope or in an enclosing one, declares an implicit net of that name (IEEE 1800 §6.10; IEEE 1364-2005 §4.5): in a connection by position and by name, to an input, an output or an `inout` port, in a terminal of a gate or of a primitive, and on the left of a continuous assignment, a simple name within a concatenation or a streaming concatenation (§11.4.14.3) included.
+- An identifier used in the port connections of an instance, in the terminals of a primitive instance or on the left of a continuous assignment, which nothing declares before it in the scope or in an enclosing one, declares an implicit net of that name (IEEE 1800 §6.10; IEEE 1364-2005 §4.5): in a connection by position and by name, to an input, an output or an `inout` port, in a terminal of a gate or of a primitive, and on the left of a continuous assignment, including simple names within concatenations, streams (§11.4.14.3) and bare or typed assignment patterns (§10.9).
 - A connection and a terminal declare a net for each simple name their expression uses: an operand, an argument of a function, an element of a concatenation, of a replication, of a stream or of an assignment pattern, the operand of a cast and the index of a select of a value, and for each name of an event or a sequence that a static checker instance connects. A variable a pattern binds (§12.6) is none of them, and neither is an argument a call binds: the iterator of an array method with a `with` clause (§7.12) and the variables `randomize` names (§18.11, §18.12).
 - Names in pattern constants (§12.6) and the bounds of a cycle delay or a sequence repetition (§16.9) declare no implicit nets. In `x [*n]` only the operand `x` can declare a net.
 - The implicit net is a scalar, so a name that is selected declares none, and neither does a name within a constant: a repeat count, the bounds or the width of a part-select, a size of a cast or of a stream, the index of an instance array, of a loop generate or of an array of interfaces (§23.6, §27.4), and an index on the left of a continuous assignment (§10.3.1). A `with` range of a stream selects too (§11.4.14.4). Icarus Verilog 13.0 and Verilator 5.054 refuse `x[0]`, `y[x:0]` and `{x{1'b1}}` in a connection, and the resolver reports `x`.
@@ -269,6 +269,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 **Tests**
 
 - `tests/name_resolution.rs::an_undeclared_name_in_an_implicit_net_position_declares_a_net`
+- `tests/name_resolution.rs::a_pattern_target_declares_implicit_nets_for_its_members`
 - `tests/name_resolution.rs::an_undeclared_name_within_an_expression_of_a_connection_declares_a_net`
 - `tests/name_resolution.rs::a_name_in_a_connection_that_no_scalar_net_can_be_declares_none`
 - `tests/name_resolution.rs::constants_in_a_connection_declare_no_implicit_net`
@@ -1981,7 +1982,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 
 - A checker is a scope: its formal arguments and what its body declares are its names, and a name used in it is resolved in the checker, then in the scope the checker is declared in, a module, an interface, a program, a checker, a package, a generate block or `$unit` included.
 - Under §17.2 an omitted direction inherits from the preceding formal and defaults to `input` for the first formal.
-- An input formal of a checker is not modified by it (§17.2): an assignment whose target is the formal, a select or a member of it is reported, in the checker, in a function it declares and in a checker nested in it. The same rule applies when a resolved task, function, method or constructor copies back to an `output` or `inout` actual (§13.5.1). An input used to index another destination is a read.
+- An input formal of a checker is not modified by it (§17.2): an assignment whose target is the formal, a select or a member of it is reported, in the checker, in a function it declares and in a checker nested in it. The same rule applies when a resolved task, function, method or constructor copies back to an `output` or `inout` actual (§13.5.1). These rules apply to each destination in a nested assignment pattern (§10.9). An input used to index another destination is a read.
 - A mutable `ref` formal requires writable storage (§13.5.2). Passing a checker input to it is reported at the actual argument. A `const ref` formal can read the input.
 - A call that omits the actual of an `output`, `inout` or `ref` formal writes its default (§13.5.3). A checker input the default names is reported at the default, once for all the calls. A default no call uses, and the default of an `input` or `const ref` formal, write nothing.
 - A system call's signature identifies its destinations. These include a dynamic cast (§6.24.2), a legacy random seed, driver counts, queue results, programmable logic array outputs (Clause 20), file and string I/O, a memory load and a value plusarg (§21.3–§21.6). Each destination that names a checker input is reported, including later fields of `$sscanf` and `$fscanf`.
@@ -2364,7 +2365,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - An instance of a named sequence, and a formal argument of type `sequence`, have the methods `triggered` and `matched` (§16.9.11, §16.13.5).
 - The state they read is one bit: a member after it is reported.
 - A whole array or subarray of events has no `triggered`, and an event has no `matched`.
-- The state a method reads is not a variable, so it is reported as the target of an assignment: blocking, nonblocking, compound, `++` and `--`, continuous, `force` and `release`, alone or in a concatenation (§15.5.3, §16.13.6, A.8.5). Icarus Verilog 13.0 refuses such an assignment to an event's `triggered`, and Verilator 5.054 accepts it, so the standard decides (`an_assignment_to_a_triggered_state_is_refused_as_icarus_refuses_it`).
+- The state a method reads is not a variable, so it is reported as the target of an assignment: blocking, nonblocking, compound, `++` and `--`, continuous, `force` and `release`, alone or in a concatenation or assignment pattern (§15.5.3, §16.13.6, A.8.5). Icarus Verilog 13.0 refuses such an assignment to an event's `triggered`, and Verilator 5.054 accepts it, so the standard decides (`an_assignment_to_a_triggered_state_is_refused_as_icarus_refuses_it`).
 - An `event` declared in a class is a property of the class, under the rules of one that is not static (§8.10) and of `local` and `protected` (§8.18).
 
 **What is not resolved**

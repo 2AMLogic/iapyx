@@ -3481,7 +3481,8 @@ fn explicitly_typed_assignment_patterns_against_verilator() {
 /// pattern target ([`iverilog_reads_no_pattern_target`]).
 const PATTERN_TARGETS: Fixture = Fixture {
     language: Language::SystemVerilog,
-    declarations: "typedef int pt_t[2];",
+    declarations:
+        "typedef int pt_t[2]; typedef logic [1:0] bits_t; typedef logic [1:0][3:0] rows_t;",
     functions: "function automatic int pt_forward(); int a, b; int c[2] = '{3, 4}; \
                 pt_t'{a, b} = c; return 10*a+b; endfunction \
                 function automatic int pt_reverse(); int a, b; int c[2] = '{3, 4}; \
@@ -3491,7 +3492,11 @@ const PATTERN_TARGETS: Fixture = Fixture {
                 function automatic int pt_arguments(input int x, input int y); int a, b; int c[2]; \
                 c[0] = x; c[1] = y; pt_t'{b, a} = c; return 10*a+b; endfunction \
                 function automatic int pt_elements(); int r[2]; int c[2] = '{3, 4}; \
-                pt_t'{r[1], r[0]} = c; return 10*r[0]+r[1]; endfunction",
+                pt_t'{r[1], r[0]} = c; return 10*r[0]+r[1]; endfunction \
+                function automatic int pt_conditional(); logic x, y; \
+                bits_t'{x, y} = 1 ? '{1'b1, 1'b0} : '{1'b0, 1'b1}; return 10*x+y; endfunction \
+                function automatic int pt_fill(); logic [3:0] x, y; \
+                rows_t'{x, y} = '1; return 16*x+y; endfunction",
 };
 
 #[test]
@@ -3504,12 +3509,14 @@ fn typed_pattern_targets_match_verilator_at_runtime() {
         "pt_arguments(7, 2)",
         "pt_elements()",
         "pt_forward() - pt_reverse()",
+        "pt_conditional()",
+        "pt_fill()",
     ]);
     // The two orders of the targets give 34 and 43 here, whatever a
     // reference prints.
     let (scope, expressions, _) =
         read_module(&module(&PATTERN_TARGETS, &cases), PATTERN_TARGETS.language);
-    for (case, expected) in cases.iter().zip([34, 43, 34, 43, 27, 43, -9]) {
+    for (case, expected) in cases.iter().zip([34, 43, 34, 43, 27, 43, -9, 10, 255]) {
         let mut diagnostics = Diagnostics::new();
         let value = Evaluator::new(&scope, &mut diagnostics).evaluate(&expressions[&case.id], None);
         assert_eq!(

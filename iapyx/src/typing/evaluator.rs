@@ -1050,17 +1050,27 @@ impl<'a> Evaluator<'a> {
     /// the target declares for them, and a `new` with a size at its top
     /// has its size and its value in parentheses typed.
     pub fn check_assignment(&mut self, expr: &SyntaxNode, target: &DataType) {
-        self.query(|this| this.type_assignment(expr, target));
+        self.checked_assignment_type(expr, target);
     }
 
-    fn type_assignment(&mut self, expr: &SyntaxNode, target: &DataType) {
-        if self.pattern_or_new(expr, Some(target), false).is_some() {
-            return;
-        }
-        let result = self.assignment_source(expr, Some(target), false, PatternOrigin::Expression);
-        if result.incompatible_assignment(target, false) {
-            self.cannot_take(expr.text_range(), expr.text(), &result.ty, target);
-        }
+    /// The source type before conversion, with the assignment context still
+    /// available to patterns in conditional branches and min:typ:max corners.
+    pub(super) fn checked_assignment_type(
+        &mut self,
+        expr: &SyntaxNode,
+        target: &DataType,
+    ) -> DataType {
+        self.query(|this| {
+            if let Some(result) = this.pattern_or_new(expr, Some(target), false) {
+                return result.ty;
+            }
+            let result =
+                this.assignment_source(expr, Some(target), false, PatternOrigin::Expression);
+            if result.incompatible_assignment(target, false) {
+                this.cannot_take(expr.text_range(), expr.text(), &result.ty, target);
+            }
+            result.ty
+        })
     }
 
     /// Report an incompatible assignment at its right-hand side.

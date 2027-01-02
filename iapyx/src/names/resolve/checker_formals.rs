@@ -2,28 +2,6 @@
 
 use super::*;
 
-/// The storage paths in a destination. Indices, streaming slice sizes and
-/// expressions used to compute a value are reads, including inside a concat.
-fn destination_paths(node: SyntaxNode) -> impl Iterator<Item = SyntaxNode> {
-    let mut pending = vec![node];
-    std::iter::from_fn(move || {
-        while let Some(node) = pending.pop() {
-            match node.kind() {
-                PATH_EXPR => return Some(node),
-                ARG | LVALUE | EXPR | PAREN_EXPR | CONCAT | STREAM_CONCAT => {
-                    pending.extend(node.children());
-                }
-                SELECT_EXPR => pending.extend(node.children().next()),
-                MEMBER_EXPR if node.child_node(ARG_LIST).is_none() => {
-                    pending.extend(node.children().next());
-                }
-                _ => {}
-            }
-        }
-        None
-    })
-}
-
 /// Only a bare system identifier has a built-in signature. Argument slots
 /// include any omissions, so later destinations keep their positions.
 fn system_output_arguments(
