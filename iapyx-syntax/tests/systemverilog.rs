@@ -11199,11 +11199,6 @@ fn a_malformed_type_written_out_is_one_error() {
         ("enum {A, B, C,}", "} k", after_comma),
         ("enum bit [1:0] {A = 1,}", "} k", after_comma),
         (
-            "struct tagged {byte b;}",
-            "tagged",
-            "expected `{`, found `tagged`",
-        ),
-        (
             "union packed tagged {byte b;}",
             "tagged",
             "expected `{`, found `tagged`",

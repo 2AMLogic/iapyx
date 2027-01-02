@@ -615,9 +615,8 @@ impl<'s> Parser<'s> {
     fn struct_union(&mut self, kind: SyntaxKind) {
         let mark = self.start(kind);
         self.bump();
-        if kind == UNION_DECL {
-            self.eat(KW_tagged);
-        }
+        // Only a union is tagged; the typing of a struct reports one that is.
+        self.eat(KW_tagged);
         if self.eat(KW_packed) {
             self.opt_signing();
         }
