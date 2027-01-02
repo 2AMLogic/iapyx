@@ -6694,6 +6694,146 @@ fn a_constant_function_that_assigns_a_concatenation_gives_elaboration_its_value(
     }
 }
 
+/// The parser reports a write to the result of a call that has an argument
+/// list, and the constant evaluator reports one without. Either way the
+/// write is one error, whether it runs, is skipped or stands in a function
+/// whose call is skipped (IEEE 1800-2017 Annex A.8.2, A.8.5). Errors of the
+/// functions called in a rejected write are still reported.
+#[test]
+fn a_write_to_a_method_result_in_a_constant_function_is_one_error() {
+    let parsed = "a call result is not a variable";
+    let errors = |guard: &str, statement: &str, call: &str| {
+        let found = systemverilog(&format!(
+            "module top;
+               function automatic int bad();
+                 int q[$];
+                 q.size = 3;
+                 return 1;
+               endfunction
+               function automatic int total(int items[]);
+                 return items.sum();
+               endfunction
+               function automatic int f();
+                 int q[$], a;
+                 int nested[$][$] = '{{'{{1, 2}}}};
+                 string s;
+                 {guard}{statement}
+                 return 1;
+               endfunction
+               localparam int P = {call};
+             endmodule"
+        ));
+        found
+            .diagnostics
+            .iter()
+            .map(|diagnostic| diagnostic.message.clone())
+            .collect::<Vec<_>>()
+    };
+    for (statement, message) in [
+        ("q.size()[0] = 1;", parsed),
+        ("q.size()[0] += 1;", parsed),
+        ("q.size()[0]++;", parsed),
+        ("++q.size()[0];", parsed),
+        ("s.toupper().len() = 3;", parsed),
+        ("{a, q.size()[0]} = 3;", parsed),
+        ("{>>{a, q.size()[0]}} = 3;", parsed),
+        ("for (a = 0; a < 1; q.size()[0] = 1) a++;", parsed),
+        ("for (q.size()[0] = 1; a < 1; a++) ;", parsed),
+        ("nested.pop_front()[$] = 1;", parsed),
+        ("nested.pop_front()[$:$] = {};", parsed),
+        ("nested.pop_front()[$] += 1;", parsed),
+        ("++nested.pop_front()[$];", parsed),
+        ("{a, nested.pop_front()[$]} = 3;", parsed),
+        ("for (a = 0; a < 1; nested.pop_front()[$] = 1) a++;", parsed),
+        ("nested.pop_front()[total({1, $})] = 1;", parsed),
+        ("nested.pop_front() = {};", parsed),
+        ("nested.pop_front() = {1, 2};", parsed),
+        ("q.size[0] = 1;", "`q.size[0]` is not a variable"),
+        (
+            "s.toupper().len[0] = 1;",
+            "`s.toupper().len[0]` is not a variable",
+        ),
+    ] {
+        for (guard, call) in [("", "f()"), ("if (0) ", "f()"), ("", "1 ? 0 : f()")] {
+            assert_eq!(
+                errors(guard, statement, call),
+                [message],
+                "{guard}{statement} {call}"
+            );
+        }
+    }
+    for statement in [
+        "q.size()[bad()] = 1;",
+        "q.size()[0] = bad();",
+        "nested.pop_front()[0] = bad();",
+        "nested.pop_front()[$] = bad();",
+        "nested.pop_front()[$ - bad()] = 1;",
+        "nested.pop_front() = {1, bad()};",
+        "nested.pop_front() = '{1, bad()};",
+        "{a, nested.pop_front()[$]} = bad();",
+    ] {
+        for (guard, call) in [("if (0) ", "f()"), ("", "1 ? 0 : f()")] {
+            assert_eq!(
+                errors(guard, statement, call),
+                [parsed, "`q.size` is not a variable"],
+                "{guard}{statement} {call}"
+            );
+        }
+    }
+}
+
+/// A write to a call is one error in both languages, whether it runs or
+/// not, and a call in an index of the target is read (IEEE 1364-2005 and
+/// IEEE 1800-2017 Annex A.8.5).
+#[test]
+fn a_write_to_a_call_in_a_constant_function_is_one_error_in_both_languages() {
+    for language in [Language::Verilog2005, Language::SystemVerilog] {
+        for (statement, rejected) in [
+            ("g(i) = 3;", true),
+            ("{a, g(i)} = 3;", true),
+            ("{a, {g(i), a}} = 3;", true),
+            ("for (g(i) = 0; a < 1; a = a + 1) ;", true),
+            ("for (a = 0; a < 1; g(i) = 1) a = 1;", true),
+            ("v[g(i)] = 1;", false),
+            ("{a, v[g(i)]} = 3;", false),
+        ] {
+            for (guard, call) in [("", "f(1)"), ("if (0) ", "f(1)"), ("", "1 ? 1 : f(1)")] {
+                let text = format!(
+                    "module top;
+                       function integer g(input integer i);
+                         g = i;
+                       endfunction
+                       function integer f(input integer i);
+                         integer a;
+                         reg [7:0] v;
+                         begin
+                           {guard}{statement}
+                           f = i;
+                         end
+                       endfunction
+                       localparam integer P = {call};
+                       if (P == 1) begin : selected wire w; end
+                     endmodule"
+                );
+                let unit = SourceUnit::file("top.v", Arc::from(text.as_str()));
+                let source = SourceFile::with_source(language.parse(&text), unit);
+                let found = elaborate(vec![source], None);
+                let messages: Vec<_> = found
+                    .diagnostics
+                    .iter()
+                    .map(|diagnostic| diagnostic.message.as_str())
+                    .collect();
+                let expected: &[&str] = if rejected {
+                    &["a call result is not a variable"]
+                } else {
+                    &[]
+                };
+                assert_eq!(messages, expected, "{language:?} {guard}{statement} {call}");
+            }
+        }
+    }
+}
+
 /// The parameter a constant function gives through a concatenation it
 /// assigns declares the range of a net: the sum is read in the five bits of
 /// `{c, s}` (IEEE 1364-2005 §5.4.1, §9.2), so 9 + 8 keeps its carry.

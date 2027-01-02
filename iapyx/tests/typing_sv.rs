@@ -8059,6 +8059,127 @@ fn writes_to_struct_members_report_their_target() {
     }
 }
 
+/// A method call without parentheses and a select of its result are not
+/// variable lvalues (IEEE 1800-2017 Annex A.8.2, A.8.5).
+#[test]
+fn constant_function_writes_reject_method_results() {
+    let check = |statement: &str, at: &str, message: &str| {
+        for (guard, call) in [("", "f()"), ("if (0) ", "f()"), ("", "1 ? 0 : f()")] {
+            let (scope, diagnostics, source) = scope_reporting(&format!(
+                "typedef struct {{ int x; }} r_t;
+                 function automatic r_t g();
+                   return '{{5}};
+                 endfunction
+                 function automatic int f();
+                   int q[$], d[], i;
+                   string s, qs[$];
+                   enum {{E0, E1}} e;
+                   struct {{ int q[$]; }} st;
+                   {guard}{statement}
+                   return 1;
+                 endfunction
+                 localparam int P = {call};"
+            ));
+            assert!(
+                scope.get("P").and_then(Binding::value).is_none(),
+                "{source}"
+            );
+            let [error] = diagnostics.errors() else {
+                panic!("{source}: {:?}", diagnostics.all());
+            };
+            assert!(diagnostics.unsupported_constructs().is_empty(), "{source}");
+            assert_eq!(error.message, message, "{source}");
+            let (start, end) = error.range.as_usize();
+            assert_eq!(&source[start..end], at, "{source}");
+        }
+    };
+    for (statement, target) in [
+        ("q.size = 3;", "q.size"),
+        ("s.len = 3;", "s.len"),
+        ("e.next = E0;", "e.next"),
+        ("e.first = E0;", "e.first"),
+        ("d.size = 3;", "d.size"),
+        ("q.pop_back = 3;", "q.pop_back"),
+        ("q.size += 1;", "q.size"),
+        ("q.size <<= 1;", "q.size"),
+        ("e.next += 1;", "e.next"),
+        ("q.size++;", "q.size"),
+        ("++q.size;", "q.size"),
+        ("s.len--;", "s.len"),
+        ("--q.size;", "q.size"),
+        ("q.size[0] = 1;", "q.size[0]"),
+        ("e.next[0] = 1;", "e.next[0]"),
+        ("st.q.size = 3;", "st.q.size"),
+        ("qs[0].len = 3;", "qs[0].len"),
+        ("s.toupper().len = 3;", "s.toupper().len"),
+        ("s.toupper().len += 1;", "s.toupper().len"),
+        ("s.toupper().len++;", "s.toupper().len"),
+        ("--s.toupper().len;", "s.toupper().len"),
+        ("s.toupper().len[0] = 1;", "s.toupper().len[0]"),
+        ("s.toupper().len[3:0] += 1;", "s.toupper().len[3:0]"),
+        ("e.next().name.len = 3;", "e.next().name.len"),
+        ("g().x = 3;", "g().x"),
+        ("g().x[0] = 1;", "g().x[0]"),
+        ("for (q.size = 3; 0; i++) ;", "q.size"),
+        (
+            "for (i = 0; i < 1; s.toupper().len[0] = 1) i++;",
+            "s.toupper().len[0]",
+        ),
+        ("for (i = 0; i < 1; q.size = 3) i++;", "q.size"),
+    ] {
+        check(statement, target, &format!("`{target}` is not a variable"));
+    }
+    check(
+        "q.bogus = 3;",
+        "bogus",
+        "`bogus` is not a method of a value of type `int $ [$]`",
+    );
+}
+
+/// A call result in an index is read, so the target around it is still a
+/// variable (IEEE 1800-2017 Annex A.8.5).
+#[test]
+fn constant_function_writes_index_with_method_results() {
+    let scope = scope_of_sv(
+        "typedef struct { int x; } r_t;
+         function automatic int f();
+           int v[4] = '{0, 0, 0, 0};
+           r_t r[4];
+           string s = \"ab\";
+           v[s.toupper().len] = 7;
+           v[s.toupper().len]++;
+           v[s.toupper().len[1:0] - 1] += 3;
+           r[s.toupper().len].x = 1;
+           if (0) v[s.toupper().len] = 9;
+           return 100*r[2].x + 10*v[1] + v[2];
+         endfunction
+         localparam int P = f();",
+    );
+    assert_eq!(eval_sv(&scope, "P").to_i128(), Some(138));
+}
+
+#[test]
+fn constant_function_writes_to_fields_named_like_methods() {
+    for field in ["size", "len", "next"] {
+        let scope = scope_of_sv(&format!(
+            "typedef struct {{ int size; int len; int next; }} rec_t;
+             function automatic int f();
+               rec_t r = '{{0, 0, 0}};
+               rec_t qr[$] = '{{r}};
+               r.{field} = 2;
+               r.{field} += 1;
+               r.{field}++;
+               qr[0].{field} = 3;
+               qr[0].{field} += 2;
+               ++qr[0].{field};
+               return 10*r.{field} + qr[0].{field};
+             endfunction
+             localparam int P = f();"
+        ));
+        assert_eq!(eval_sv(&scope, "P").to_i128(), Some(46), "{field}");
+    }
+}
+
 #[test]
 fn constant_function_locals_declared_const_reject_writes_at_the_lvalue() {
     let decl = "const int a[2] = '{10, 20};";
