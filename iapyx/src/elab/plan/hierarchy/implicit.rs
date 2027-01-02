@@ -610,7 +610,7 @@ fn bind_foreach_variables(block: &SyntaxNode, locals: &mut MapScope) {
             .iter()
             .any(|(at, rule)| at == name && matches!(rule, Rule::LoopVariableOfArray));
         if !of_array {
-            locals.insert(&name.text().to_string(), Binding::variable(DataType::int()));
+            locals.insert(name.text(), Binding::variable(DataType::int()));
         }
     }
 }
