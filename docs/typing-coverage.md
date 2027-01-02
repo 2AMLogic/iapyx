@@ -1732,6 +1732,7 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - only length-dependent results of the outermost dimension read the value;
 - a runtime `$size` query of a dynamic array or queue expression is typed `int` without a value, and reports an error at the argument if a constant size is required but unavailable;
 - all eight queries reject a type identifier or type reference for an array with a variable-sized dimension, including queries of a fixed dimension (§20.7).
+- The dimension may be any expression (Syntax 20-8): where elaboration reads the query as the design runs it, one only a run-time value gives is typed without its value, and a constant expression refuses it.
 - An expression may select a fixed dimension or its outermost dynamic array or queue dimension (§20.7.1).
 - A string value stands as the packed constant of its characters, one byte each and one NUL byte for none (IEEE 1364-2005 §2.6.1; IEEE 1800-2017 §5.9), as Icarus Verilog 13.0 reads it, and only bounds that depend on its byte length read the value;
 - a type named with packed dimensions after it, `T [1:0]`, is a packed array of it (A.2.2.1, §7.4.1);
