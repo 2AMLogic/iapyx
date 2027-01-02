@@ -12224,6 +12224,28 @@ fn bind_directives_agree_with_verilator() {
                 ours: &[],
             },
             Port {
+                name: "a_package_named_before_a_net_of_its_name",
+                program: concat!(
+                    "package p; logic sig; endpackage\n",
+                    "module sub(input wire x); endmodule\nmodule cpu; endmodule\n",
+                    "module top; cpu a(); endmodule\n",
+                    "bind cpu sub u(p::sig), s(p);\n",
+                ),
+                verilator: "",
+                ours: &[],
+            },
+            Port {
+                name: "the_builtin_randomize_beside_a_function_of_the_parent",
+                program: concat!(
+                    "module sub(input wire x); endmodule\nmodule cpu; endmodule\n",
+                    "module top; cpu a();\n",
+                    "function logic randomize(input logic x); return x; endfunction endmodule\n",
+                    "bind cpu sub s(randomize(q));\n",
+                ),
+                verilator: "Passed wire on output or inout subroutine argument",
+                ours: &["`q` is not declared"],
+            },
+            Port {
                 name: "a_bind_target_with_no_instances",
                 program: concat!(
                     "module sub(input wire x); endmodule\nmodule cpu; endmodule\n",
@@ -12285,6 +12307,29 @@ fn bind_disagreements_with_verilator_follow_the_standard() {
                 ),
                 verilator: "",
                 ours: &["`q` is declared in the compilation unit"],
+            },
+            Port {
+                name: "a_package_named_after_a_net_of_its_name",
+                program: concat!(
+                    "package p; logic sig; endpackage\n",
+                    "module sub(input wire x); endmodule\nmodule cpu; endmodule\n",
+                    "module top; cpu a(); endmodule\n",
+                    "bind cpu sub s(p), u(p::sig);\n",
+                ),
+                verilator: "",
+                ours: &["this declaration hides package `p`"],
+            },
+            Port {
+                name: "an_index_of_a_property_of_a_type_parameter",
+                program: concat!(
+                    "class C; static logic [1:0] P; endclass\n",
+                    "module sub(input wire x); endmodule\n",
+                    "module cpu #(type T = C); endmodule\n",
+                    "module top; cpu a(); endmodule\n",
+                    "bind cpu sub s(T::P[i]);\n",
+                ),
+                verilator: "Can't find definition of variable: 'i'",
+                ours: &[],
             },
             Port {
                 name: "a_typedef_of_the_compilation_unit",

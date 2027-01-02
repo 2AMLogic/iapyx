@@ -4240,12 +4240,21 @@ impl Builder {
         used: Option<Use>,
     ) -> Result<SymbolId, Miss> {
         let found = self.lookup(scope, name, used);
+        let file = used.map_or(self.scopes[scope].file, |used| used.file);
+        self.prefix_or_package(file, name, found)
+    }
+
+    /// What the name before `::` is, where the scope rules give `found`
+    /// ([`Self::lookup_prefix`]).
+    fn prefix_or_package(
+        &self,
+        file: FileId,
+        name: &str,
+        found: Result<SymbolId, Miss>,
+    ) -> Result<SymbolId, Miss> {
         match (&found, self.packages.get(name)) {
             (Err(Miss::NotFound | Miss::DeclaredLater(_)), Some(&package)) => Ok(package),
-            _ => found.or_else(|miss| {
-                let file = used.map_or(self.scopes[scope].file, |used| used.file);
-                self.std_class(file, name, &miss).ok_or(miss)
-            }),
+            _ => found.or_else(|miss| self.std_class(file, name, &miss).ok_or(miss)),
         }
     }
 
@@ -14498,16 +14507,6 @@ impl Builder {
         let rooted = usize::from(path.segments[0].system);
         let names = &path.segments[rooted..];
         let named: Vec<Cursor> = match site {
-            // One name is looked up in the scopes around it alone.
-            Some(_) if path.segments.len() == 1 => names
-                .first()
-                .and_then(|name| {
-                    let used = self.used(file, &name.node);
-                    self.lookup_at(scope, &name.text, used, site).ok()
-                })
-                .map(|(symbol, _)| Cursor::Symbol(symbol))
-                .into_iter()
-                .collect(),
             Some(site) => self
                 .named_in_instance(scope, file, node, &path, usage, site)
                 .into_iter()
@@ -15914,7 +15913,7 @@ impl Builder {
                 Head::Lexical(None)
             }
             _ if parsed.links.first() == Some(&Link::Scope) => {
-                Head::Lexical(self.scope_link(scope, file, node, parsed, usage, &text))
+                self.prefix_head(scope, file, node, parsed, usage, &text, site)
             }
             _ => {
                 // A name alone is looked up in the scopes around it, and only
@@ -15928,7 +15927,10 @@ impl Builder {
     /// What each name of `parsed` denotes in the instance `site`, as far as
     /// the path is read there: from the start the walk of the references
     /// reads it from, past the nearer ones that lack the rest of the path
-    /// (§23.8). That walk reports the path, so this reports nothing.
+    /// (§23.8). That walk reports the path, so this reports nothing and holds
+    /// nothing for the specializations: what is held here would stand for
+    /// what that walk holds, for the instances the directive names alone. A
+    /// name alone is looked up in the scopes around it, as that walk does.
     fn named_in_instance(
         &mut self,
         scope: ScopeId,
@@ -15938,9 +15940,22 @@ impl Builder {
         usage: PathUse,
         site: InstanceId,
     ) -> Vec<Cursor> {
+        if let [name] = parsed.segments.as_slice() {
+            if name.system {
+                return Vec::new();
+            }
+            let at = Use::at(file, &name.node);
+            return self
+                .bound_actual(scope, &name.text, at, site)
+                .map_or_else(|_| Vec::new(), |symbol| vec![Cursor::Symbol(symbol)]);
+        }
         let diagnostics = self.diagnostics.len();
         let references = self.references.len();
         let components = self.virtual_components.borrow().len();
+        let dependent_scopes = std::mem::take(&mut self.dependent_scopes);
+        let dependent_members = std::mem::take(&mut self.dependent_members);
+        let scoped_members = std::mem::take(&mut self.scoped_members);
+        let scope_randomize = std::mem::take(&mut self.scope_randomize);
         let starts = match self.path_head(scope, file, node, parsed, usage, Some(site)) {
             Head::Lexical(cursor) => cursor.map_or_else(Vec::new, one),
             Head::Each(found) | Head::Downward(found) => found
@@ -15967,7 +15982,18 @@ impl Builder {
         self.diagnostics.truncate(diagnostics);
         self.references.truncate(references);
         self.virtual_components.borrow_mut().truncate(components);
-        trace.into_inner()
+        self.dependent_members = dependent_members;
+        self.scoped_members = scoped_members;
+        self.scope_randomize = scope_randomize;
+        let held = std::mem::replace(&mut self.dependent_scopes, dependent_scopes);
+        let mut named = trace.into_inner();
+        // A path held at a type parameter is read no further here. A class
+        // has no instances, so no name after the parameter is a level of the
+        // hierarchy: what it selects is a value (§8.25).
+        if !held.is_empty() {
+            named.push(Cursor::Builtin);
+        }
+        named
     }
 
     /// Whether a path is read once for all the instances that read it or
@@ -17716,7 +17742,11 @@ impl Builder {
                     let starts = match cursor {
                         Ok(cursor) => one(cursor),
                         Err(miss) => {
-                            let starts = if simple {
+                            // An ambiguous name is not one the scopes lack
+                            // (§26.3), and ends the search.
+                            let missing_here =
+                                matches!(miss, Miss::NotFound | Miss::DeclaredLater(_));
+                            let starts = if simple || !missing_here {
                                 Vec::new()
                             } else {
                                 self.search_upward(reader, &first.text, used)
@@ -19007,7 +19037,68 @@ impl Builder {
             .map(|(id, _)| id)
     }
 
-    /// What the name after `::` is read in. A type parameter of a generic
+    /// Where the name before `::` gets to, in each instance that reads it: a
+    /// name a `bind` directive introduces in one instance hides no package in
+    /// another, nor from a connection before it (IEEE 1800 §23.7.1, §23.11).
+    #[allow(clippy::too_many_arguments)]
+    fn prefix_head(
+        &mut self,
+        scope: ScopeId,
+        file: FileId,
+        node: &SyntaxNode,
+        parsed: &Path,
+        usage: PathUse,
+        text: &str,
+        site: Option<InstanceId>,
+    ) -> Head {
+        let first = &parsed.segments[0];
+        let name = first.text.as_str();
+        let read = match self.read_name(scope, name, file, &first.node, site) {
+            Read::Shared(found) => {
+                let found = self.prefix_or_package(file, name, found);
+                let cursor = self.scope_link(scope, file, node, parsed, usage, text, found);
+                return Head::Lexical(cursor);
+            }
+            Read::Each(read) => read,
+        };
+        // What the name is, each with the readers it is that in.
+        let mut groups: Vec<(Result<SymbolId, Miss>, Vec<InstanceId>)> = Vec::new();
+        for (reader, found) in &read {
+            let found = self.prefix_or_package(file, name, found.clone());
+            match groups.iter_mut().find(|(other, _)| *other == found) {
+                Some((_, readers)) => readers.push(*reader),
+                None => groups.push((found, vec![*reader])),
+            }
+        }
+        if let [(found, _)] = groups.as_slice() {
+            let found = found.clone();
+            let cursor = self.scope_link(scope, file, node, parsed, usage, text, found);
+            return Head::Lexical(cursor);
+        }
+        let mut cursors = BTreeMap::new();
+        for (found, readers) in groups {
+            let cursor = match found {
+                Err(miss) if !self.definitions.contains_key(name) => {
+                    let missing = readers.iter().map(|&id| (id, miss.clone())).collect();
+                    self.miss_in(file, &first.node, name, text, missing);
+                    None
+                }
+                found => {
+                    let text = format!("{text} {}", self.among(&readers));
+                    self.scope_link(scope, file, node, parsed, usage, &text, found)
+                }
+            };
+            cursors.extend(readers.into_iter().map(|reader| (reader, cursor.clone())));
+        }
+        let starts = read
+            .into_iter()
+            .map(|(reader, _)| (reader, cursors[&reader].clone().map_or_else(Vec::new, one)))
+            .collect();
+        Head::Downward(starts)
+    }
+
+    /// What the name after `::` is read in, where the name before it is
+    /// `found`. A type parameter of a generic
     /// class, or of an element with a type parameter, is the class each
     /// specialization or instantiation gives it (IEEE 1800 §8.25, §6.20.3):
     /// the path is held until those are known and read in each of them. A
@@ -19015,6 +19106,7 @@ impl Builder {
     /// the type its default names, as one of a package is. A typedef of
     /// such a parameter is another name of the type it gives (§6.18), so
     /// a path held at one is held at the parameter it names.
+    #[allow(clippy::too_many_arguments)]
     fn scope_link(
         &mut self,
         scope: ScopeId,
@@ -19023,6 +19115,7 @@ impl Builder {
         parsed: &Path,
         usage: PathUse,
         text: &str,
+        found: Result<SymbolId, Miss>,
     ) -> Option<Cursor> {
         let first = &parsed.segments[0];
         // What the scope rules resolve is the name before `::`, and what
@@ -19040,7 +19133,7 @@ impl Builder {
                 )
             })
         };
-        match self.lookup_prefix(scope, &first.text, self.used(file, &first.node)) {
+        match found {
             Ok(symbol) => match self.symbols[symbol].kind.clone() {
                 SymbolKind::Typedef { .. }
                     if self.wildcard_uses.is_none()

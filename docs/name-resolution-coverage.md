@@ -2151,6 +2151,10 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - Connections declare nets in source order in each target instance. A later net leaves an earlier connection under `default_nettype none` unresolved, and an earlier `.x` or `.*` that needs the net is a use before declaration (§6.5).
 - A select in a connection is classified in each target instance. In `d.data[i].f`, the index can declare a net where `data` is a value, even in a bound child, and must be constant where `data` is an instance array (§23.6). The path is the one the reference takes, so the upward search passes over a scope that lacks the rest of the name (§23.8).
 - A connection that names an interface instance declares no net (§25.3), whichever directive places the instance first.
+- The name before `::` is looked up in each target instance. A net or an instance a directive places in one instance hides no package in another, and a net hides none from a connection before it (§23.7.1).
+- A path held at a type parameter of the target, `T::P[i]`, is read in the instances the directive names. Its index selects a value and can declare a net.
+- `randomize` alone is the built-in function unless the scopes around it declare one (§18.12). A function of an enclosing instance does not make its arguments nets.
+- A name that two wildcard imports of the target supply is ambiguous (§26.3) and is not searched upward, even where another instance has a bound instance of the name.
 - A name read upward keeps the instance each reader reaches, where a directive declares the name in only some of the readers (§23.8).
 - A package is none of them: the package name space is apart from that of the compilation-unit scope (§3.13), so the directive names a package before `::` and reads a value, a type or a port connection through it (§26.3).
 - What the directive gives the parameters of the instance it binds is read before the names of the design are, so a hierarchical name reads a variable of that instance with the type the directive gives its type parameter wherever the name is written, before the directive as after it (§23.6).
@@ -2186,6 +2190,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `bound_net`
 - `bound_actual`
 - `named_in_instance`
+- `prefix_head`
 - `read_name`
 - `check_nested_binds`
 - `check_bind_parameters`
@@ -2231,6 +2236,10 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `tests/name_resolution.rs::the_arguments_of_an_upward_call_in_a_bind_declare_nets`
 - `tests/name_resolution.rs::a_bind_connects_an_interface_that_a_later_bind_places`
 - `tests/name_resolution.rs::a_bind_into_one_instance_keeps_the_upward_reads_of_each`
+- `tests/name_resolution.rs::an_implicit_net_of_a_bind_hides_a_package_in_its_own_instance_alone`
+- `tests/name_resolution.rs::an_indexed_name_held_at_a_type_parameter_is_read_in_the_instances_a_bind_names`
+- `tests/name_resolution.rs::a_randomize_function_of_a_parent_leaves_a_bind_the_builtin_one`
+- `tests/name_resolution.rs::a_bound_name_of_one_instance_leaves_an_import_ambiguous_in_another`
 - `tests/name_resolution.rs::a_bind_instance_index_declares_no_net_in_either_order`
 - `tests/name_resolution.rs::a_bind_value_index_in_a_bound_child_declares_a_net`
 - `tests/name_resolution.rs::a_bind_index_can_select_a_value_in_only_one_target`
@@ -4350,6 +4359,8 @@ Verilator agrees with the resolver on these probes:
 | `bind cpu sub s(g.data[i].f);` where `data` is an instance array in the generate block `g` of `top` and a module `g` declares a vector `data` | The path reads the instance array, whose index is constant, so no net is declared (§23.6). | Reject, `Can't find definition of variable: 'i'` |
 | `bind cpu sub s(q); bind cpu bus q();` where the port of `sub` is of the interface `bus`, and the same directives in the other order | The connection names the interface instance and declares no net (§25.3). | Accept |
 | `bind cpu sub s(q);` where only a disabled generate branch instantiates `cpu` | No instance reads the connection (§23.11). | Accept |
+| `bind cpu sub u(p::sig), s(p);` where `p` is a package | The net `p` is declared after `p::sig` is read, which names the package (§23.7.1, §6.5). | Accept |
+| `bind cpu sub s(randomize(q));` where `top` instantiates `cpu` and declares a function `randomize` | The name alone is the scope randomize function (§18.12), whose argument declares no net. | Reject, `Passed wire on output or inout subroutine argument` |
 | `bind cpu nosuch s(a)` | The instantiation names an element. | Reject, `Cannot find file containing module: 'nosuch'` |
 | An instance name that clashes with a variable of the target, and one two directives introduce | An instance name shall not clash with another name in the module name space of the target (§23.11). | Reject, `Instance has the same name as variable: 's'` and `Duplicate declaration of instance: 's'` |
 | `bind cpu1 fpu_props fpu_rules_1(a, b, c)` written in `top`, which instantiates `cpu` as `cpu1` and `cpu2` | The second form names the instance its name resolves to, and binds into that one (§23.11). | Accept |
@@ -4365,6 +4376,8 @@ standard:
 | `bind cpu sub s(q)` where `cpu` writes `assign y = q;` and declares no `q` | The net is at the very end of the target, so `q` is used before its declaration (§6.5). | Accept |
 | `bind cpu sub s(.x), t(x);` and the same with `s(.*)` | A shorthand connection declares no net and uses `x` before its declaration (§6.5, §6.10). | Accept |
 | `bind cpu sub s(data[i].f);` where `top` instantiates `cpu` and declares `data`, a packed array of structures | The upward search reaches the value (§23.8), so the connection declares the net `i` in `cpu` (§6.10). | Reject, `Can't find definition of variable: 'i'` |
+| `bind cpu sub s(p), u(p::sig);` where `p` is a package | The net `p` is declared before `p::sig` is read and hides the package (§23.7.1). | Accept |
+| `bind cpu sub s(T::P[i]);` where `T` is a type parameter of `cpu` and `P` a static vector of its class | The index selects a value, so the connection declares the net `i` (§6.10). | Reject, `Can't find definition of variable: 'i'` |
 | `bind cpu dst d(); bind cpu sub s(d.data[i].f);` where `data` is a packed array of structures | The index selects a value, so the connection declares the net `i` (§6.10). | Reject, `Can't find definition of variable: 'i'` |
 | `bind prog sub s(a)` and `bind pk sub s(a)` for a program and a package | "A bind target scope shall be a module or an interface" (§23.11). | Accept |
 | `bind nosuch sub s(a)` and `bind v sub s(1)` for a variable `v` | An unknown target is reported at its name. The compilation-unit variable is visible there but cannot be a target instance (§23.8, §23.11). | Accept |
