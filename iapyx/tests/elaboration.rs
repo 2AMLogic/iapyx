@@ -56855,6 +56855,64 @@ fn a_variable_declared_by_the_type_operator_writes_var_and_the_operator_takes_no
     );
 }
 
+/// A constant function reads the type operator as a module does: no packed
+/// dimension stands after it (IEEE 1800-2017 §6.23, Annex A.2.2.1), in a
+/// variable, a `for` header, a local parameter, an argument or the result.
+#[test]
+fn the_type_operator_takes_no_range_in_a_constant_function() {
+    for (body, column, value) in [
+        ("    var type(seed) [1:0] z;\n    return $bits(z);", 20, 8),
+        (
+            "    for (var type(seed) [1:0] k = 2; k > 0; k--) begin end\n    return 1;",
+            25,
+            1,
+        ),
+        (
+            "    localparam type(seed) [1:0] z = 3;\n    return z;",
+            27,
+            3,
+        ),
+        ("    input type(seed) [1:0] z;\n    return $bits(z);", 22, 8),
+    ] {
+        // An argument of its own where the body declares none.
+        let (header, call) = if body.contains("input") {
+            ("f;", "f(0)")
+        } else {
+            ("f();", "f()")
+        };
+        let source = |body: &str, process: &str| {
+            format!(
+                "module top;\n  byte seed;\n  function automatic int {header}\n{body}\n  \
+                 endfunction\n  localparam int P = {call};\n{process}endmodule\n"
+            )
+        };
+        // A process that calls the function too adds no second report.
+        let process = format!("  initial $display(\"%0d\", {call});\n");
+        for process in ["", process.as_str()] {
+            let found = systemverilog(&source(body, process));
+            assert_eq!(
+                problems(&found, Severity::Error),
+                [format!(
+                    "top.sv:4:{column}: the type operator takes no range"
+                )],
+                "{body}"
+            );
+            let found = systemverilog(&source(&body.replace(" [1:0]", ""), process));
+            assert!(found.diagnostics.is_empty(), "{}", found.render());
+            assert_eq!(parameter_value(&found, "top.P"), int_const(value), "{body}");
+        }
+    }
+
+    let found = systemverilog(
+        "module top;\n  byte seed;\n  function automatic type(seed) [1:0] f(); return 1; \
+         endfunction\n  localparam int P = f();\nendmodule\n",
+    );
+    assert_eq!(
+        problems(&found, Severity::Error),
+        ["top.sv:3:33: the type operator takes no range"]
+    );
+}
+
 /// A failed conversion leaves the error type and points to the operand.
 #[test]
 fn the_type_operator_reports_an_unrepresentable_or_void_operand() {

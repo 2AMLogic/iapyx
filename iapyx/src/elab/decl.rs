@@ -1054,14 +1054,19 @@ impl Elaborator<'_> {
     }
 
     /// The type operator gives a declaration the type of its operand
-    /// (IEEE 1800-2017 §6.23). The grammar gives it no packed dimension.
+    /// (IEEE 1800-2017 §6.23). The grammar gives it no packed dimension. A
+    /// constant call of a function that a process calls too has reported the
+    /// dimension of a local already.
     fn type_operator_type(&mut self, ctx: Ctx, operator: &ast::DataType, loc: Loc) -> Type {
         if let Some(dim) = operator.packed_dimensions().next() {
-            self.error(
-                Code::Syntax,
-                self.loc(&dim),
-                "the type operator takes no range".to_owned(),
-            );
+            let at = self.loc(&dim);
+            if !self.errors_at.contains(&(at.unit, at.start)) {
+                self.error(
+                    Code::Syntax,
+                    at,
+                    "the type operator takes no range".to_owned(),
+                );
+            }
             return Type::ERROR;
         }
         let mut constants = RangeConstants {
