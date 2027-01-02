@@ -46,7 +46,6 @@ use crate::typing::diagnostics::Diagnostics;
 use crate::typing::expr::ReadPath;
 use crate::typing::literal::MAX_WIDTH;
 use crate::typing::methods::{ArrayMethod, MethodCall};
-use crate::typing::operators::TakenBraces;
 use crate::typing::scope::{FunctionReturnTypes, LocalNames, LocalScope, Resolver};
 use crate::typing::value::Value;
 
@@ -275,10 +274,10 @@ pub(super) enum ValueProbe {
     SkippedOperand,
 }
 
-/// A read of a syntax node within the two contexts of one mixed `inside`
-/// selector. Keep the context and the kind of scope/read in the key.
+/// A read shared across contexts of one mixed `inside` selector or one
+/// pattern entry. Keep the integral context and kind of scope in the key.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-pub(super) struct SelectorRead {
+pub(super) struct SharedRead {
     pub range: TextRange,
     pub context: Context,
     pub want: bool,
@@ -287,7 +286,7 @@ pub(super) struct SelectorRead {
     pub in_type_reference: bool,
 }
 
-pub(super) type SelectorReads = Rc<RefCell<HashMap<SelectorRead, Vec<(SyntaxNode, Evaluated)>>>>;
+pub(super) type SharedReads = Rc<RefCell<HashMap<SharedRead, Vec<(SyntaxNode, Evaluated)>>>>;
 
 /// A path lookup shared with a lazy elaboration resolver for the duration
 /// of the lookup. The resolver can report a cycle at the name and signal
@@ -667,6 +666,20 @@ impl PatternOrigin {
     }
 }
 
+/// The assignment context that reaches braces through an expression
+/// (§10.8, §10.10). Each item still has its own self-determined width.
+#[derive(Clone, Copy)]
+pub(super) enum ArrayTarget<'a> {
+    Known {
+        ty: &'a DataType,
+        origin: PatternOrigin,
+    },
+    /// A hierarchical target can still resolve to a vector or an array.
+    Pending,
+    /// The target type already failed. Neither set of rules can be assumed.
+    Failed,
+}
+
 /// An assignment pattern or allocation that takes its type from the target.
 enum Top {
     Pattern(ast::AssignPattern),
@@ -679,9 +692,8 @@ pub struct Evaluator<'a> {
     pub(crate) scope: &'a dyn Resolver,
     /// Fixed-size slice types supplied by the elaboration of this expression.
     pub(crate) fixed_slices: &'a [(SyntaxNode, DataType)],
-    /// Result types of hierarchical names and callees, by path, and
-    /// input types of resolved calls, by written argument. These supply
-    /// types alone, never values.
+    /// Result types of resolved hierarchical paths and the corresponding
+    /// formal types of supplied inputs. Read for a type alone, never a value.
     pub(crate) hierarchical: &'a [(SyntaxNode, DataType)],
     /// A query that keeps types alongside diagnostics can still use the
     /// element type when a runtime index could not be typed (§7.4.6).
@@ -706,11 +718,6 @@ pub struct Evaluator<'a> {
     /// The declaration and value passes of one query share these types by
     /// expression node, and [`Self::query`] drops them with it.
     pub(super) tagged_targets: Rc<RefCell<Vec<(SyntaxNode, DataType)>>>,
-    /// The empty braces `{}` the target of the assignment being read takes
-    /// (IEEE 1800-2017 §10.8, §10.10), set for that read alone
-    /// ([`Self::with_taken_braces`]). Any other empty braces are an error
-    /// where they are read.
-    pub(super) taken_braces: TakenBraces,
     /// The type each assignment pattern takes from the assignment-like
     /// context that reaches it through a conditional or a `min:typ:max`
     /// (IEEE 1800-2017 §10.8, §10.9), with the conversion rules of that
@@ -786,9 +793,9 @@ pub struct Evaluator<'a> {
     /// no scope resolves a function of a class yet.
     pub(super) resolved_formals: Rc<RefCell<ResolvedFormals>>,
     pub(super) checking_body_declarations: bool,
-    /// Shared only while reading a mixed `inside` selector. A new function
+    /// Shared only within one selector or pattern entry. A new function
     /// frame has its own values and must never reuse these reads.
-    pub(super) selector_reads: Option<SelectorReads>,
+    pub(super) shared_reads: Option<SharedReads>,
     pub(super) function_returns: Cow<'a, FunctionReturnTypes>,
     pub(crate) options: Options,
 }
@@ -816,7 +823,6 @@ impl<'a> Evaluator<'a> {
             folding_value: false,
             checked_operands: Rc::default(),
             tagged_targets: Rc::default(),
-            taken_braces: TakenBraces::default(),
             pattern_targets: Rc::default(),
             nominal_types: Rc::default(),
             checked_unused_defaults: Rc::default(),
@@ -840,7 +846,7 @@ impl<'a> Evaluator<'a> {
             checked_body_declarations: Rc::default(),
             resolved_formals: Rc::default(),
             checking_body_declarations: false,
-            selector_reads: None,
+            shared_reads: None,
             function_returns: scope
                 .declaring_scope()
                 .unwrap_or(scope)
@@ -856,8 +862,22 @@ impl<'a> Evaluator<'a> {
     /// 1800-2017 §11.6.1, Table 11-21). The expression need not be constant.
     /// [`DataType::Error`] when it reports a diagnostic.
     pub fn type_of(&mut self, expr: &SyntaxNode) -> DataType {
+        self.type_with_array_target(expr, None)
+    }
+
+    /// A hierarchical target has yet to resolve. Check the operands now
+    /// and leave its empty braces to the assignment check after resolution.
+    pub(crate) fn type_before_target(&mut self, expr: &SyntaxNode) -> DataType {
+        self.type_with_array_target(expr, Some(ArrayTarget::Pending))
+    }
+
+    fn type_with_array_target(
+        &mut self,
+        expr: &SyntaxNode,
+        array: Option<ArrayTarget<'_>>,
+    ) -> DataType {
         let met = self.diags.undetermined_met();
-        let ty = self.query(|this| this.eval(expr, SELF, false).ty);
+        let ty = self.query(|this| this.eval_in(expr, SELF, false, array).ty);
         if self.diags.undetermined_met() != met {
             self.check_parameter_reads(expr, None, false);
             return DataType::Error;
@@ -950,7 +970,7 @@ impl<'a> Evaluator<'a> {
         let Some(target) = target else {
             return self.eval(expr, SELF, true).value;
         };
-        let result = self.assignment_source(expr, target, true);
+        let result = self.assignment_source(expr, Some(target), true, origin);
         if result.incompatible_assignment(target, true) {
             self.cannot_take(expr.text_range(), expr.text(), &result.ty, target);
             return None;
@@ -959,22 +979,27 @@ impl<'a> Evaluator<'a> {
     }
 
     /// Read the source of an assignment or of an assignment-like context
-    /// (IEEE 1800-2017 §10.8) to `target`. A streaming concatenation at the
-    /// top of `expr`, through any parentheses, does not extend as an
-    /// integral value does: in a wider target it is left-justified and
-    /// filled with zeros on the right (§11.4.14). Empty braces are read for
-    /// `target` ([`Self::with_taken_braces`]). Any other expression is read
-    /// by [`Self::eval`].
-    pub(crate) fn assignment_source(
+    /// (IEEE 1800-2017 §10.8). An array target makes braces an unpacked
+    /// array concatenation (§10.10). A streaming
+    /// concatenation at the top of `expr`, through any parentheses, does not
+    /// extend as an integral value does: in a wider target it is
+    /// left-justified and filled with zeros on the right (§11.4.14). Any
+    /// other expression is read by [`Self::eval`].
+    pub(super) fn assignment_source(
         &mut self,
         expr: &SyntaxNode,
-        target: &DataType,
+        target: Option<&DataType>,
         want: bool,
+        origin: PatternOrigin,
     ) -> Evaluated {
-        let ctx = Context::of_target(target);
-        let mut evaluated = self.with_taken_braces(TakenBraces::by(expr, target), |this| {
-            this.with_stream_source(expr, |this| this.eval(expr, ctx, want))
-        });
+        let ctx = target.map_or(SELF, Context::of_target);
+        let array = match target {
+            Some(ty @ DataType::Array(_)) => Some(ArrayTarget::Known { ty, origin }),
+            Some(DataType::Error) => Some(ArrayTarget::Failed),
+            _ => None,
+        };
+        let mut evaluated =
+            self.with_stream_source(expr, |this| this.eval_in(expr, ctx, want, array));
         let Some(target) = ctx.width else {
             return evaluated;
         };
@@ -1053,7 +1078,7 @@ impl<'a> Evaluator<'a> {
         if self.pattern_or_new(expr, Some(target), false).is_some() {
             return;
         }
-        let result = self.assignment_source(expr, target, false);
+        let result = self.assignment_source(expr, Some(target), false, PatternOrigin::Expression);
         if result.incompatible_assignment(target, false) {
             self.cannot_take(expr.text_range(), expr.text(), &result.ty, target);
         }
@@ -1193,7 +1218,6 @@ impl<'a> Evaluator<'a> {
             folding_value: self.folding_value,
             checked_operands: Rc::clone(&self.checked_operands),
             tagged_targets: Rc::clone(&self.tagged_targets),
-            taken_braces: self.taken_braces.clone(),
             pattern_targets: Rc::clone(&self.pattern_targets),
             nominal_types: Rc::clone(&self.nominal_types),
             checked_unused_defaults: Rc::clone(&self.checked_unused_defaults),
@@ -1219,7 +1243,7 @@ impl<'a> Evaluator<'a> {
             checked_body_declarations: Rc::clone(&self.checked_body_declarations),
             resolved_formals: Rc::clone(&self.resolved_formals),
             checking_body_declarations: self.checking_body_declarations,
-            selector_reads: None,
+            shared_reads: None,
             function_returns: Cow::Borrowed(
                 scope
                     .declaring_scope()
@@ -1239,7 +1263,7 @@ impl<'a> Evaluator<'a> {
         constant_scope: &dyn Resolver,
         body: impl FnOnce(&mut Evaluator<'_>) -> T,
     ) -> T {
-        let selector_reads = self.selector_reads.clone();
+        let shared_reads = self.shared_reads.clone();
         let (queue_last, queue_constant) = (self.queue_last, self.queue_constant);
         let (value_probe, untaken) = (self.value_probe, self.untaken);
         let (pops, iterator) = (self.pops, self.iterator);
@@ -1251,7 +1275,7 @@ impl<'a> Evaluator<'a> {
         let pattern_origin = self.pattern_origin;
         let mut inner = self.in_scope(scope);
         inner.constant_scope = constant_scope;
-        inner.selector_reads = selector_reads;
+        inner.shared_reads = shared_reads;
         inner.queue_last = queue_last;
         inner.queue_constant = queue_constant;
         inner.value_probe = value_probe;
@@ -1295,7 +1319,7 @@ impl<'a> Evaluator<'a> {
     pub(super) fn in_constant_scope(&mut self) -> Evaluator<'_> {
         let in_elaboration_constant = self.in_elaboration_constant;
         let in_type_reference = self.in_type_reference;
-        let selector_reads = self.selector_reads.clone();
+        let shared_reads = self.shared_reads.clone();
         // The types elaboration resolved hold in a constant expression too,
         // as in the `$bits(u.bus)` of a replication count (§20.6.2).
         let (hierarchical, fixed_slices) = (self.hierarchical, self.fixed_slices);
@@ -1305,7 +1329,7 @@ impl<'a> Evaluator<'a> {
         inner.hierarchical = hierarchical;
         inner.fixed_slices = fixed_slices;
         inner.in_elaboration_constant = in_elaboration_constant;
-        inner.selector_reads = selector_reads;
+        inner.shared_reads = shared_reads;
         inner.in_type_reference = in_type_reference;
         inner.queue_last = queue_last;
         inner.queue_constant = queue_constant;

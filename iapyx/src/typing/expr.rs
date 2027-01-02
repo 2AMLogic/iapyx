@@ -15,17 +15,16 @@ use crate::typing::data_type::{
 };
 use crate::typing::declaration::TYPE_AS_VALUE;
 use crate::typing::diagnostics::Diagnostics;
-use crate::typing::evaluator::PatternOrigin;
 use crate::typing::evaluator::{
-    checked_width, Context, Evaluated, Evaluator, LookupSite, OperandState, SelectorRead,
-    Unwrapped, ValueProbe, SELF,
+    checked_width, ArrayTarget, Context, Evaluated, Evaluator, LookupSite, OperandState,
+    PatternOrigin, SharedRead, Unwrapped, ValueProbe, SELF,
 };
 use crate::typing::literal;
 use crate::typing::methods::{
     bare_pop_name, dotted_method_name, getc_index, string_byte, EnumMethod, Method, MethodCall,
     GETC_INDEX_WIDTH,
 };
-use crate::typing::operators::is_unbounded_endpoint;
+use crate::typing::operators::{is_unbounded_endpoint, operands_of};
 use crate::typing::scope::{identifier_key, Binding, ConstantName};
 use crate::typing::value::Value;
 
@@ -131,6 +130,15 @@ pub(crate) enum Index {
     Known { number: i128 },
     Unknown,
     Broken,
+}
+
+/// A missing type already has its own diagnostic. A known nonintegral
+/// type is invalid even if the value of the index cannot be evaluated.
+fn index_type(ty: &DataType) -> Result<(), String> {
+    if *ty != DataType::Error && !ty.is_integral() {
+        return Err(format!("`{ty}` is not an integer"));
+    }
+    Ok(())
 }
 
 impl Index {
@@ -661,6 +669,19 @@ impl Evaluator<'_> {
     /// context gives it. The depth is bounded: a deeper expression is
     /// reported, never allowed to overflow the stack.
     pub(crate) fn eval(&mut self, node: &SyntaxNode, ctx: Context, want: bool) -> Evaluated {
+        self.eval_in(node, ctx, want, None)
+    }
+
+    /// Only parentheses, the arms of a conditional and the corners of a
+    /// min:typ:max pass on an array target (§10.8). Every ordinary operand
+    /// enters through `eval`, including the items inside the braces.
+    pub(super) fn eval_in(
+        &mut self,
+        node: &SyntaxNode,
+        ctx: Context,
+        want: bool,
+        array: Option<ArrayTarget<'_>>,
+    ) -> Evaluated {
         if let Some(error) = self.recovered_expression(node) {
             return error;
         }
@@ -671,10 +692,10 @@ impl Evaluator<'_> {
         self.spendings.depth.set(depth + 1);
         let result = match Evaluator::unwrap(node) {
             Unwrapped::Node(inner) => {
-                if self.selector_reads.is_some() {
-                    self.read_selector_node(&inner, ctx, want)
+                if self.shared_reads.is_some() {
+                    self.read_shared_node(&inner, ctx, want, array)
                 } else {
-                    self.eval_node(&inner, ctx, want)
+                    self.eval_node(&inner, ctx, want, array)
                 }
             }
             Unwrapped::Token(token) => self.token(&token, ctx),
@@ -698,11 +719,30 @@ impl Evaluator<'_> {
         )
     }
 
-    /// Reuse reads of self-determined operands of a mixed `inside` selector
-    /// while context-determined arithmetic is evaluated at each required
-    /// width and sign. In particular a function call has its declared
-    /// return type in both contexts, so its body only runs once.
-    fn read_selector_node(&mut self, node: &SyntaxNode, ctx: Context, want: bool) -> Evaluated {
+    /// Evaluate a mixed `inside` selector at each required width and sign,
+    /// or a pattern entry at each queue bound. Reuse self-determined
+    /// operands, including calls, across those contexts.
+    fn read_shared_node(
+        &mut self,
+        node: &SyntaxNode,
+        ctx: Context,
+        want: bool,
+        array: Option<ArrayTarget<'_>>,
+    ) -> Evaluated {
+        // Braces and expressions that pass the target on (§10.8) must see
+        // the destination bounds before e.g. comparing conditional arms.
+        if array.is_some()
+            && (Self::array_braces(node)
+                || matches!(
+                    node.kind(),
+                    SyntaxKind::PAREN_EXPR
+                        | SyntaxKind::CONDITIONAL_EXPR
+                        | SyntaxKind::MIN_TYP_MAX
+                        | SyntaxKind::ASSIGN_PATTERN
+                ))
+        {
+            return self.eval_node(node, ctx, want, array);
+        }
         let context = match node.kind() {
             SyntaxKind::CALL
             | SyntaxKind::CAST_EXPR
@@ -720,7 +760,7 @@ impl Evaluator<'_> {
             }
             _ => ctx,
         };
-        let key = SelectorRead {
+        let key = SharedRead {
             range: node.text_range(),
             context,
             want,
@@ -728,7 +768,7 @@ impl Evaluator<'_> {
             value_probe: self.value_probe,
             in_type_reference: self.in_type_reference,
         };
-        let reads = self.selector_reads.as_ref().unwrap().clone();
+        let reads = self.shared_reads.as_ref().unwrap().clone();
         if let Some(value) = reads.borrow().get(&key).and_then(|entries| {
             entries
                 .iter()
@@ -738,7 +778,7 @@ impl Evaluator<'_> {
             return value;
         }
         let errors = self.diags.error_count();
-        let value = self.eval_node(node, context, want);
+        let value = self.eval_node(node, context, want, array);
         if value.ty != DataType::Error
             && (!want || value.value.is_some())
             && self.diags.error_count() == errors
@@ -752,7 +792,35 @@ impl Evaluator<'_> {
         value
     }
 
-    fn eval_node(&mut self, node: &SyntaxNode, ctx: Context, want: bool) -> Evaluated {
+    fn eval_node(
+        &mut self,
+        node: &SyntaxNode,
+        ctx: Context,
+        want: bool,
+        array: Option<ArrayTarget<'_>>,
+    ) -> Evaluated {
+        if let Some(target) = array.filter(|_| Self::array_braces(node)) {
+            match target {
+                ArrayTarget::Known { ty, origin } => {
+                    return self.unpacked_concatenation(node, ty, origin, want);
+                }
+                ArrayTarget::Failed if node.kind() == SyntaxKind::CONCAT => {
+                    // Check the items independently. A failed formal type
+                    // cannot require vector sizing or an array length.
+                    for item in operands_of(node) {
+                        self.value_of_element(&item, SELF, false);
+                    }
+                    return Self::poison();
+                }
+                ArrayTarget::Pending
+                    if node.kind() == SyntaxKind::CONCAT && operands_of(node).is_empty() =>
+                {
+                    // The deferred assignment check decides these braces.
+                    return Self::poison();
+                }
+                _ => {}
+            }
+        }
         let kind = ast::expr_kind(node.clone());
         match &kind {
             Some(ExprKind::Number(number)) => self.number(number, ctx, want),
@@ -771,7 +839,9 @@ impl Evaluator<'_> {
             Some(ExprKind::Path(path)) => self.path(path, ctx, want),
             Some(ExprKind::Unary(unary)) => self.unary(unary, ctx, want),
             Some(ExprKind::Binary(binary)) => self.binary(binary, ctx, want),
-            Some(ExprKind::Conditional(conditional)) => self.conditional(conditional, ctx, want),
+            Some(ExprKind::Conditional(conditional)) => {
+                self.conditional(conditional, ctx, want, array)
+            }
             Some(ExprKind::Concat(concat)) => self.concat(concat.syntax(), ctx, want),
             Some(ExprKind::Replication(replication)) => self.replication(replication, ctx, want),
             Some(ExprKind::Call(call)) => match call
@@ -789,10 +859,12 @@ impl Evaluator<'_> {
             Some(ExprKind::Member(member)) => self.member_of_value(member, ctx, want, false),
             Some(ExprKind::Select(select)) => self.select_of_value(select, ctx, want),
             Some(ExprKind::Paren(paren)) => match paren.inner() {
-                Some(inner) => self.eval(&inner, ctx, want),
+                Some(inner) => self.eval_in(&inner, ctx, want, array),
                 None => self.error(paren.syntax().text_range(), "the parentheses are empty"),
             },
-            Some(ExprKind::MinTypMax(min_typ_max)) => self.min_typ_max(min_typ_max, ctx, want),
+            Some(ExprKind::MinTypMax(min_typ_max)) => {
+                self.min_typ_max(min_typ_max, ctx, want, array)
+            }
             Some(ExprKind::Cast(cast)) => self.cast(cast, want),
             Some(ExprKind::TypedPattern(typed)) => self.typed_pattern(typed, want),
             // The type of a tagged union expression shall be known from its
@@ -1077,11 +1149,8 @@ impl Evaluator<'_> {
         if evaluated.ty == DataType::Error {
             return Ok(Index::Broken);
         }
-        if !evaluated.ty.is_integral() {
-            self.diags.error(
-                node.text_range(),
-                format!("`{}` is not an integer", evaluated.ty),
-            );
+        if let Err(message) = index_type(&evaluated.ty) {
+            self.diags.error(node.text_range(), message);
             return Ok(Index::Broken);
         }
         let Some(value) = evaluated.value else {
@@ -1283,7 +1352,7 @@ impl Evaluator<'_> {
 
     /// The type elaboration resolved for a path or input. An optional
     /// constant fold can fall back to that type when it needs a runtime value.
-    pub(super) fn resolved_type(&mut self, path: &SyntaxNode, want: bool) -> Option<DataType> {
+    fn resolved_type(&mut self, path: &SyntaxNode, want: bool) -> Option<DataType> {
         let (_, ty) = self.hierarchical.iter().find(|(node, _)| node == path)?;
         if !want {
             return Some(ty.clone());
@@ -2171,21 +2240,12 @@ impl Evaluator<'_> {
                 }
             },
             ([base, len], Some(kind)) => {
-                let width = match self.range_bound(len) {
-                    Index::Known { number } if number > 0 => number,
-                    Index::Known { .. } => {
-                        return Err(self.error(
-                            select.text_range(),
-                            "the width of an indexed part-select shall be positive",
-                        ));
-                    }
-                    Index::Unknown => {
-                        return Err(self.error(
-                            select.text_range(),
-                            "the width of an indexed part-select shall be constant",
-                        ));
-                    }
-                    Index::Broken => return Err(Self::poison()),
+                let written = self.range_bound(len);
+                if let Some(message) = indexed_width_error(&written) {
+                    return Err(self.error(select.text_range(), message));
+                }
+                let Index::Known { number: width } = written else {
+                    return Err(Self::poison());
                 };
                 let span = width - 1;
                 let plus = kind == SyntaxKind::PLUS_COLON;
@@ -2407,22 +2467,68 @@ impl Evaluator<'_> {
         })
     }
 
+    /// Distinguish a runtime read from a failed constant evaluation when
+    /// the types of hierarchical operands have become available. The read
+    /// counts even where another operand fails for a reason of its own.
+    pub(crate) fn reads_runtime_value(&mut self, node: &SyntaxNode) -> bool {
+        self.probe(|probe| probe.evaluate_whole(node))
+            .1
+            .needs_runtime_value()
+    }
+
+    /// An index or bound has an integral type even on a runtime read.
+    pub(crate) fn check_index_type(&mut self, node: &SyntaxNode) -> Result<(), String> {
+        index_type(&self.type_of(node))
+    }
+
+    /// A failed fold alone says nothing about the validity of the source.
+    /// Recover the type independently in that case so that a nonintegral
+    /// operand cannot pass as an unavailable constant.
+    pub(crate) fn constant_position(&mut self, node: &SyntaxNode) -> Result<Option<Index>, String> {
+        let element = SyntaxElement::Node(node.clone());
+        let (index, diagnostics) = self.probe(|probe| probe.index_element(&element));
+        if diagnostics.is_empty() && !diagnostics.needs_runtime_value() && index != Index::Broken {
+            Ok(Some(index.into_position(node)))
+        } else {
+            self.check_index_type(node)?;
+            Ok(None)
+        }
+    }
+
     /// Try a declaration-time value when the type of an expression depends
     /// on whether it is constant. Only a runtime read permits a fallback.
     pub(super) fn probe_constant<T>(
         &mut self,
         read: impl FnOnce(&mut Evaluator<'_>) -> T,
     ) -> Result<Option<T>, Evaluated> {
-        let mut diagnostics = Diagnostics::new();
-        let mut probe = self.in_constant_scope();
-        probe.value_probe = Some(ValueProbe::DeclarationConstant);
-        probe.diags = &mut diagnostics;
-        let result = read(&mut probe);
+        let (result, diagnostics) = self.probe(read);
         if diagnostics.failed_constant_probe() {
             self.diags.extend(diagnostics);
             return Err(Self::poison());
         }
         Ok(diagnostics.is_empty().then_some(result))
+    }
+
+    /// Read a declaration-time value with the diagnostics kept apart.
+    fn probe<T>(&mut self, read: impl FnOnce(&mut Evaluator<'_>) -> T) -> (T, Diagnostics) {
+        let mut diagnostics = Diagnostics::new();
+        let mut probe = self.in_constant_scope();
+        probe.value_probe = Some(ValueProbe::DeclarationConstant);
+        probe.diags = &mut diagnostics;
+        let result = read(&mut probe);
+        (result, diagnostics)
+    }
+}
+
+/// Why a width cannot be the one of an indexed part-select (IEEE
+/// 1800-2017 §11.5.1); `None` for a valid one and for one with an error of
+/// its own. One rule for the typing layer and for lowering.
+pub(crate) fn indexed_width_error(width: &Index) -> Option<&'static str> {
+    match width {
+        Index::Known { number } if *number > 0 => None,
+        Index::Known { .. } => Some("the width of an indexed part-select shall be positive"),
+        Index::Unknown => Some("the width of an indexed part-select shall be constant"),
+        Index::Broken => None,
     }
 }
 

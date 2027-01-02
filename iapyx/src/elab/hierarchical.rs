@@ -18,11 +18,12 @@ use iapyx_syntax::{SyntaxNode, TextRange};
 
 use super::clocking::Binding;
 use super::decl::ConstantSite;
+use super::expr::SelectOperand;
 use super::stmt::{
     foreach_dimensions, foreach_no_dimension, foreach_past_dimensions, EventOperand,
 };
 use super::subroutine::{CallSite, HeldCall};
-use super::{plan, Ctx, Elaborator, LexicalDeclaration, NonValueName};
+use super::{plan, Ctx, Elaborator, ImplicitNets, LexicalDeclaration, NonValueName};
 use crate::design::{
     path_segments, Callee, CastTarget, ClockingDirection, ClockingId, ClockingVar, Code, DefKind,
     Design, Diagnostic, Direction, Edge, Element, ExprId, ExprKind, Found, InstanceId, Loc,
@@ -31,7 +32,7 @@ use crate::design::{
 };
 use crate::typing::data_type::DataType;
 use crate::typing::scope::{hierarchical_name_error, identifier_key};
-use crate::typing::{concatenations_of, EMPTY_BRACES};
+use crate::typing::EMPTY_BRACES;
 
 /// What lowering makes of a hierarchical name where an expression stands.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -52,9 +53,18 @@ impl Ctx {
     }
 
     /// The operand of a part-select or of a replication that shall be a
-    /// constant expression.
+    /// constant expression, which an implicit net is not.
     pub(super) fn constant_operand(self) -> Ctx {
-        self.with_names(HierarchicalNames::Refused(Code::Range))
+        self.with_implicit_nets(ImplicitNets::None)
+            .with_names(HierarchicalNames::Refused(Code::Range))
+    }
+
+    /// The implicit net rule for this operand (IEEE 1800 §6.10).
+    pub(super) fn with_implicit_nets(self, implicit_nets: ImplicitNets) -> Ctx {
+        Ctx {
+            implicit_nets,
+            ..self
+        }
     }
 
     /// An expression of a specify block that is no constant: the condition
@@ -79,7 +89,7 @@ impl Ctx {
         };
         Ctx {
             array_actual: array,
-            port_actual: true,
+            fold_selects: true,
             names,
             ..self
         }
@@ -250,6 +260,9 @@ pub(super) struct Retype {
     formals: Vec<plan::Formals>,
     /// The branch the value stood in when the first query ran.
     untaken: Option<TextRange>,
+    value: SyntaxNode,
+    /// The lowered form of the value.
+    expr: ExprId,
     /// The references inside the value, by their indices in `met`.
     references: Vec<usize>,
 }
@@ -280,6 +293,17 @@ pub(super) enum Check {
     },
     /// An operand of a concatenation target is no `real`.
     TargetOperand(ExprId),
+    /// Check a select's type and any constant requirement after its
+    /// hierarchical names resolve (IEEE 1800-2017 §11.5.1, §10.2).
+    SelectOperand {
+        operand: Retype,
+        kind: SelectOperand,
+    },
+    /// A runtime count requires a string operand (IEEE 1800 §6.16).
+    ReplicationCount {
+        replication: Retype,
+        needs_runtime: bool,
+    },
     /// The operand of a cast is a value the cast converts.
     Cast {
         target: CastTarget,
@@ -541,13 +565,30 @@ impl Elaborator<'_> {
         }
     }
 
-    /// What it takes to type `expr` once the names inside it resolve.
-    pub(super) fn retype_later(&self, ctx: Ctx, expr: ExprId) -> Option<Retype> {
-        // A bare object needs only its declared type. A call also needs
-        // its arguments checked once the callee is known.
+    /// A bare assignment source needs only its declared type. Calls and
+    /// compound values can also need their operands checked. Other uses
+    /// such as select indices need even a bare name retyped.
+    pub(super) fn retype_assignment(
+        &self,
+        ctx: Ctx,
+        expr: ExprId,
+        value: &SyntaxNode,
+    ) -> Option<Retype> {
         if self.is_name_reference(expr) {
             return None;
         }
+        self.retype_later(ctx, expr, value)
+    }
+
+    /// What it takes to type `value`, lowered as `expr`, once the names
+    /// inside it are resolved; `None` where it holds no such name.
+    pub(super) fn retype_later(
+        &self,
+        ctx: Ctx,
+        expr: ExprId,
+        value: &SyntaxNode,
+    ) -> Option<Retype> {
+        let root = expr;
         let mut references = Vec::new();
         let mut formals = Vec::new();
         let mut pending = vec![expr];
@@ -569,6 +610,8 @@ impl Elaborator<'_> {
             fixed_slices: self.fixed_slices.clone(),
             formals,
             untaken: self.untaken_branch(),
+            expr: root,
+            value: value.clone(),
             references,
         })
     }
@@ -1253,15 +1296,26 @@ impl Elaborator<'_> {
             }
             // A hierarchical destination's dimensions become known here.
             if let Some((last, indices)) = reference.selects.split_last() {
-                if !self.can_select_after(object, indices.len()) {
+                let single = ast::exprs(last).count() == 1;
+                if let Some(message) = self.destination_select_error(object, indices.len(), single)
+                {
                     self.error(
                         Code::Assignment,
                         reference.select_loc(last),
-                        "no dimension left to select in the destination".to_owned(),
+                        message.to_owned(),
                     );
                 }
             }
             self.check_writable_target(reference.expr);
+        } else if let Some(select) = reference.selects.first() {
+            if self.is_scalar_object(object) {
+                let name = &self.design().object(object).name;
+                self.error(
+                    Code::Assignment,
+                    reference.select_loc(select),
+                    format!("cannot select from scalar `{name}`"),
+                );
+            }
         }
     }
 
@@ -1662,7 +1716,7 @@ impl Elaborator<'_> {
             .iter()
             .filter_map(|reference| self.resolved_reference_type(reference))
             .collect();
-        let (excess, found) = self.with_procedural_site(ctx, loc, |site| {
+        let (excess, found) = self.with_expression_site(ctx, loc, |site| {
             self.clockvar_query(ctx.plan_scope, site, &hierarchical, |evaluator| {
                 for select in &reference.selects {
                     let dimensions = plan::elaborated_type(&ty)
@@ -1975,7 +2029,7 @@ impl Elaborator<'_> {
                 None => {
                     let message = match scope.and_then(|scope| self.non_value(scope, &segment.name))
                     {
-                        Some(genvar @ NonValueName::Genvar) => {
+                        Some(genvar @ NonValueName::Genvar(_)) => {
                             self.value_error(genvar, &segment.name)
                         }
                         _ => self.missing_member(tree, node, &segment.name),
@@ -2083,7 +2137,7 @@ impl Elaborator<'_> {
         let key = identifier_key(name);
         if matches!(
             self.non_value(scope, name),
-            Some(NonValueName::Block(_) | NonValueName::Instance)
+            Some(NonValueName::Block(_) | NonValueName::Instance(_))
         ) {
             return true;
         }
@@ -2212,7 +2266,7 @@ impl Elaborator<'_> {
                     source => source,
                 };
                 let source = retype
-                    .and_then(|read| self.retyped(*read, &value, loc, met))
+                    .and_then(|read| self.retyped(*read, loc, met))
                     .map(Typed::Known)
                     .or_else(|| source.filter(|_| !self.reported_in_apart_from_selects(loc)));
                 if let Some(source) = source {
@@ -2220,6 +2274,36 @@ impl Elaborator<'_> {
                 }
             }
             Check::TargetOperand(operand) => self.check_target_operand(operand),
+            Check::ReplicationCount {
+                replication,
+                needs_runtime,
+            } => {
+                let ctx = replication.ctx;
+                let hierarchical = self.reference_types(&replication, met);
+                let (node, expr) = (replication.value, replication.expr);
+                let syntax = ast::Replication::from_syntax(node.clone());
+                let (Some(count), Some(inner)) = (syntax.count(), syntax.operand()) else {
+                    return;
+                };
+                let loc = self.loc(&count);
+                let string = self.string_count_type(ctx, &count, inner.syntax(), &hierarchical);
+                let runtime = needs_runtime
+                    || (string.is_none() && self.reads_runtime_value(ctx, &count, &hierarchical));
+                self.check_replication_count(loc, string, runtime);
+                if !runtime {
+                    self.check_packed_count(ctx, &node, expr, &hierarchical);
+                }
+            }
+            Check::SelectOperand { operand, kind } => {
+                let hierarchical = self.reference_types(&operand, met);
+                if kind != SelectOperand::Index
+                    && self.reads_runtime_value(operand.ctx, &operand.value, &hierarchical)
+                {
+                    self.nonconstant_operand(self.loc(&operand.value));
+                } else {
+                    self.check_select_operand(operand.ctx, &operand.value, kind, &hierarchical);
+                }
+            }
             Check::Cast {
                 target,
                 operand,
@@ -2268,21 +2352,56 @@ impl Elaborator<'_> {
         }
     }
 
+    /// A hierarchical read is not available during the first fold. Probe
+    /// again with the resolved types, so `$bits(child.x)` stays constant.
+    fn reads_runtime_value(
+        &self,
+        ctx: Ctx,
+        node: &SyntaxNode,
+        hierarchical: &[(SyntaxNode, DataType)],
+    ) -> bool {
+        self.inspect_operand(ctx, node, hierarchical, |evaluator| {
+            evaluator.reads_runtime_value(node)
+        })
+    }
+
+    /// What the evaluator reads of an operand of a connection or a target,
+    /// at its own place and with the types its hierarchical names have.
+    pub(super) fn inspect_operand<T>(
+        &self,
+        ctx: Ctx,
+        node: &SyntaxNode,
+        hierarchical: &[(SyntaxNode, DataType)],
+        read: impl FnOnce(&mut crate::typing::Evaluator<'_>) -> T,
+    ) -> T {
+        let lowered = plan::Lowered {
+            hierarchical,
+            ..self.lowered()
+        };
+        self.with_expression_site(ctx, self.loc(node), |site| {
+            plan::inspect_expression_resolved(self.hierarchy, ctx.plan_scope, site, lowered, read).0
+        })
+    }
+
+    fn reference_types(&self, retype: &Retype, met: &[Reference]) -> Vec<(SyntaxNode, DataType)> {
+        retype
+            .references
+            .iter()
+            .filter_map(|&index| self.resolved_reference_type(&met[index]))
+            .collect()
+    }
+
     /// The type of a value, read with what each hierarchical name inside it
     /// turned out to hold. A name that leads nowhere leaves it unknown.
-    fn retyped(
-        &mut self,
-        retype: Retype,
-        value: &SyntaxNode,
-        loc: Loc,
-        met: &[Reference],
-    ) -> Option<DataType> {
+    fn retyped(&mut self, retype: Retype, loc: Loc, met: &[Reference]) -> Option<DataType> {
         let Retype {
             ctx,
             fixed_slices,
             formals,
             untaken,
             references,
+            ref value,
+            ..
         } = retype;
         let mut hierarchical = Vec::new();
         for index in references {
@@ -2298,7 +2417,7 @@ impl Elaborator<'_> {
             formals: &formals,
             untaken,
         };
-        self.with_procedural_site(ctx, loc, |site| {
+        self.with_expression_site(ctx, loc, |site| {
             plan::query_expression_resolved(
                 self.hierarchy,
                 ctx.plan_scope,
@@ -2357,17 +2476,7 @@ impl Elaborator<'_> {
             if formal.direction != Direction::Input {
                 continue;
             }
-            let target = self.object_type(formal.object);
-            // A concatenation passed to an array formal has no
-            // self-determined vector type (§10.10.2).
-            if matches!(target, DataType::Array(_)) {
-                if let Some(ast::Expr::Node(value)) = arg.expr() {
-                    for concat in concatenations_of(value.syntax()) {
-                        types.push((concat, target.clone()));
-                    }
-                }
-            }
-            types.push((arg.syntax().clone(), target));
+            types.push((arg.syntax().clone(), self.object_type(formal.object)));
         }
     }
 

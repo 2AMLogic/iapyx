@@ -7,6 +7,7 @@
 
 use super::{build as elaborate, Origin, Plan, ScopeKind, SourceFile, Value};
 use crate::design::Found;
+use crate::typing::data_type::Range;
 use iapyx_syntax::{parse_systemverilog, Language};
 
 fn design(source: &str) -> Plan {
@@ -41,7 +42,7 @@ fn specparam_decimal(design: &Plan, path: &str, name: &str) -> String {
 }
 
 /// The packed range a specparam's type declares, when it declares one.
-fn specparam_range(design: &Plan, path: &str, name: &str) -> Option<(i128, i128)> {
+fn specparam_range(design: &Plan, path: &str, name: &str) -> Option<Range> {
     let scope = design
         .find(path)
         .unwrap_or_else(|| panic!("no scope `{path}` in {:?}", paths(design)));
@@ -50,7 +51,7 @@ fn specparam_range(design: &Plan, path: &str, name: &str) -> Option<(i128, i128)
         .unwrap_or_else(|| panic!("no specparam `{name}` in `{path}`"))
         .ty
     {
-        super::param::ResolvedType::Integral { dims, .. } => dims.first().copied(),
+        super::param::ResolvedType::Integral { vector, .. } => vector.dims.first().copied(),
         _ => None,
     }
 }
@@ -119,7 +120,7 @@ fn a_specparam_takes_its_value_from_its_declaration_in_each_instance() {
         .specparam(design.find("top").expect("the top scope"), "r")
         .expect("`r`");
     assert_eq!(real.value, Value::Real(1.5));
-    assert_eq!(specparam_range(&design, "top", "f"), Some((3, 0)));
+    assert_eq!(specparam_range(&design, "top", "f"), Some(Range::new(3, 0)));
 }
 
 #[test]
@@ -159,8 +160,8 @@ fn a_specparam_of_a_specify_block_is_read_in_each_instance() {
         );
     }
     // The range is the instance's too.
-    for (path, range) in [("top.a", Some((3, 0))), ("top.b", Some((5, 0)))] {
-        assert_eq!(specparam_range(&design, path, "k"), range, "{path}");
+    for (path, range) in [("top.a", Range::new(3, 0)), ("top.b", Range::new(5, 0))] {
+        assert_eq!(specparam_range(&design, path, "k"), Some(range), "{path}");
     }
 }
 
@@ -487,7 +488,9 @@ fn a_signed_packed_range_bound_is_read_with_its_sign() {
     let scope = design.find("top").unwrap();
     for name in ["Q", "P"] {
         match &design.parameter(scope, name).unwrap().ty {
-            ResolvedType::Integral { dims, width: 2, .. } if dims == &[(-1, 0)] => {}
+            ResolvedType::Integral { vector, width: 2 } => {
+                assert_eq!(vector.dims, [Range::new(-1, 0)], "{name}");
+            }
             other => panic!("{name}: {other:?}"),
         }
     }
@@ -2243,13 +2246,11 @@ fn multidimensional_packed_parameters_keep_their_dimensions_and_state() {
     assert_eq!(binary(&design, "top", "P"), "10100101");
     assert_eq!(binary(&design, "top", "Q"), "01000011");
     let top = design.find("top").unwrap();
-    for (name, dims) in [("P", [(1, 0), (3, 0)]), ("Q", [(0, 1), (3, 0)])] {
+    for (name, outer) in [("P", Range::new(1, 0)), ("Q", Range::new(0, 1))] {
         match &design.parameter(top, name).unwrap().ty {
-            super::param::ResolvedType::Integral {
-                dims: found,
-                width: 8,
-                ..
-            } if found == &dims => {}
+            super::param::ResolvedType::Integral { vector, width: 8 } => {
+                assert_eq!(vector.dims, [outer, Range::new(3, 0)], "{name}");
+            }
             other => panic!("{name}: {other:?}"),
         }
     }
@@ -2505,13 +2506,12 @@ fn integral(
     ty: &super::param::ResolvedType,
 ) -> (crate::design::Element, u32, iapyx_value::Sign, bool) {
     match ty {
-        super::param::ResolvedType::Integral {
-            width,
-            sign,
-            dims,
-            two_state,
-            element,
-        } if dims.is_empty() => (*element, *width, *sign, *two_state),
+        super::param::ResolvedType::Integral { width, vector } if vector.dims.is_empty() => (
+            super::param::design_element(vector.element),
+            *width,
+            vector.sign,
+            vector.element.is_two_state(),
+        ),
         other => panic!("not an integral type without a range: {other:?}"),
     }
 }

@@ -45,7 +45,7 @@ table, under a heading that names the row: `What is not elaborated` and
 | Packed and unpacked array dimensions | IEEE 1364-2005 clause 3; IEEE 1800 §6.7 | done |
 | Dynamic arrays, queues and associative arrays | IEEE 1800 §6.7 | not started |
 | Structures, unions, enumerations, typedefs, and the `const`, `rand` and lifetime qualifiers | IEEE 1800 clause 6 | partial |
-| Implicit nets and `default_nettype` | IEEE 1364-2005 clause 3; IEEE 1800 §6.10 | done |
+| Implicit nets and `default_nettype` | IEEE 1364-2005 §4.5, IEEE 1800 §6.10 | done |
 | Modules, instances and the top-level modules | IEEE 1364-2005 §12.1; IEEE 1800 clause 23 | done |
 | Instance arrays of modules, gates and user-defined primitives | IEEE 1364-2005 clauses 7, 8, §12.1; IEEE 1800 clauses 23, 28, 29 | partial |
 | Port declarations and connections | IEEE 1364-2005 §12.3; IEEE 1800 clause 23 | partial |
@@ -336,7 +336,7 @@ table, under a heading that names the row: `What is not elaborated` and
 - The type of the value is read by the typing layer's evaluator in the scope of the initializer, which also reports a type error inside the value that lowering does not, a select of a `real` or an unpacked array as an operand of a concatenation, at it.
 - The evaluator types a slice of a fixed-size unpacked array as an array with the selected range and the original element type (§7.4.6). It checks the other operands in the initializer too, including those whose types become known only after a hierarchical name resolves.
 - A local initializer in a task or function keeps its lexical scope when a hierarchical operand resolves. An automatic initializer is checked when a call reaches its owner. A static initializer is checked even without a call.
-- For a hierarchical function call in an initializer or assignment value, the evaluator checks supplied inputs in the caller's scope against the formal types of the resolved instance (§13.5.1). This includes named arguments and nested calls. An array formal gives its type to an unpacked concatenation (§10.10.2). The evaluator checks the operands but does not yet construct the array or check its element count (#1472).
+- For a hierarchical function call in an initializer or assignment value, the evaluator checks supplied inputs in the caller's scope against the formal types of the resolved instance (§13.5.1). This includes named arguments and nested calls. Local and hierarchical array formals give the same type to a concatenation and check its element count (§10.10.2). A string literal can supply a fixed unpacked array of bytes (§5.9). [The reference versions differ on this call](elaboration-coverage/disagreements/1473-array-arguments-after-resolution.md). If the formal's type failed to elaborate, the evaluator checks the items inside the braces independently and leaves the sizing undecided.
 - In initializers and assignment values, ordinary slices require constant bounds in declaration order and indexed slices require a positive constant width. As for packed part-selects, the evaluator keeps the written bounds of a reversed slice in a branch that a constant procedural `if` leaves untaken. [Icarus Verilog and Verilator disagree on the untaken branch](elaboration-coverage/disagreements/1473-reversed-unpacked-slice.md).
 - Icarus Verilog 13.0 refuses a slice assigned to an array of the same length and an assignment of a whole array.
 - Verilator 5.054 and elaboration accept both.
@@ -450,6 +450,70 @@ table, under a heading that names the row: `What is not elaborated` and
 - `tests/elaboration_coverage.rs::implicit_nets`
 - `tests/elaboration.rs::implicit_nets_are_declared_where_a_connection_or_an_assignment_needs_one`
 - `tests/elaboration.rs::timescale_and_default_nettype_apply_from_where_they_stand`
+- `tests/elaboration.rs::the_plan_and_connection_use_the_directives_of_their_compilation_unit`
+- `tests/elaboration.rs::an_operand_of_a_connection_or_of_a_driven_concatenation_declares_an_implicit_net`
+- `tests/elaboration.rs::every_use_of_an_implicit_net_names_the_one_net_of_the_default_type`
+- `tests/elaboration.rs::implicit_nets_are_declared_for_operands_and_not_for_selects_or_constants`
+- `tests/elaboration.rs::a_later_declaration_of_an_enclosing_scope_leaves_the_name_to_an_implicit_net`
+- `tests/elaboration.rs::an_earlier_use_cannot_bind_to_a_later_enclosing_declaration`
+- `tests/elaboration.rs::connections_and_reads_skip_a_later_shadowing_declaration`
+- `tests/elaboration.rs::planning_and_lowering_see_the_same_implicit_net`
+- `tests/elaboration.rs::a_port_type_query_uses_only_a_preceding_enclosing_typedef`
+- `tests/elaboration.rs::an_instance_index_in_a_connection_declares_no_net`
+- `tests/elaboration.rs::a_later_name_of_an_enclosing_scope_that_is_no_object_leaves_the_block_its_net`
+- `tests/elaboration.rs::a_connection_reads_a_later_parameter_of_its_own_scope`
+- `tests/elaboration.rs::an_unnamed_generate_block_does_not_take_the_name_of_an_implicit_net`
+- `tests/elaboration.rs::the_index_of_a_named_primitive_output_declares_no_net`
+- `tests/elaboration.rs::a_constant_count_or_width_in_a_connection_has_a_valid_value`
+- `tests/elaboration.rs::a_selected_replication_in_a_connection_needs_a_positive_count`
+- `tests/elaboration.rs::connection_counts_indices_and_bounds_require_integers`
+- `tests/elaboration.rs::a_function_returning_the_time_cannot_supply_a_packed_count`
+- `tests/elaboration.rs::only_a_prior_implicit_declaration_supplies_a_type_to_the_plan`
+- `tests/elaboration.rs::an_array_actual_keeps_the_binding_of_each_implicit_operand`
+- `tests/elaboration.rs::an_implicit_operand_cannot_hide_a_runtime_packed_replication_count`
+- `tests/elaboration.rs::grouped_output_destinations_declare_their_implicit_nets`
+- `tests/elaboration.rs::driven_net_indices_require_constants_even_after_an_implicit_declaration`
+- `tests/elaboration.rs::a_runtime_variable_select_can_be_read_or_written_procedurally`
+- `tests/elaboration.rs::a_string_replication_can_declare_its_count_before_a_type_query`
+- `tests/elaboration.rs::hierarchical_replication_checks_both_count_and_operand_types`
+- `tests/elaboration.rs::a_driven_part_select_cannot_use_an_implicit_net_as_a_bound_or_width`
+- `tests/elaboration.rs::a_hierarchical_type_query_does_not_hide_a_runtime_read_in_a_driven_select`
+- `tests/elaboration.rs::an_unread_constant_function_does_not_hide_a_runtime_packed_count`
+- `tests/elaboration.rs::a_runtime_count_in_a_connection_can_repeat_strings_but_not_bits`
+- `tests/elaboration.rs::a_scalar_select_is_invalid_in_a_process_or_primitive_terminal`
+- `tests/elaboration.rs::implicit_port_connections_only_bind_previously_declared_objects`
+- `tests/elaboration.rs::a_clocking_signal_cannot_use_a_later_enclosing_declaration`
+- `tests/elaboration.rs::a_connection_distinguishes_an_unread_constant_function_from_a_runtime_value`
+- `tests/elaboration.rs::a_read_cannot_select_a_bit_of_an_implicit_or_explicit_scalar`
+- `tests/elaboration.rs::a_continuous_assignment_can_write_a_string_byte_and_its_bits`
+- `tests/elaboration.rs::a_driven_select_declares_no_net_for_its_index`
+- `tests/elaboration.rs::invalid_continuous_assignment_targets_declare_no_nets`
+- `tests/elaboration.rs::default_nettype_none_refuses_each_operand_at_its_name_and_declares_nothing`
+- `tests/elaboration.rs::an_undeclared_name_outside_a_connection_or_a_whole_target_declares_no_net`
+- `tests/elaboration_differential/implicit_nets_of_operands.rs::an_operand_of_a_connection_or_of_a_driven_concatenation_is_an_implicit_net_as_the_references_read_it`
+- `tests/elaboration_differential/implicit_nets_of_operands.rs::a_later_declaration_around_a_generate_block_leaves_its_name_to_an_implicit_net_as_icarus_reads_it`
+- `tests/elaboration_differential/implicit_nets_of_operands.rs::a_name_in_the_index_of_a_select_in_a_connection_is_an_implicit_net_as_verilator_reads_it`
+- `tests/elaboration_differential/implicit_nets_of_operands.rs::a_select_a_constant_or_a_read_cannot_use_a_later_enclosing_declaration`
+- `tests/elaboration_differential/implicit_nets_of_operands.rs::a_later_local_wire_does_not_hide_a_visible_port_actual`
+- `tests/elaboration_differential/implicit_nets_of_operands.rs::an_implicit_net_is_neither_a_constant_bound_nor_a_vector`
+- `tests/elaboration_differential/implicit_nets_of_operands.rs::arrays_and_grouped_destinations_keep_their_implicit_net_operands`
+- `tests/elaboration_differential/implicit_nets_of_operands.rs::a_driven_select_cannot_read_the_value_of_an_implicit_net`
+- `tests/elaboration_differential/implicit_nets_of_operands.rs::a_continuously_driven_variable_requires_a_fixed_destination`
+- `tests/elaboration_differential/implicit_nets_of_operands.rs::an_instance_index_declares_no_net_as_verilator_reports`
+- `tests/elaboration_differential/implicit_nets_of_operands.rs::a_later_event_or_specparam_leaves_the_name_to_the_block`
+- `tests/elaboration_differential/implicit_nets_of_operands.rs::a_bound_and_a_count_stay_nonconstant_beside_a_constant_operand`
+- `tests/elaboration_differential/implicit_nets_of_operands.rs::type_queries_use_the_implicit_net_in_the_generate_block`
+- `tests/elaboration_differential/implicit_nets_of_operands.rs::a_later_enclosing_gate_leaves_the_name_to_the_block_as_both_references_read_it`
+- `tests/elaboration_differential/implicit_nets_of_operands.rs::a_later_enclosing_block_or_subroutine_leaves_the_name_to_the_block_as_icarus_reads_it`
+- `tests/elaboration_differential/implicit_nets_of_operands.rs::a_connection_reads_a_later_parameter_of_its_scope_as_verilator_does`
+- `tests/elaboration_differential/implicit_nets_of_operands.rs::both_references_refuse_an_invalid_constant_count_or_width`
+- `tests/elaboration_differential/implicit_nets_of_operands.rs::a_named_primitive_output_cannot_declare_its_index_as_icarus_reports`
+- `tests/elaboration_differential/implicit_nets_of_operands.rs::a_string_port_accepts_a_runtime_replication_count`
+- `tests/elaboration_differential/implicit_nets_of_operands.rs::implicit_port_connections_require_a_previous_declaration`
+- `tests/elaboration_differential/implicit_nets_of_operands.rs::a_later_net_cannot_hide_a_visible_replication_count`
+- `tests/elaboration_differential/implicit_nets_of_operands.rs::a_constant_function_can_supply_a_connection_bound_and_count`
+- `tests/elaboration_differential/implicit_nets_of_operands.rs::a_driven_select_cannot_declare_its_index_as_icarus_reports`
+- `tests/elaboration_differential/implicit_nets_of_operands.rs::both_references_refuse_a_replication_or_call_as_a_continuous_assignment_target`
 
 ### Modules, instances and the top-level modules
 
@@ -852,6 +916,9 @@ table, under a heading that names the row: `What is not elaborated` and
 - `tests/elaboration.rs::a_call_through_a_hierarchy_names_the_task_or_the_function_its_path_leads_to`
 - `tests/elaboration.rs::a_call_statement_through_a_hierarchy_names_its_task`
 - `tests/elaboration.rs::a_call_through_a_hierarchy_is_checked_as_a_call_by_name_is`
+- `tests/elaboration.rs::array_arguments_keep_the_formal_type_after_hierarchical_resolution`
+- `tests/elaboration.rs::an_unresolved_array_formal_does_not_require_sized_items`
+- `tests/elaboration_differential/array_arguments_after_resolution.rs::array_arguments_after_resolution`
 - `tests/elaboration.rs::empty_braces_in_inputs_of_hierarchical_functions_take_the_formal_type`
 - `tests/elaboration_differential/empty_braces_after_resolution.rs::empty_braces_after_resolution_are_refused_by_both_references`
 - `tests/elaboration.rs::a_disable_through_a_hierarchy_ends_the_block_or_the_task_its_path_leads_to`

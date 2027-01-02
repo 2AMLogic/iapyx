@@ -12,7 +12,7 @@ use crate::typing::constructs::flag;
 use crate::typing::data_type::{DataType, ElementType, RealType, VectorType};
 use crate::typing::diagnostics::Diagnostics;
 use crate::typing::evaluator::{
-    checked_total, checked_width, Context, Evaluated, Evaluator, OperandState, SELF,
+    checked_total, checked_width, ArrayTarget, Context, Evaluated, Evaluator, OperandState, SELF,
 };
 use crate::typing::expr::{class_of, integral_bits, signs_together, wildcard_eq, Class, Index};
 use crate::typing::literal::MAX_WIDTH;
@@ -192,6 +192,32 @@ impl Operand<'_> {
             Self::Value(_, _, range) => range,
         }
     }
+}
+
+/// The error of a concatenation that holds nothing but replications with a
+/// count of zero (IEEE 1800-2017 §11.4.12.1).
+pub(crate) const NO_POSITIVE_OPERAND: &str =
+    "a replication with a count of zero shall appear only in a concatenation with an operand of \
+     a positive size";
+
+/// Why a value cannot be the count of a packed replication (IEEE 1800-2017
+/// §11.4.12.1); `None` for a valid one and for one with an error of its own.
+/// An operand of a concatenation alone can be repeated zero times. One rule
+/// for the typing layer and for lowering.
+pub(crate) fn replication_count_error(count: &Index, zero: bool) -> Option<&'static str> {
+    match count {
+        Index::Known { number } if *number < 0 => Some("a replication count shall not be negative"),
+        Index::Known { number: 0 } if !zero => Some("a replication count shall be positive"),
+        Index::Known { .. } | Index::Broken => None,
+        Index::Unknown => Some("a replication count shall be constant"),
+    }
+}
+
+/// A select reads the replication before its enclosing concatenation can
+/// ignore a zero-width operand (IEEE 1800-2017 §11.4.12.1).
+pub(crate) fn zero_count_select(count: &Index, node: &SyntaxNode) -> Option<&'static str> {
+    (matches!(count, Index::Known { number: 0 }) && node.child_node(SyntaxKind::SELECT).is_some())
+        .then_some("a select of a replication with a zero count")
 }
 
 impl Evaluator<'_> {
@@ -952,6 +978,24 @@ impl Evaluator<'_> {
 
     // ---- conditional (IEEE 1364-2005 §5.1.8; IEEE 1800-2017 §11.4.11) ----
 
+    /// The result operands of `?:` and `min:typ:max` inherit any unpacked
+    /// array target, including when only their types are needed (§10.8).
+    fn result_operand(
+        &mut self,
+        operand: &SyntaxElement,
+        ctx: Context,
+        want: bool,
+        array: Option<ArrayTarget<'_>>,
+    ) -> Evaluated {
+        match operand {
+            SyntaxElement::Node(node) => {
+                let evaluated = self.eval_in(node, ctx, want, array);
+                self.only_value(evaluated, node.text_range())
+            }
+            SyntaxElement::Token(_) => self.value_of_element(operand, ctx, want),
+        }
+    }
+
     /// `i ? j : k`: the condition is self-determined; the branches take the
     /// width of the wider one and the context (Table 5-22: `max(L(j), L(k))`).
     /// The result has a two-state type when the condition and each branch
@@ -961,11 +1005,12 @@ impl Evaluator<'_> {
     /// agree. Arms that differ are combined element by element when they are
     /// arrays of one length, and give the default of the type otherwise
     /// (IEEE 1800-2017 §11.4.11, Table 7-1).
-    pub(crate) fn conditional(
+    pub(super) fn conditional(
         &mut self,
         conditional: &ast::ConditionalExpr,
         ctx: Context,
         want: bool,
+        array: Option<ArrayTarget<'_>>,
     ) -> Evaluated {
         let node = conditional.syntax();
         let operands = operands(node);
@@ -990,7 +1035,7 @@ impl Evaluator<'_> {
         // is read where it takes no type from the first.
         if matching && condition_operand.ty == DataType::Error {
             if self.holds_tagged_types(&self.untyped_tagged(if_false)) {
-                self.value_of_element(if_false, SELF, false);
+                self.result_operand(if_false, SELF, false, array);
             }
             return Self::poison();
         }
@@ -1000,9 +1045,10 @@ impl Evaluator<'_> {
         if !self.type_tagged_pair((if_true, &names), if_false) {
             return Self::poison();
         }
-        let true_operand =
-            self.with_local_names(&names, |inner| inner.value_of_element(if_true, SELF, false));
-        let false_operand = self.value_of_element(if_false, SELF, false);
+        let true_operand = self.with_local_names(&names, |inner| {
+            inner.result_operand(if_true, SELF, false, array)
+        });
+        let false_operand = self.result_operand(if_false, SELF, false, array);
         let typed_two_state = condition_operand.operand_two_state()
             && true_operand.operand_two_state()
             && false_operand.operand_two_state();
@@ -1100,13 +1146,16 @@ impl Evaluator<'_> {
                         (if_true, &names),
                         if_false,
                         &true_type,
+                        array,
                     );
                 }
             };
             let branch = if truth == Some(true) {
-                self.first_branch(&names, selected, SELF, true, true)
+                self.with_local_names(&names, |inner| {
+                    inner.result_operand(selected, SELF, true, array)
+                })
             } else {
-                self.branch(selected, SELF, true, true)
+                self.result_operand(selected, SELF, true, array)
             };
             return if branch.ty == DataType::Error {
                 branch
@@ -1267,12 +1316,15 @@ impl Evaluator<'_> {
         (if_true, names): (&SyntaxElement, &LocalNames),
         if_false: &SyntaxElement,
         ty: &DataType,
+        array: Option<ArrayTarget<'_>>,
     ) -> Evaluated {
-        let left = self.first_branch(names, if_true, SELF, true, true);
+        let left = self.with_local_names(names, |inner| {
+            inner.result_operand(if_true, SELF, true, array)
+        });
         if left.ty == DataType::Error {
             return Self::poison();
         }
-        let right = self.branch(if_false, SELF, true, true);
+        let right = self.result_operand(if_false, SELF, true, array);
         if right.ty == DataType::Error {
             return Self::poison();
         }
@@ -1306,24 +1358,10 @@ impl Evaluator<'_> {
     pub(crate) fn concat(&mut self, concat: &SyntaxNode, ctx: Context, want: bool) -> Evaluated {
         let node = concat;
         let operands = operands_of(node);
-        // A resolved array input supplies the type of its concatenation
-        // (§10.10.2). Check its operands without applying vector width
-        // rules to them. Constructing the array value is separate (#1472).
-        if !want {
-            if let Some(ty @ DataType::Array(_)) = self.resolved_type(node, false) {
-                for operand in &operands {
-                    self.value_of_element(operand, SELF, false);
-                }
-                return Evaluated::new(ty, None);
-            }
-        }
+        // Array concatenations are handled by `eval_in` before reaching
+        // the vector and string rules here (§10.10.2, §11.4.12).
         if operands.is_empty() {
-            if !self.taken_braces.nodes.contains(node) {
-                return self.error(node.text_range(), EMPTY_BRACES);
-            }
-            if self.taken_braces.undecided {
-                return Self::poison();
-            }
+            return self.error(node.text_range(), EMPTY_BRACES);
         }
         let at = Context {
             zero_replication: true,
@@ -1375,30 +1413,10 @@ impl Evaluator<'_> {
             return self.selected(joined, node, ctx, want);
         }
         if width == 0 && ignored {
-            return self.error(
-                node.text_range(),
-                "a replication with a count of zero shall appear only in a concatenation with \
-                 an operand of a positive size",
-            );
+            return self.error(node.text_range(), NO_POSITIVE_OPERAND);
         }
         let packed = self.concatenated(read, width);
         self.selected(packed, node, ctx, want)
-    }
-
-    /// Runs `read`, the reading of the source of one assignment-like
-    /// context whose target takes the empty braces `taken`, which
-    /// [`Self::concat`] does not report. They are that for this reading
-    /// alone: the same braces read for another target, or on their own, are
-    /// what that reading makes them.
-    pub(crate) fn with_taken_braces<T>(
-        &mut self,
-        taken: TakenBraces,
-        read: impl FnOnce(&mut Self) -> T,
-    ) -> T {
-        let outer = std::mem::replace(&mut self.taken_braces, taken);
-        let result = read(self);
-        self.taken_braces = outer;
-        result
     }
 
     fn concat_operand(&mut self, operand: &SyntaxElement, at: Context, want: bool) -> Evaluated {
@@ -1576,6 +1594,35 @@ impl Evaluator<'_> {
         )
     }
 
+    /// Whether a replication of this concatenation permits a runtime
+    /// count (§6.16). A list of string literals becomes a string in that
+    /// case even though the concatenation alone has a packed type.
+    pub(crate) fn allows_runtime_count(&mut self, inner: &SyntaxNode) -> bool {
+        let operands = operands_of(inner);
+        string_literals(inner, &operands)
+            || operands
+                .iter()
+                .any(|part| self.element_type(part) == DataType::String)
+    }
+
+    /// The constant count of a packed replication, as
+    /// [`Self::constant_position`] reads it. A string repeats by a rule of
+    /// its own (§6.16) and gives `None`.
+    pub(crate) fn packed_count(
+        &mut self,
+        count: &SyntaxNode,
+        inner: &SyntaxNode,
+    ) -> Result<Option<Index>, String> {
+        let operands = operands_of(inner);
+        if operands
+            .iter()
+            .any(|part| self.element_type(part) == DataType::String)
+        {
+            return Ok(None);
+        }
+        self.constant_position(count)
+    }
+
     /// `{i {j, ..., k}}`: the count and the operands are self-determined; the
     /// width is the count times the concatenation's (Table 5-22). A list of
     /// the string type gives its characters `i` times over, as one string
@@ -1605,12 +1652,8 @@ impl Evaluator<'_> {
         };
         // With literal operands the count determines the type: a constant
         // count gives a packed vector, a runtime count a string (§6.16).
-        // A list of no operand is no list of literals: [`Self::concat`]
-        // reports its braces.
         let literal_list = operands_of(&inner);
-        let literals = node.language().is_systemverilog()
-            && !literal_list.is_empty()
-            && literal_list.iter().all(is_string_literal);
+        let literals = string_literals(&inner, &literal_list);
         let constant_count = if literals {
             match self.probe_constant(|probe| probe.index_element(count)) {
                 Ok(value) => value,
@@ -1633,30 +1676,19 @@ impl Evaluator<'_> {
         }
         let count_index =
             constant_count.unwrap_or_else(|| self.in_constant_scope().index_element(count));
-        let count = match count_index {
-            Index::Known { number, .. } if number >= 0 => number,
-            Index::Known { .. } => {
-                return self.error(
-                    count.text_range(),
-                    "a replication count shall not be negative",
-                );
-            }
-            Index::Unknown => {
-                return self.error(count.text_range(), "a replication count shall be constant");
-            }
-            Index::Broken => return Self::poison(),
+        if let Some(message) = replication_count_error(&count_index, ctx.zero_replication) {
+            let at = match count_index {
+                Index::Known { number: 0 } => node.text_range(),
+                _ => count.text_range(),
+            };
+            return self.error(at, message);
+        }
+        if let Some(message) = zero_count_select(&count_index, node) {
+            return self.unsupported(node.text_range(), message);
+        }
+        let Index::Known { number: count } = count_index else {
+            return Self::poison();
         };
-        if count == 0 && !ctx.zero_replication {
-            return self.error(node.text_range(), "a replication count shall be positive");
-        }
-        // A replication of zero width is ignored in its concatenation and
-        // names no bit a select could read (IEEE 1800-2017 §11.4.12.1).
-        if count == 0 && node.child_node(SyntaxKind::SELECT).is_some() {
-            return self.unsupported(
-                node.text_range(),
-                "a select of a replication with a zero count",
-            );
-        }
         let DataType::Vector(unit) = inner.ty else {
             return Self::poison();
         };
@@ -1714,11 +1746,12 @@ impl Evaluator<'_> {
 
     /// Type-check all three expressions and read the selected corner in the
     /// context of the enclosing operand (IEEE 1800-2017 §11.11).
-    pub(crate) fn min_typ_max(
+    pub(super) fn min_typ_max(
         &mut self,
         min_typ_max: &ast::MinTypMax,
         ctx: Context,
         want: bool,
+        array: Option<ArrayTarget<'_>>,
     ) -> Evaluated {
         let node = min_typ_max.syntax();
         let values = operands(node);
@@ -1726,21 +1759,28 @@ impl Evaluator<'_> {
             return self.error(node.text_range(), "`min:typ:max` has no values");
         };
         // The other corners are typed without reading their values.
-        let valid = values
-            .iter()
-            .filter(|value| *value != selected)
-            .all(|value| {
-                let ty = self.element_type(value);
-                ty != DataType::Error && (!want || self.check_untaken_expression(value))
-            });
+        let mut valid = true;
+        for value in values.iter().filter(|value| *value != selected) {
+            let ty = self.result_operand(value, SELF, false, array).ty;
+            if ty == DataType::Error || want && !self.check_untaken_expression(value) {
+                // Each array concatenation has its own element count. A
+                // bad count does not settle the other corners. Preserve
+                // the first error for expressions without an array context.
+                if array.is_none() {
+                    return Self::poison();
+                }
+                valid = false;
+            }
+        }
         if !valid {
+            self.result_operand(selected, SELF, false, array);
             return Self::poison();
         }
         let at = Context {
             zero_replication: false,
             ..ctx
         };
-        self.value_of_element(selected, at, want)
+        self.result_operand(selected, at, want, array)
     }
 }
 
@@ -1888,7 +1928,7 @@ pub(super) fn can_order_strings(
 }
 
 /// The expression inside any grouping parentheses around an operand.
-fn unparenthesized(node: &SyntaxNode) -> Option<ast::Expr> {
+pub(super) fn unparenthesized(node: &SyntaxNode) -> Option<ast::Expr> {
     let mut expr = ast::expr_of(node.clone())?;
     while let ast::Expr::Node(ast::ExprKind::Paren(paren)) = expr {
         expr = ast::expr_of(paren.inner()?)?;
@@ -1906,6 +1946,12 @@ pub(super) fn is_unbounded_endpoint(bound: &SyntaxElement) -> bool {
             Some(ast::Expr::Token(token)) if token.kind() == SyntaxKind::DOLLAR
         ),
     }
+}
+
+fn string_literals(node: &SyntaxNode, operands: &[SyntaxElement]) -> bool {
+    node.language().is_systemverilog()
+        && !operands.is_empty()
+        && operands.iter().all(is_string_literal)
 }
 
 /// A string literal, including one surrounded by grouping parentheses.
@@ -1929,64 +1975,6 @@ pub(crate) fn is_unsized_literal(node: &SyntaxNode) -> bool {
         && !number.is_real()
         && !number.is_time_literal()
         && number.size().is_none()
-}
-
-/// The concatenations that take the target of the assignment-like
-/// context `expr` is the source of (IEEE 1800-2017 §10.8): `expr` itself,
-/// through any parentheses, each of the three expressions of a
-/// `min:typ:max`, and the second and the third operand of a conditional, in
-/// the order of the source.
-pub(crate) fn concatenations_of(expr: &SyntaxNode) -> Vec<SyntaxNode> {
-    Evaluator::reached(expr, SyntaxKind::CONCAT)
-}
-
-/// The empty braces that take the target of the whole expression.
-pub(crate) fn empty_braces_of(expr: &SyntaxNode) -> Vec<SyntaxNode> {
-    concatenations_of(expr)
-        .into_iter()
-        .filter(|node| operands_of(node).is_empty())
-        .collect()
-}
-
-/// The empty braces `{}` of the source of one assignment-like context that
-/// are no error of it. The default is none: any braces without an operand
-/// are then an error where they are read.
-#[derive(Clone, Debug, Default)]
-pub(crate) struct TakenBraces {
-    nodes: Vec<SyntaxNode>,
-    /// The type of the target is not known, so nothing says what the braces
-    /// are: they have no type, and nothing is reported of them.
-    undecided: bool,
-}
-
-impl TakenBraces {
-    /// The braces of `expr` for a target that is an unpacked array: the
-    /// array of no elements (IEEE 1800-2017 §10.10).
-    pub(crate) fn by_array(expr: &SyntaxNode) -> TakenBraces {
-        TakenBraces {
-            nodes: empty_braces_of(expr),
-            undecided: false,
-        }
-    }
-
-    /// The braces of `expr` for a target of no known type.
-    pub(crate) fn undecided(expr: &SyntaxNode) -> TakenBraces {
-        TakenBraces {
-            nodes: empty_braces_of(expr),
-            undecided: true,
-        }
-    }
-
-    /// The braces of `expr` that `target` takes. A target whose type
-    /// failed, as an array with a dimension in error, decides nothing, and
-    /// the error of the type stands alone.
-    pub(super) fn by(expr: &SyntaxNode, target: &DataType) -> TakenBraces {
-        match target {
-            DataType::Array(_) => TakenBraces::by_array(expr),
-            DataType::Error => TakenBraces::undecided(expr),
-            _ => TakenBraces::default(),
-        }
-    }
 }
 
 /// The operands of a concatenation, of a replication or of `inside`: its
