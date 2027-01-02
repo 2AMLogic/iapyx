@@ -26,7 +26,7 @@ use crate::typing::system::{
 };
 use crate::typing::{
     indexed_width_error, replication_count_error, zero_count_select, Evaluator, Index, WrittenCast,
-    NO_POSITIVE_OPERAND,
+    NO_POSITIVE_OPERAND, UNREAD_AGGREGATE_CAST,
 };
 
 /// The assignment rules to apply now or once a hierarchical name resolves.
@@ -222,8 +222,15 @@ impl Elaborator<'_> {
         let expr = self.builder.add_expr(Expr { kind, loc });
         if self.awaits_type(operand) {
             self.check_cast_later(ctx, target, operand, loc);
-        } else {
-            self.operand_type(ctx, node, Code::Assignment);
+        } else if self
+            .operand_type(ctx, node, Code::Assignment)
+            .is_some_and(|ty| ty.is_aggregate())
+        {
+            // `cast_target` already refused explicit unpacked targets. Only
+            // `const'` can give the operand's aggregate type here (§6.24.1).
+            // A hierarchical operand goes through `check_cast_operand` later.
+            let what = "a `const` cast of an unpacked array or struct";
+            self.unsupported(Section::SvExpressions, loc, what);
         }
         self.array_operand_type(ctx, node, expr);
         expr
@@ -243,8 +250,7 @@ impl Elaborator<'_> {
             (_, DataType::Error) => return,
             (CastTarget::Const, _) => return,
             (_, ty) if ty.is_aggregate() => {
-                let what = "a cast of an unpacked array or struct";
-                self.unsupported(Section::Typing, loc, what);
+                self.unsupported(Section::Typing, loc, UNREAD_AGGREGATE_CAST);
                 return;
             }
             (CastTarget::Size(_), DataType::String) => {

@@ -1866,10 +1866,11 @@ impl<'s> Parser<'s> {
                 // header of a `for` (§A.6.8).
                 break;
             }
-            if !self.eat(COMMA) {
+            if !self.eat(COMMA) || self.raw() == before {
                 break;
             }
-            if self.raw() == before || self.at(SEMI) {
+            if self.at(SEMI) {
+                self.error("expected a declaration name after `,`");
                 break;
             }
         }
@@ -4351,6 +4352,13 @@ impl<'s> Parser<'s> {
                 self.wrap_lvalue(start);
                 self.bump();
                 self.expect(SEMI);
+            }
+            // A concatenation can be an assignment target (IEEE 1800
+            // A.6.2, A.8.5) but cannot stand alone as a call (A.6.9).
+            SEMI if concatenation => {
+                self.retype(mark, ERROR);
+                self.error("a concatenation cannot be a statement");
+                self.bump();
             }
             _ => self.end_call_statement(mark, start),
         }
