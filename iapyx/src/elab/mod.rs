@@ -574,7 +574,7 @@ impl Elaborator<'_> {
         }
         self.resolve_hierarchical_calls();
         self.resolve_references();
-        self.check_retained_operands();
+        self.check_automatic_operands();
         self.finish_clocking();
         self.report_held_duplicates();
     }
