@@ -853,8 +853,7 @@ impl Item {
     /// The item a `MODULE_ITEM` node holds, read by the kind of what is
     /// inside it.
     pub fn from_node(node: SyntaxNode) -> Item {
-        // An item's attributes come first; the item is what follows them.
-        let Some(inner) = node.children().find(|child| child.kind() != ATTRIBUTE) else {
+        let Some(inner) = node.child_after_attributes() else {
             return Item::Error(node);
         };
         match inner.kind() {
@@ -1198,7 +1197,7 @@ pub enum GenerateKind {
 impl GenerateItem {
     /// What the item is.
     pub fn kind(&self) -> GenerateKind {
-        let Some(inner) = self.0.children().find(|child| child.kind() != ATTRIBUTE) else {
+        let Some(inner) = self.0.child_after_attributes() else {
             return GenerateKind::Item(Item::Error(self.0.clone()));
         };
         match inner.kind() {
@@ -1228,7 +1227,7 @@ pub enum SpecifyKind {
 impl SpecifyItem {
     /// What the item is.
     pub fn kind(&self) -> SpecifyKind {
-        let Some(inner) = self.0.children().find(|child| child.kind() != ATTRIBUTE) else {
+        let Some(inner) = self.0.child_after_attributes() else {
             return SpecifyKind::Error(self.0.clone());
         };
         match inner.kind() {
@@ -4541,14 +4540,9 @@ pub enum ClassItemKind {
 }
 
 impl ClassItem {
-    /// The first child node that is not an attribute.
-    fn inner(&self) -> Option<SyntaxNode> {
-        self.0.children().find(|child| child.kind() != ATTRIBUTE)
-    }
-
     /// What the item declares.
     pub fn kind(&self) -> ClassItemKind {
-        let Some(inner) = self.inner() else {
+        let Some(inner) = self.0.child_after_attributes() else {
             return ClassItemKind::Error(self.0.clone());
         };
         match inner.kind() {
@@ -5810,14 +5804,9 @@ pub enum CheckerItemKind {
 }
 
 impl CheckerItem {
-    /// The first child node that is not an attribute.
-    fn inner(&self) -> Option<SyntaxNode> {
-        self.0.children().find(|child| child.kind() != ATTRIBUTE)
-    }
-
     /// What the item declares.
     pub fn kind(&self) -> CheckerItemKind {
-        let Some(inner) = self.inner() else {
+        let Some(inner) = self.0.child_after_attributes() else {
             return if has_direct_token(&self.0, SEMI) {
                 CheckerItemKind::Empty
             } else {

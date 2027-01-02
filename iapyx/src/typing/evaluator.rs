@@ -674,13 +674,18 @@ impl PatternOrigin {
     }
 }
 
-/// An unpacked array target travels only through the assignment-like
-/// operands of an expression (§10.8). Its elements each have their own
-/// self-determined width (§10.10).
+/// The assignment context that reaches braces through an expression
+/// (§10.8, §10.10). Each item still has its own self-determined width.
 #[derive(Clone, Copy)]
-pub(super) struct ArrayTarget<'a> {
-    pub ty: &'a DataType,
-    pub origin: PatternOrigin,
+pub(super) enum ArrayTarget<'a> {
+    Known {
+        ty: &'a DataType,
+        origin: PatternOrigin,
+    },
+    /// A hierarchical target can still resolve to a vector or an array.
+    Pending,
+    /// The target type already failed. Neither set of rules can be assumed.
+    Failed,
 }
 
 /// An assignment pattern or allocation that takes its type from the target.
@@ -695,8 +700,8 @@ pub struct Evaluator<'a> {
     pub(crate) scope: &'a dyn Resolver,
     /// Fixed-size slice types supplied by the elaboration of this expression.
     pub(crate) fixed_slices: &'a [(SyntaxNode, DataType)],
-    /// The result types of hierarchical names and callees elaboration has
-    /// resolved, by the path of each. Read for a type alone, never a value.
+    /// Result types of resolved hierarchical paths and the corresponding
+    /// formal types of supplied inputs. Read for a type alone, never a value.
     pub(crate) hierarchical: &'a [(SyntaxNode, DataType)],
     /// A query that keeps types alongside diagnostics can still use the
     /// element type when a runtime index could not be typed (§7.4.6).
@@ -865,13 +870,24 @@ impl<'a> Evaluator<'a> {
     /// 1800-2017 §11.6.1, Table 11-21). The expression need not be constant.
     /// [`DataType::Error`] when it reports a diagnostic.
     pub fn type_of(&mut self, expr: &SyntaxNode) -> DataType {
-        self.typed(expr).ty
+        self.type_with_array_target(expr, None).ty
     }
 
-    /// [`Self::type_of`] with what else typing tells of the expression.
-    pub(super) fn typed(&mut self, expr: &SyntaxNode) -> Evaluated {
+    /// A hierarchical target has yet to resolve. Check the operands now
+    /// and leave its empty braces to the assignment check after resolution.
+    pub(crate) fn type_before_target(&mut self, expr: &SyntaxNode) -> DataType {
+        self.type_with_array_target(expr, Some(ArrayTarget::Pending))
+            .ty
+    }
+
+    /// Keep the expression's other properties for checks on assignment targets.
+    pub(super) fn type_with_array_target(
+        &mut self,
+        expr: &SyntaxNode,
+        array: Option<ArrayTarget<'_>>,
+    ) -> Evaluated {
         let met = self.diags.undetermined_met();
-        let typed = self.query(|this| this.eval(expr, SELF, false));
+        let typed = self.query(|this| this.eval_in(expr, SELF, false, array));
         if self.diags.undetermined_met() != met {
             self.check_parameter_reads(expr, None, false);
             return Self::poison();
@@ -987,9 +1003,11 @@ impl<'a> Evaluator<'a> {
         origin: PatternOrigin,
     ) -> Evaluated {
         let ctx = target.map_or(SELF, Context::of_target);
-        let array = target
-            .filter(|ty| ty.array().is_some())
-            .map(|ty| ArrayTarget { ty, origin });
+        let array = match target {
+            Some(ty @ DataType::Array(_)) => Some(ArrayTarget::Known { ty, origin }),
+            Some(DataType::Error) => Some(ArrayTarget::Failed),
+            _ => None,
+        };
         let mut evaluated =
             self.with_stream_source(expr, |this| this.eval_in(expr, ctx, want, array));
         let Some(target) = ctx.width else {

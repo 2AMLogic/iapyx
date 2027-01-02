@@ -402,7 +402,7 @@ impl Evaluator<'_> {
         if !self.check_writable(&path) {
             return None;
         }
-        let typed = self.typed(path.syntax());
+        let typed = self.type_with_array_target(path.syntax(), None);
         let ty = typed.ty;
         if ty == DataType::Error {
             return None;

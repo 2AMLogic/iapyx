@@ -3001,6 +3001,265 @@ fn a_replication_with_a_count_of_zero_is_ignored_beside_an_operand_of_a_positive
     );
 }
 
+/// The message of empty braces that no unpacked array takes.
+const EMPTY_BRACES: &str = "`{}` is an empty unpacked array concatenation, which only an \
+                            assignment to an unpacked array takes: a vector or a string \
+                            concatenation has at least one operand";
+
+/// `body` as the statements of a constant function a parameter calls, with
+/// a local of each kind of target.
+fn empty_braces_function(body: &str) -> String {
+    format!(
+        "function automatic int f(); int x; string s; int q[$]; int d[]; int a[2]; \
+         int aa[string]; int qq[$][$]; int q2[2][$]; {body} endfunction localparam int P = f();"
+    )
+}
+
+/// The empty braces `{}` are the unpacked array concatenation of no
+/// elements, which stands only as the source of an assignment-like context
+/// whose target is an unpacked array (IEEE 1800-2017 §10.8, §10.10; Annex
+/// A.8.1, footnote 35). Anywhere else braces are a vector or a string
+/// concatenation (§10.10.2), which has at least one operand (§11.4.12), so
+/// the braces are an error where they stand: as the value of an integral,
+/// a real or a string target, as an operand of an operator, of a
+/// concatenation or of a replication, as the argument of a query, and as
+/// the `default` value of a pattern, which is no assignment-like context.
+/// Each `@` marks the braces the one diagnostic is reported at. Before
+/// #1473 each was read as a vector of no operand and no diagnostic, and
+/// `$bits({})` was 1.
+#[test]
+fn empty_braces_are_an_error_where_no_unpacked_array_takes_them() {
+    let items = [
+        // The value of a variable, of a net and of a parameter.
+        "int z = @{};".to_owned(),
+        "logic [7:0] z = @{};".to_owned(),
+        "wire [3:0] w = @{};".to_owned(),
+        "string s = @{};".to_owned(),
+        "real r = @{};".to_owned(),
+        "localparam int P = @{};".to_owned(),
+        "localparam P = @{};".to_owned(),
+        "localparam string S = @{};".to_owned(),
+        // Through the parentheses, the branches of a conditional and the
+        // expressions of a `min:typ:max`, which stand where the whole does.
+        "localparam int P = (@{});".to_owned(),
+        "localparam int P = 1 ? @{} : 2;".to_owned(),
+        "localparam int P = 0 ? 2 : @{};".to_owned(),
+        "localparam int P = (1 : @{} : 2);".to_owned(),
+        // An operand: no assignment-like context, whatever is assigned.
+        "localparam int P = @{} + 1;".to_owned(),
+        "localparam int P = !@{};".to_owned(),
+        "localparam int P = {1'b1, @{}};".to_owned(),
+        "localparam int P = {@{}};".to_owned(),
+        "localparam int P = {3@{}};".to_owned(),
+        "localparam string S = {2@{}};".to_owned(),
+        "localparam string S = {\"a\", @{}};".to_owned(),
+        "localparam int P = $bits(@{});".to_owned(),
+        "localparam int P = $size(@{});".to_owned(),
+        "localparam int P = $clog2(@{});".to_owned(),
+        "localparam int P = int'(@{});".to_owned(),
+        // An entry of a pattern takes the type of its element, and the
+        // `default` entry is no assignment-like context (§10.8).
+        "localparam int A[2] = '{@{}, 1};".to_owned(),
+        "localparam int A[2] = '{default: @{}};".to_owned(),
+        // An argument takes the type of its formal.
+        "function automatic int g(int a); return a; endfunction localparam int P = g(@{});"
+            .to_owned(),
+        // The statements of a constant function.
+        empty_braces_function("x = @{}; return x + 1;"),
+        empty_braces_function("return $bits(@{});"),
+        empty_braces_function("return {1'b1, @{}};"),
+        empty_braces_function("return @{};"),
+        empty_braces_function("begin int y = @{}; return y; end"),
+        empty_braces_function("s = @{}; return 1;"),
+        // A replication whose count is a variable repeats a string
+        // (§6.16), and empty braces are none.
+        empty_braces_function("x = 3; s = {x@{}}; return 1;"),
+        empty_braces_function("x = (@{}); return x;"),
+        empty_braces_function("x = x ? @{} : 2; return x;"),
+        // A comparison is no assignment, and an `int` is pushed here.
+        empty_braces_function("return q == @{};"),
+        empty_braces_function("q.push_back(@{}); return 1;"),
+        empty_braces_function("d = new[@{}]; return 1;"),
+        empty_braces_function("q2 = '{default: @{}}; return 1;"),
+        // The condition of a conditional is an operand, whatever the
+        // branches are assigned to.
+        empty_braces_function("q = @{} ? q : q; return 1;"),
+    ];
+    for item in &items {
+        let marked = format!("module m; {item} endmodule");
+        let at = marked.find('@').expect("a mark");
+        let source = marked.replacen('@', "", 1);
+        assert_eq!(&source[at..at + 2], "{}", "{item}");
+        let (_, diagnostics) = module_reporting_sv(&source);
+        let reported = diagnostics.all();
+        assert_eq!(reported.len(), 1, "{item}: {diagnostics:?}");
+        assert_eq!(diagnostics.errors().len(), 1, "{item}: {diagnostics:?}");
+        assert_eq!(reported[0].message, EMPTY_BRACES, "{item}");
+        assert_eq!(
+            (
+                reported[0].range.start.as_usize(),
+                reported[0].range.end.as_usize()
+            ),
+            (at, at + 2),
+            "{item}"
+        );
+    }
+
+    // One diagnostic for each pair of braces.
+    let (_, diagnostics) = module_reporting_sv("module m; localparam int P = {} == {}; endmodule");
+    assert_eq!(
+        diagnostics.messages(),
+        [EMPTY_BRACES, EMPTY_BRACES],
+        "{diagnostics:?}"
+    );
+
+    // As an expression on its own the braces have no type and no value.
+    let scope = scope_of_sv("");
+    for expression in ["{}", "({})", "$bits({})", "{4'hA, {}}"] {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            typed_sv_diags(&scope, expression, &mut diagnostics),
+            DataType::Error,
+            "{expression}"
+        );
+        assert_eq!(diagnostics.messages(), [EMPTY_BRACES], "{expression}");
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            eval_sv_diags(&scope, expression, &mut diagnostics),
+            None,
+            "{expression}"
+        );
+        assert_eq!(diagnostics.messages(), [EMPTY_BRACES], "{expression}");
+    }
+
+    // What has an operand is read as before: the width of a concatenation,
+    // a replication with a count of zero beside an operand of a positive
+    // size, and the error of one that stands alone (§11.4.12.1).
+    assert_eq!(eval_sv(&scope, "$bits({4'hA, 4'hB})").to_i128(), Some(8));
+    assert_eq!(eval_sv(&scope, "{1'b1, {0{1'b0}}}").to_string(), "1'b1");
+    let mut diagnostics = Diagnostics::new();
+    assert_eq!(
+        typed_sv_diags(&scope, "{{0{1'b0}}}", &mut diagnostics),
+        DataType::Error
+    );
+    assert_eq!(
+        diagnostics.messages(),
+        [
+            "a replication with a count of zero shall appear only in a concatenation with an \
+          operand of a positive size"
+        ]
+    );
+}
+
+/// Where an unpacked array takes the empty braces they are the array of no
+/// elements (IEEE 1800-2017 §7.10.4, §10.10), and the error of
+/// [`empty_braces_are_an_error_where_no_unpacked_array_takes_them`] is not
+/// theirs: as the source of an assignment to a queue, a dynamic array or a
+/// fixed-size array, through parentheses, a conditional and a
+/// `min:typ:max`, as the initializer of such a local, as an argument or a
+/// default of such a formal, as the value a function of such a type
+/// returns, as an entry of a pattern or an argument of a method whose
+/// element is such an array, and as the array in the parentheses of `new`
+/// (§7.5.1). A target whose type failed decides nothing, so its braces are
+/// not reported either. The unpacked concatenation tests cover the
+/// resulting values and errors such as a wrong element count.
+#[test]
+fn empty_braces_an_unpacked_array_takes_are_not_reported_as_empty() {
+    let items = [
+        empty_braces_function("q = {}; return q.size();"),
+        empty_braces_function("d = {}; return d.size();"),
+        empty_braces_function("a = {}; return 1;"),
+        empty_braces_function("aa = {}; return 1;"),
+        empty_braces_function("q = ({}); return 1;"),
+        empty_braces_function("q = x ? {} : {}; return 1;"),
+        empty_braces_function("q = x ? {} : q; return 1;"),
+        empty_braces_function("q = ({} : {} : {}); return 1;"),
+        empty_braces_function("begin int l[$] = {}; return l.size(); end"),
+        empty_braces_function("qq[0] = {}; return 1;"),
+        empty_braces_function("qq.push_back({}); return 1;"),
+        empty_braces_function("q2 = '{{}, {}}; return 1;"),
+        empty_braces_function("d = new[2]({}); return 1;"),
+        "function automatic int g(int q[$]); return q.size(); endfunction \
+         localparam int P = g({});"
+            .to_owned(),
+        "function automatic int g(int q[$] = {}); return q.size(); endfunction \
+         localparam int P = g();"
+            .to_owned(),
+        "typedef int q_t[$]; function automatic q_t h(); return {}; endfunction \
+         function automatic int g(); int q[$]; q = h(); return q.size(); endfunction \
+         localparam int P = g();"
+            .to_owned(),
+        "typedef int q_t[$]; localparam q_t Q = {};".to_owned(),
+        "localparam int A[2] = {};".to_owned(),
+        "int a[2] = {};".to_owned(),
+        "int q[$] = {};".to_owned(),
+        // An array whose dimension is in error: the one error is that one.
+        "int a[nosuch] = {};".to_owned(),
+    ];
+    for item in &items {
+        let source = format!("module m; {item} endmodule");
+        let (_, diagnostics) = module_reporting_sv(&source);
+        assert!(
+            diagnostics
+                .messages()
+                .iter()
+                .all(|message| !message.contains("empty unpacked array concatenation")),
+            "{item}: {diagnostics:?}"
+        );
+    }
+}
+
+/// The target of one assignment says what its empty braces are (IEEE
+/// 1800-2017 §10.8, §10.10), and nothing of another: one evaluator that
+/// read the braces for an unpacked array, or for a target whose type
+/// failed, reports the same braces as a fresh one does when an integral, a
+/// real or a string target takes them next, or when they stand on their
+/// own.
+#[test]
+fn the_target_of_one_assignment_does_not_excuse_the_empty_braces_of_another() {
+    let scope = scope_of_sv("int q[$]; int d[]; int a[2]; string s; real r;");
+    let of = |name: &str| scope.get(name).unwrap().ty().unwrap().clone();
+    let arrays = [of("q"), of("d"), of("a"), DataType::Error];
+    // The next target, or none where the braces are read on their own.
+    let next = [Some(of("s")), Some(of("r")), Some(DataType::int()), None];
+    for text in ["{}", "({})", "1 ? {} : {}", "({} : {} : {})"] {
+        let node = expr_sv(text);
+        for target in &next {
+            // What is reported of the braces, after `first` took them.
+            let reported = |first: Option<&DataType>, want: bool| {
+                let mut diagnostics = Diagnostics::new();
+                let mut evaluator = Evaluator::new(&scope, &mut diagnostics);
+                if let Some(first) = first {
+                    evaluator.check_assignment(&node, first);
+                    evaluator.evaluate(&node, Some(first));
+                }
+                match target {
+                    _ if want => assert_eq!(evaluator.evaluate(&node, target.as_ref()), None),
+                    Some(target) => evaluator.check_assignment(&node, target),
+                    None => assert_eq!(evaluator.type_of(&node), DataType::Error),
+                }
+                diagnostics
+                    .all()
+                    .iter()
+                    .filter(|diagnostic| diagnostic.message == EMPTY_BRACES)
+                    .map(|diagnostic| diagnostic.range)
+                    .collect::<Vec<_>>()
+            };
+            for want in [false, true] {
+                let alone = reported(None, want);
+                assert!(!alone.is_empty(), "{text} for {target:?}");
+                for array in &arrays {
+                    assert_eq!(
+                        reported(Some(array), want),
+                        alone,
+                        "{text} for {target:?} after {array}"
+                    );
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn concatenation_selects_preserve_the_state_type_of_the_operands() {
     let scope =

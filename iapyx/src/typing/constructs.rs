@@ -10,10 +10,12 @@ use iapyx_syntax::text::TextRange;
 use iapyx_syntax::{SyntaxElement, SyntaxKind, SyntaxNode};
 use iapyx_value::{Bit, Sign, Vec4};
 
-use crate::typing::data_type::{ArrayDimension, ArrayType, DataType, Range, StructType};
+use crate::typing::data_type::{
+    ArrayDimension, ArrayType, DataType, ElementType, Range, StructType,
+};
 use crate::typing::evaluator::{
-    checked_width, stream_at, ArrayTarget, Context, Evaluated, Evaluator, OperandState,
-    PatternOrigin, SharedReads, Unwrapped, SELF,
+    checked_width, stream_at, Context, Evaluated, Evaluator, OperandState, PatternOrigin,
+    SharedReads, Unwrapped, SELF,
 };
 use crate::typing::expr::{
     contains_call, counts_from_last, index_number, integral_bits, last_index, operands,
@@ -23,9 +25,30 @@ use crate::typing::literal::MAX_WIDTH;
 use crate::typing::methods::compare_assoc_keys;
 use crate::typing::operators::{
     can_order_strings, compare_strings, is_unbounded_endpoint, operands_of, string_of,
+    unparenthesized,
 };
 use crate::typing::scope::{Binding, DelayCorner, LocalNames};
 use crate::typing::value::{AggregateSize, Value};
+
+/// Whether the actual is a string literal for a one-dimensional array
+/// of bytes. A named argument encloses its expression in parentheses.
+fn byte_array_literal(argument: &ast::Arg, target: &DataType) -> bool {
+    let Some(array) = target.array() else {
+        return false;
+    };
+    if !matches!(array.dims.as_slice(), [ArrayDimension::Fixed(_)])
+        || !matches!(array.element.as_ref(), DataType::Vector(v) if v.element == ElementType::Byte && v.dims.is_empty())
+    {
+        return false;
+    }
+    match argument.expr() {
+        Some(ast::Expr::Str(_)) => true,
+        Some(ast::Expr::Node(kind)) => {
+            matches!(unparenthesized(kind.syntax()), Some(ast::Expr::Str(_)))
+        }
+        _ => false,
+    }
+}
 
 /// A one-bit result: the type of a comparison, a reduction or a logical
 /// operator, unsigned. It is `bit` when each operand gives a two-state type
@@ -222,7 +245,15 @@ impl Evaluator<'_> {
                 return evaluated;
             }
         }
-        self.argument_in(argument, Some(target), want)
+        let source = self.argument_in(argument, Some(target), want);
+        // A string literal can initialize an unpacked array of bytes
+        // (§5.9, §10.8). Type queries use the formal type for that
+        // literal. A packed variable or number of the same width gets
+        // no such conversion.
+        if !want && source.ty.is_integral() && byte_array_literal(argument, target) {
+            return Evaluated::new(target.clone(), None);
+        }
+        source
     }
 
     /// An explicitly typed pattern is a self-determined expression (§10.9).
@@ -1289,11 +1320,11 @@ impl Evaluator<'_> {
     pub(super) fn unpacked_concatenation(
         &mut self,
         node: &SyntaxNode,
-        target: ArrayTarget<'_>,
+        ty: &DataType,
+        origin: PatternOrigin,
         want: bool,
     ) -> Evaluated {
         let range = node.text_range();
-        let ty = target.ty;
         let array = ty.array().expect("an unpacked array target");
         let fixed =
             match array.dims.first() {
@@ -1316,7 +1347,7 @@ impl Evaluator<'_> {
             );
         }
         let element = array.element_type();
-        let mut budget = AggregateSize::new(target.origin.declared_bits(ty));
+        let mut budget = AggregateSize::new(origin.declared_bits(ty));
         if want {
             if let Err(message) = budget.check() {
                 return self.error(range, message);
@@ -1389,7 +1420,7 @@ impl Evaluator<'_> {
                 if !part.fits(&element) {
                     return Err(incompatible(self));
                 }
-                if matches!(target.origin, PatternOrigin::Parameter)
+                if matches!(origin, PatternOrigin::Parameter)
                     && element == DataType::String
                     && part.bits().is_some_and(|bits| !bits.is_two_state())
                 {
@@ -1554,6 +1585,13 @@ impl Evaluator<'_> {
             && node.language().is_systemverilog()
     }
 
+    /// Empty concatenations whose meaning depends on the assignment target
+    /// (§10.8, §10.10). A predicate or a nested operand has its own context.
+    pub(crate) fn empty_braces_of(operand: &SyntaxNode) -> impl Iterator<Item = SyntaxNode> {
+        Self::reached(operand, SyntaxKind::CONCAT)
+            .filter(|node| Self::array_braces(node) && operands_of(node).is_empty())
+    }
+
     /// Whether an array parameter must supply its type before its source
     /// can be evaluated, including for an override in the parent scope.
     pub(crate) fn has_array_concatenation(operand: &SyntaxNode) -> bool {
@@ -1688,7 +1726,7 @@ impl Evaluator<'_> {
 
     /// The type the context of a tagged union expression gave it, the last
     /// one where it was given more than one.
-    pub(super) fn tagged_type(&self, node: &SyntaxNode) -> Option<DataType> {
+    fn tagged_type(&self, node: &SyntaxNode) -> Option<DataType> {
         self.tagged_targets
             .borrow()
             .iter()
@@ -1735,6 +1773,21 @@ impl Evaluator<'_> {
         };
         self.give_tagged_type(&needs, &ty);
         ty != DataType::Error
+    }
+
+    /// A tagged union expression needs the type its context gives it
+    /// (IEEE 1800-2017 §11.9).
+    pub(super) fn tagged_in_expression(
+        &mut self,
+        tagged: &ast::TaggedExpr,
+        ctx: Context,
+        want: bool,
+    ) -> Evaluated {
+        let Some(target) = self.tagged_type(tagged.syntax()) else {
+            return self.error(tagged.syntax().text_range(), UNTYPED_TAGGED);
+        };
+        let evaluated = self.tagged_value(tagged, Some(&target), want, PatternOrigin::Expression);
+        self.leaf(evaluated.ty, evaluated.value, ctx)
     }
 
     /// A tagged union expression, `tagged Member value`, in the tagged union
@@ -3369,7 +3422,7 @@ impl Evaluator<'_> {
 /// type is known from. The words hold where a reader passes no target too,
 /// as elaboration reads the initializer of an integral parameter in its
 /// width alone: a target of another type names no union either.
-pub(super) const UNTYPED_TAGGED: &str = "`tagged` makes a value of a tagged union, and nothing \
+const UNTYPED_TAGGED: &str = "`tagged` makes a value of a tagged union, and nothing \
      around it gives the type of the union: write it in a cast";
 
 /// An assignment pattern that nothing gives a type: it has no

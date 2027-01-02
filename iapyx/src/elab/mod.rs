@@ -730,7 +730,7 @@ impl Elaborator<'_> {
 
     /// What lowering holds of a procedural expression the typing layer is
     /// asked about.
-    fn lowered(&self) -> plan::Lowered<'_> {
+    fn lowered(&self) -> plan::Lowered<'static> {
         plan::Lowered {
             untaken: self.untaken_branch(),
             ..plan::Lowered::default()
