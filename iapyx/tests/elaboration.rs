@@ -344,10 +344,10 @@ fn a_nested_module_or_interface_is_reported_once_where_it_is_declared() {
     let found = lines(&result);
     let expected = [
         "top.sv:2:3: error: the nested module `inner` (",
-        "top.sv:4:12: error: a defparam through an instance of a nested module (",
+        "top.sv:4:12: error: a defparam through an instance of a nested declaration (",
         "top.sv:6:14: error: a hierarchical reference (",
         "top.sv:7:3: error: the nested module `lone` (",
-        "top.sv:8:12: error: a defparam through an instance of a nested module (",
+        "top.sv:8:12: error: a defparam through an instance of a nested declaration (",
         "top.sv:9:14: error: a hierarchical reference (",
     ];
     assert_eq!(found.len(), expected.len(), "{}", result.render());
@@ -393,6 +393,110 @@ fn a_nested_module_or_interface_is_reported_once_where_it_is_declared() {
 }
 
 #[test]
+fn a_nested_program_is_reported_once_even_in_an_unreached_body() {
+    let input = concat!(
+        "module unused;\n",
+        "  program dormant(input wire a); endprogram\n",
+        "endmodule\n",
+        "interface bus;\n",
+        "  program monitor; endprogram\n",
+        "endinterface\n",
+        "module mid;\n",
+        "  (* keep *) program p; initial $display(\"p\"); endprogram\n",
+        "  p i();\n",
+        "endmodule\n",
+        "module top; mid a(), b(); bus u();\n",
+        "  module inner;\n",
+        "    program deep; specparam s = 1; endprogram\n",
+        "  endmodule\n",
+        "endmodule\n",
+    );
+    let file = SourceFile::with_source(
+        Language::SystemVerilog.parse(input),
+        SourceUnit::file("top.sv", Arc::from(input)),
+    );
+    let result = elaborate(vec![file], Some("top"));
+    let reports: Vec<_> = lines(&result)
+        .into_iter()
+        .filter(|line| line.contains("the nested program"))
+        .collect();
+    let expected = [("2:3", "dormant"), ("5:3", "monitor"), ("8:14", "p"), ("13:5", "deep")]
+        .map(|(at, name)| format!(
+            "top.sv:{at}: error: the nested program `{name}` (IEEE 1800 clause 24) is not elaborated yet"
+        ));
+    assert_eq!(reports, expected, "{}", result.render());
+    assert_eq!(
+        result
+            .unsupported()
+            .filter(|s| *s == Section::Programs)
+            .count(),
+        4
+    );
+    let errors: Vec<_> = result
+        .diagnostics
+        .iter()
+        .filter(|d| d.code != Code::Unsupported)
+        .collect();
+    assert_eq!(errors.len(), 1, "{}", result.render());
+    assert!(errors[0]
+        .message
+        .contains("a specparam may not be declared in a program"));
+    assert_eq!(instance_paths(&result), ["top", "top.a", "top.b", "top.u"]);
+}
+
+#[test]
+fn only_an_instance_of_a_nested_program_can_start_a_hierarchical_path() {
+    for (header, instantiation, path, through_instance) in [
+        ("", "", "p.v", true),
+        ("", "p i();", "i.v", true),
+        ("", "p i();", "p.v", false),
+        ("(input wire clk)", "", "p.v", false),
+        ("", "", "v.unknown", false),
+    ] {
+        let text = format!(
+            "module top; program p{header}; int v = 4; endprogram {instantiation}\n\
+             initial #1 $display(\"%0d\", {path}); endmodule"
+        );
+        let result = systemverilog(&text);
+        let [declaration, reference] = result.diagnostics.as_slice() else {
+            panic!("{text}\n{}", result.render());
+        };
+        assert_eq!(declaration.section, Some(Section::Programs), "{text}");
+        if through_instance {
+            assert_eq!(reference.code, Code::Unsupported, "{text}");
+            assert_eq!(reference.section, Some(Section::Names), "{text}");
+        } else {
+            assert_eq!(reference.code, Code::Undeclared, "{text}");
+        }
+    }
+}
+
+#[test]
+fn a_nested_program_instance_hides_an_enclosing_instance_of_the_same_name() {
+    let found = systemverilog(
+        "module source; int v; endmodule
+         module mid #(parameter ON = 0);
+           program p; int v; endprogram
+           if (ON) begin : g
+             p i();
+             initial $display(i.v);
+           end else initial $display(p.v);
+         endmodule
+         module top; source p(), i(); mid a(); mid #(1) b(); endmodule",
+    );
+    // Neither path may fall through to the matching instance in top.
+    assert_eq!(found.diagnostics.len(), 3, "{}", found.render());
+    let mut paths: Vec<_> = found
+        .diagnostics
+        .iter()
+        .filter(|d| d.code == Code::Unsupported && d.section == Some(Section::Names))
+        .map(|d| found.design.sources().text(d.loc.unwrap()).unwrap())
+        .collect();
+    paths.sort_unstable();
+    assert_eq!(paths, ["i.v", "p.v"], "{}", found.render());
+}
+
+#[test]
 fn connections_to_nested_declarations_create_implicit_nets_in_the_parent() {
     // The local header determines which connections can declare nets,
     // both for generate selection and for the assignments that follow.
@@ -400,6 +504,7 @@ fn connections_to_nested_declarations_create_implicit_nets_in_the_parent() {
         for (declaration, connection) in [
             ("module inner(input wire a); endmodule", "inner i(x);"),
             ("module inner(a); input a; endmodule", "inner i(.a(~x));"),
+            ("program inner(input wire a); endprogram", "inner i(.a(x));"),
             (
                 "module inner(output wire a); endmodule",
                 r"inner i(.a({>>{(\x )}}));",
@@ -596,7 +701,7 @@ fn a_defparam_stops_at_a_nested_instance_after_matching_an_enclosing_name() {
         assert_eq!(
             found
                 .render()
-                .contains("a defparam through an instance of a nested module"),
+                .contains("a defparam through an instance of a nested declaration"),
             expected == 2,
             "{path}: {}",
             found.render()
@@ -618,7 +723,7 @@ fn an_inactive_generate_keeps_the_implicit_nested_instance_ahead_of_a_root() {
     assert!(
         found
             .render()
-            .contains("a defparam through an instance of a nested module"),
+            .contains("a defparam through an instance of a nested declaration"),
         "{}",
         found.render()
     );
@@ -5627,14 +5732,16 @@ fn a_hierarchical_replication_searches_upward_for_the_whole_path() {
     );
 }
 
-/// A nested module is an instance of the scope around it before its body
-/// is elaborated, so an enclosing string of the same name gives the count
-/// no net (IEEE 1800 §23.4, §23.8).
+/// A nested module or program instance hides an enclosing instance even
+/// before its body is elaborated. The enclosing string therefore gives
+/// the count no net (IEEE 1800 §23.4, §23.8, §24.3).
 #[test]
 fn a_hierarchical_replication_stops_at_a_nested_instance() {
     for nested in [
         "module child; wire s; endmodule",
         "module inner(); wire s; endmodule inner child();",
+        "program child; int s; endprogram",
+        "program inner(); int s; endprogram inner child();",
     ] {
         let found = systemverilog(&format!(
             "module source; string s; endmodule

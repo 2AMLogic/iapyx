@@ -2348,6 +2348,66 @@ fn nested_modules_follow_the_standard_as_icarus_reads_them() {
     }
 }
 
+/// Icarus runs an implicit program and checks its body, but cannot
+/// find the same declaration in an explicit instantiation (§24.3).
+/// Verilator rejects the declaration itself in all three cases.
+#[test]
+fn nested_programs_resolve_even_where_icarus_rejects_an_explicit_instance() {
+    let programs: [(&str, &[&str], &[&str]); 3] = [
+        (
+            "program inner; initial $display(\"p\"); endprogram",
+            &[],
+            &[],
+        ),
+        (
+            "program p; initial x = 1; endprogram",
+            &["`x` is not declared"],
+            &["Could not find variable ``x'' in ``top.p''"],
+        ),
+        (
+            "program p; initial $display(\"p\"); endprogram p i();",
+            &[],
+            &["Unknown module type: p"],
+        ),
+    ];
+    let work = Scratch::new("iapyx-names", "nested-programs");
+    let references = references();
+    for (index, (body, expected, icarus)) in programs.into_iter().enumerate() {
+        let program = format!("module top;\n  {body}\nendmodule\n");
+        let resolved = ours(&program);
+        assert!(
+            ours_as_expected(&resolved, expected),
+            "{program}\n{resolved:?}"
+        );
+        let source = work.path().join(format!("case{index}.sv"));
+        fs::write(&source, &program).unwrap();
+        for (name, _, version) in &references {
+            if *name == "iverilog" {
+                let compiled = iverilog(&source, work.path(), index);
+                assert!(
+                    verdict_as_expected(&compiled, icarus),
+                    "{version}: {program}\n{compiled:?}"
+                );
+                if compiled.is_ok() {
+                    let run = Command::new("vvp")
+                        .arg("-n")
+                        .arg(work.path().join(format!("case{index}.vvp")))
+                        .output()
+                        .expect("vvp runs");
+                    assert!(run.status.success(), "{version}: {program}\n{run:?}");
+                    assert_eq!(run.stdout, b"p\n", "{version}: {program}");
+                }
+            } else {
+                let error = verilator(&source).expect_err("Verilator rejects a nested program");
+                assert!(
+                    error.contains("Unsupported: program decls within module decls"),
+                    "{version}: {program}\n{error}"
+                );
+            }
+        }
+    }
+}
+
 /// A hierarchical name whose first name is an instance is read in the
 /// instance of the block it is written in (IEEE 1800 §27.5). In a block
 /// that is not elaborated it is in no instance and nothing of its path is

@@ -9690,6 +9690,7 @@ fn nested_in(body: &SyntaxNode) -> Vec<(SyntaxKind, Option<String>)> {
         .map(|item| match &item {
             Item::Module(module) => (MODULE_DECL, module.name().map(str::to_string)),
             Item::Interface(interface) => (INTERFACE_DECL, interface.name().map(str::to_string)),
+            Item::Program(program) => (PROGRAM_DECL, program.name().map(str::to_string)),
             item => (item.kind(), None),
         })
         .collect()
@@ -9761,7 +9762,7 @@ fn nested_declarations_stand_beside_programs_and_external_headers() {
     let source = concat!(
         "module top;\n",
         "  extern module e(input a);\n",
-        "  program p; initial $display(\"p\"); endprogram\n",
+        "  (* keep *) program p; initial $display(\"p\"); endprogram\n",
         "  (* keep *) module inner;\n",
         "    module innermost; endmodule\n",
         "    interface bus; endinterface\n",
@@ -9784,7 +9785,7 @@ fn nested_declarations_stand_beside_programs_and_external_headers() {
         kinds,
         [
             MODULE_DECL,
-            ERROR,
+            PROGRAM_DECL,
             MODULE_DECL,
             INTERFACE_DECL,
             INSTANTIATION,
@@ -9792,8 +9793,12 @@ fn nested_declarations_stand_beside_programs_and_external_headers() {
         ]
     );
     assert!(matches!(items[0], Item::ExternHeader(_)));
-    // A program in a module has no item of its own in the typed view yet.
-    assert!(items[1].syntax().child_node(PROGRAM_DECL).is_some());
+    let Item::Program(program) = &items[1] else {
+        panic!("not a program: {:?}", items[1]);
+    };
+    assert_eq!(program.name(), Some("p"));
+    assert_eq!(items[1].syntax().kind(), PROGRAM_DECL);
+    assert!(matches!(program.items().next(), Some(Item::Process(_))));
     let Item::Module(inner) = &items[2] else {
         panic!("not a module: {:?}", items[2]);
     };
@@ -9812,9 +9817,13 @@ fn nested_declarations_stand_beside_programs_and_external_headers() {
         nested_in(bus.syntax())[0],
         (INTERFACE_DECL, Some("leaf".to_string()))
     );
+    assert_eq!(
+        nested_in(bus.syntax())[1],
+        (PROGRAM_DECL, Some("q".to_string()))
+    );
     assert!(matches!(bus.items().nth(2), Some(Item::ExternHeader(_))));
     // The attribute instances are those of the item, as for any other.
-    for item in [2, 3] {
+    for item in [1, 2, 3] {
         let node = top.child_nodes(MODULE_ITEM).nth(item).unwrap();
         assert_eq!(node.child_node(ATTRIBUTE).unwrap().text(), "(* keep *)");
     }

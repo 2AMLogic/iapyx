@@ -1143,8 +1143,7 @@ fn instance_paths(design: &Design) -> Vec<String> {
         .collect()
 }
 
-/// The scope of the module or the interface `name` that the body of the
-/// element `around` declares.
+/// The scope of the nested element `name` that `around` declares.
 fn nested_body(design: &Design, around: &str, name: &str) -> usize {
     let symbol = design.symbols_of(body(design, around))[name];
     design
@@ -1230,6 +1229,100 @@ fn a_module_declared_in_a_module_is_a_name_of_that_module() {
                 "`inner` is already declared in this scope",
                 "2:3",
             ],
+        );
+    }
+}
+
+#[test]
+fn a_nested_program_reads_the_enclosing_body_unless_a_local_name_hides_it() {
+    for (kind, end) in [("module", "endmodule"), ("interface", "endinterface")] {
+        for local in ["", "int o = 4;"] {
+            let text = format!(
+                "{kind} top; int o = 3; program p; {local} initial $display(\"%0d\", o); \
+                 endprogram {end}"
+            );
+            let design = resolve(&text);
+            clean(&design);
+            assert_eq!(instance_paths(&design), ["top", "top.p"], "{text}");
+            let program = nested_body(&design, "top", "p");
+            assert_eq!(design.scopes()[program].kind, ScopeKind::Program);
+            let Target::Symbol(symbol) = target(&design, "o") else {
+                panic!("no variable for o in {text}");
+            };
+            let expected = if local.is_empty() {
+                body(&design, "top")
+            } else {
+                program
+            };
+            assert_eq!(design.symbol(symbol).scope, expected, "{text}");
+        }
+        one_error(
+            &resolve(&format!(
+                "{kind} top; program p; initial x = 1; endprogram {end}"
+            )),
+            &["`x` is not declared"],
+        );
+        one_error(
+            &resolve(&format!("{kind} top; wire p; program p; endprogram {end}")),
+            &["`p` is already declared in this scope"],
+        );
+    }
+}
+
+#[test]
+fn nested_program_instances_follow_the_local_declaration() {
+    // Each p belongs to its own body (§3.13 e). An explicit instance
+    // replaces the implicit one only for the program it names (§24.3).
+    let text = concat!(
+        "program p; int global_value; endprogram\n",
+        "module a; program p; int v = 4; endprogram initial #1 $display(\"%0d\", p.v); endmodule\n",
+        "module b; p i(); program p; int w; endprogram initial $display(i.w); endmodule\n",
+    );
+    let design = resolve(text);
+    clean(&design);
+    assert_eq!(instance_paths(&design), ["p", "a", "a.p", "b", "b.i"]);
+    for (parent, path) in [("a", "p.v"), ("b", "i.w")] {
+        let Target::Symbol(symbol) = target(&design, path) else {
+            panic!("no variable for {path}");
+        };
+        assert_eq!(
+            design.symbol(symbol).scope,
+            nested_body(&design, parent, "p")
+        );
+    }
+    one_error(&resolve(&text.replace("p.v", "p.w")), &["p.w", "`w`"]);
+
+    for (header, paths) in [
+        ("()", &["top", "top.p"][..]),
+        ("#(parameter N = 1)", &["top", "top.p"]),
+        ("(input wire a)", &["top"]),
+    ] {
+        let text =
+            format!("module top; program p{header}; initial $display(\"p\"); endprogram endmodule");
+        let design = resolve(&text);
+        clean(&design);
+        assert_eq!(instance_paths(&design), paths, "{text}");
+    }
+}
+
+#[test]
+fn an_active_instantiation_suppresses_the_implicit_nested_program_in_its_parent() {
+    let design = resolve(concat!(
+        "module mid #(parameter ON=0);\n",
+        "  program p; int v; endprogram\n",
+        "  if (ON) begin : g p i(); end\n",
+        "endmodule\n",
+        "module top; mid a(); mid #(1) b(); initial $display(a.p.v, b.g.i.v); endmodule\n",
+    ));
+    clean(&design);
+    assert_eq!(
+        instance_paths(&design),
+        ["top", "top.a", "top.a.p", "top.b", "top.b.i"]
+    );
+    for (path, instance) in [("a.p.v", "top.a.p"), ("b.g.i.v", "top.b.i")] {
+        assert_eq!(
+            reference(&design, path).instance,
+            Some(instance_at(&design, instance))
         );
     }
 }

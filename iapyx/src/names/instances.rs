@@ -103,9 +103,9 @@ impl Builder {
             })
             .chain(self.elements_a_bind_instantiates())
             .collect();
-        self.instantiate_nested_modules(&instantiated);
-        // A module or an interface declared in a body is no top-level
-        // instance: its instances are in the instances of that body (§23.4).
+        self.instantiate_implicit_children(&instantiated);
+        // Nested declarations have instances only inside the enclosing
+        // body (IEEE 1800 §23.4, §24.3, §25.3).
         let roots: Vec<_> = (0..self.elements.len())
             .filter(|id| {
                 self.elements[*id].kind.is_instantiated()
@@ -153,12 +153,12 @@ impl Builder {
         self.read_bound_instances();
     }
 
-    /// A portless nested module with no explicit instantiation anywhere
-    /// always denotes its implicit instance (§23.4), even in bodies the
+    /// A portless nested module or program with no explicit instantiation
+    /// always denotes its implicit instance (§23.4, §24.3), even in bodies the
     /// plan does not elaborate. If there is an instantiation, its generate
     /// branch can be inactive. Keep the declaration in that case and
     /// decide for each parent in `instantiate`.
-    fn instantiate_nested_modules(&mut self, instantiated: &BTreeSet<ElementId>) {
+    fn instantiate_implicit_children(&mut self, instantiated: &BTreeSet<ElementId>) {
         for symbol in &mut self.symbols {
             let SymbolKind::Element(element) = symbol.kind else {
                 continue;
@@ -166,7 +166,7 @@ impl Builder {
             let declared = &self.elements[element];
             if matches!(
                 declared.kind,
-                ElementKind::Module | ElementKind::Macromodule
+                ElementKind::Module | ElementKind::Macromodule | ElementKind::Program
             ) && self.scopes[declared.scope].parent != Some(self.unit)
                 && declared.port_order.is_empty()
                 && !instantiated.contains(&element)
@@ -324,12 +324,12 @@ impl Builder {
 
     /// The static tree shares one declaration across the iterations or
     /// array elements that repeat it. Include an implicit child if any
-    /// corresponding scope in the plan has one (§23.4).
+    /// corresponding scope in the plan has one (§23.4, §24.3).
     fn has_implicit_child(&self, parent: InstanceId, name: &str) -> bool {
         self.plan.as_ref().is_some_and(|plan| {
             self.instance_scopes[parent]
                 .iter()
-                .any(|&scope| plan.scopes[scope].implicit_nested_modules.contains(name))
+                .any(|&scope| plan.scopes[scope].implicit_nested_instances.contains(name))
         })
     }
 

@@ -240,11 +240,10 @@ fn a_construct_that_is_not_read_yet_is_unsupported_under_its_section() {
     assert!(lines[0].ends_with(" [coverage]"), "{}", lines[0]);
 }
 
-/// A module and an interface declared in a module parse (IEEE 1800 §23.4,
-/// A.1.4), and the run reports each once as not elaborated yet: no error
-/// of the name, of a type or of a closing keyword follows from it.
+/// A nested declaration parses (IEEE 1800 A.1.4) and the run reports
+/// it once, even when an instantiation names it.
 #[test]
-fn a_nested_module_or_interface_parses_and_is_unsupported_once() {
+fn a_nested_declaration_parses_and_is_unsupported_once() {
     let sources = Sources::new("nested-declarations");
     sources
         .write(
@@ -259,11 +258,21 @@ fn a_nested_module_or_interface_parses_and_is_unsupported_once() {
         .write(
             "interface.sv",
             "module top;\n  interface inner; endinterface\nendmodule\n",
+        )
+        .write(
+            "program.sv",
+            "module top;\n  program inner; initial $display(\"p\"); endprogram\nendmodule\n",
+        )
+        .write(
+            "explicit.sv",
+            "module top;\n  program inner; initial $display(\"p\"); endprogram\n  inner i();\nendmodule\n",
         );
     for (file, what, section) in [
         ("module.sv", "module", "hierarchy"),
         ("instance.sv", "module", "hierarchy"),
         ("interface.sv", "interface", "interfaces"),
+        ("program.sv", "program", "programs"),
+        ("explicit.sv", "program", "programs"),
     ] {
         let parsed = sources.iapyx(&["--stop-after", "parsing", file]);
         assert_eq!(
