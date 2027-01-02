@@ -45,7 +45,12 @@ fn the_references_check_the_lifetime_of_the_variables_of_a_subroutine() {
         (task("", "automatic", "s <= k;"), true, true, true),
         (task("", "automatic", "r[i] <= 1'b1;"), true, true, true),
         (task("", "", "k <= i; i <= 2;"), true, true, true),
-        (task("automatic", "static", "k <= i; i <= 2;"), true, true, true),
+        (
+            task("automatic", "static", "k <= i; i <= 2;"),
+            true,
+            true,
+            true,
+        ),
     ]
     .into_iter()
     .enumerate()
