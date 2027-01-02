@@ -154,7 +154,12 @@ fn a_bound_of_a_target_past_the_depth_limit_is_read_as_a_constant() {
             let item = format!("initial v[{bound}{chain}:0] = 1;");
             assert_eq!(errors(&module(&item)), [], "{item}");
         }
-        for bound in ["(1 ? @d : 2)", "(0 ? 2 : @d)", "(1 || @d)", "(P == 3 ? @d : 2)"] {
+        for bound in [
+            "(1 ? @d : 2)",
+            "(0 ? 2 : @d)",
+            "(1 || @d)",
+            "(P == 3 ? @d : 2)",
+        ] {
             refused_at_the_variable(&format!("initial v[{bound}{chain}:0] = 1;"));
         }
         refused_at_the_variable(&format!(
