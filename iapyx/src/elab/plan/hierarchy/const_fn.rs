@@ -1418,7 +1418,7 @@ impl Scope {
         };
         self.params
             .iter()
-            .filter_map(|p| Some((p.name.as_str(), p.binding()?)))
+            .filter_map(|p| Some((p.name(), p.binding()?)))
             .chain(index)
     }
 }

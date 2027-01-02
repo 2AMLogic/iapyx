@@ -1602,9 +1602,9 @@ impl Elaborator<'_> {
                 let specparam = &scope.specparams[index];
                 let loc = self.name_loc(&specparam.declared.decl);
                 let (value, ty) = self.constant_object(&specparam.value, &specparam.ty, loc);
-                specparams.push((specparam.name.clone(), index, &specparam.declared.decl));
+                specparams.push((index, &specparam.declared));
                 let object = self.declare(Object {
-                    name: specparam.name.clone(),
+                    name: specparam.declared.name.clone(),
                     scope: ctx.scope,
                     ty,
                     kind: ObjKind::Specparam {
@@ -1636,11 +1636,11 @@ impl Elaborator<'_> {
             let default = param.declared.default.as_ref().map(|node| self.loc(node));
             self.declare_parameter(
                 Object {
-                    name: param.name.clone(),
+                    name: param.declared.name.clone(),
                     scope: ctx.scope,
                     ty: 0.into(),
                     kind: ObjKind::Param {
-                        local: param.local,
+                        local: param.declared.local,
                         default,
                         value: None,
                         origin: param.origin,
@@ -2548,9 +2548,10 @@ impl Elaborator<'_> {
 
     /// Records which specparams of the scope the value of each one names,
     /// for an annotator that changes one (IEEE 1364-2001 §16.2.3).
-    fn record_specparam_reads(&mut self, ctx: Ctx, specparams: &[(String, usize, &SyntaxNode)]) {
-        for (name, index, declaration) in specparams {
-            let Some(reader) = self.design().lookup(ctx.scope, name) else {
+    fn record_specparam_reads(&mut self, ctx: Ctx, specparams: &[(usize, &Declared)]) {
+        for (index, declared) in specparams {
+            let declaration = &declared.decl;
+            let Some(reader) = self.design().lookup(ctx.scope, &declared.name) else {
                 continue;
             };
             self.record_specparam_values(ctx, reader, *index, declaration);

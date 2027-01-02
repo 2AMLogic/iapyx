@@ -179,20 +179,26 @@ use crate::design::ParameterOrigin as Origin;
 /// A parameter with its value in one scope.
 #[derive(Clone, Debug)]
 pub struct Parameter {
-    pub name: String,
     pub value: Value,
     /// The parameter's type once its dimensions are read, which names the
     /// type of an array and of a type parameter.
     pub(super) ty: param::ResolvedType,
+    /// The declaration, which holds the name and says whether the parameter
+    /// is a `localparam`.
     pub(super) declared: Declared,
-    /// A `localparam`.
-    pub local: bool,
     pub origin: Origin,
     pub value_loc: Option<crate::design::Loc>,
     /// What gives the value, for a read under another selection of a
     /// `min:typ:max` than the typical one `value` is of. `None` for a type
     /// parameter given a type and for a parameter without a value.
     pub(super) source: Option<ValueSource>,
+}
+
+impl Parameter {
+    /// The name as the declaration spells it.
+    pub(crate) fn name(&self) -> &str {
+        &self.declared.name
+    }
 }
 
 /// The expression a parameter takes its value from, and the scope the
@@ -213,10 +219,10 @@ pub(super) struct ValueSource {
 /// condition a value, does not read it.
 #[derive(Clone, Debug)]
 pub struct Specparam {
-    pub name: String,
     pub value: Value,
     /// The specparam's type once its range is read.
     pub(super) ty: param::ResolvedType,
+    /// The declaration, which holds the name.
     pub(super) declared: Declared,
 }
 
@@ -734,7 +740,7 @@ impl Plan {
     pub fn parameter(&self, scope: ScopeId, name: &str) -> Option<&Parameter> {
         let mut current = Some(scope);
         while let Some(id) = current {
-            if let Some(parameter) = self.scopes[id].params.iter().find(|p| p.name == name) {
+            if let Some(parameter) = self.scopes[id].params.iter().find(|p| p.name() == name) {
                 return Some(parameter);
             }
             match self.scopes[id].kind {
@@ -751,7 +757,11 @@ impl Plan {
     pub fn specparam(&self, scope: ScopeId, name: &str) -> Option<&Specparam> {
         let mut current = Some(scope);
         while let Some(id) = current {
-            if let Some(specparam) = self.scopes[id].specparams.iter().find(|s| s.name == name) {
+            if let Some(specparam) = self.scopes[id]
+                .specparams
+                .iter()
+                .find(|s| s.declared.name == name)
+            {
                 return Some(specparam);
             }
             match self.scopes[id].kind {
