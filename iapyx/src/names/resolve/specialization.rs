@@ -1017,6 +1017,7 @@ impl Builder {
                             scope: held.scope,
                             sites: instance.as_slice(),
                             iterations: &[],
+                            trace: None,
                         },
                         bindings,
                         Some(enclosing),
