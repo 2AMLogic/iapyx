@@ -1515,7 +1515,8 @@ fn bit_stream_casts_take_the_size_of_a_stream_from_its_value() {
 fn a_bit_stream_cast_checks_known_widths_without_reading_operands() {
     let scope = scope_of_sv(&format!(
         "{STREAM_TARGETS} string s; shortint h; int i; byte a[4]; byte more[]; int words[]; \
-         byte list[$]; localparam int LAST = 3; \
+         byte list[$]; byte down[7:4]; shortint pair[1]; bit [23:0] triple[1]; int j; \
+         localparam int LAST = 3; \
          typedef byte triple_t[3]; typedef bit [3:0] nibbles_t[3]; \
          typedef bit [3:0] many_nibbles_t[]; \
          function automatic string unread(); return s; endfunction \
@@ -1550,6 +1551,11 @@ fn a_bit_stream_cast_checks_known_widths_without_reading_operands() {
         "b_t'({>>{a with [0:i]}})",
         "b_t'({>>{a with [0:place()]}})",
         "b_t'({>>{a with [0+:i]}})",
+        "b_t'({>>{8'h0, down with [6:i]}})",
+        "b_t'({>>{a with [2+:i], a with [1-:j]}})",
+        // The 24-bit selection can supply the remaining three bytes.
+        "b_t'({>>{8'h0, pair with [0+:i], triple with [0+:j]}})",
+        "w_t'({>>{8'h0, words, a with [1+:i]}})",
         "b_t'({>>{32'h1234, list with [i:0]}})",
         "b_t'({>>{32'h1234, list with [1:0]}})",
         "b_t'({>>{32'h1234, a with [0+:0]}})",
@@ -1602,6 +1608,17 @@ fn a_bit_stream_cast_checks_known_widths_without_reading_operands() {
         "b_t'({>>{a with [0+:0]}})",
         "b_t'({>>{list with [1:0]}})",
         "b_t'({>>{list with [0:7]}})",
+        // The fixed array or the known endpoint caps the number of elements.
+        "b_t'({>>{down with [6:i]}})",
+        "b_t'({>>{down with [i:5]}})",
+        "b_t'({>>{a with [1+:place()]}})",
+        "b_t'({>>{a with [2-:i]}})",
+        "b_t'({>>{a with [2+:i], a with [0-:j]}})",
+        // The combined maximum is 40 bits, but neither selection can
+        // supply more than one element. 32 is between possible sizes.
+        "b_t'({>>{pair with [0+:i], triple with [0+:j]}})",
+        "w_t'({>>{8'h0, a with [2+:i]}})",
+        "w_t'({>>{8'h0, words, a with [2+:i]}})",
     ] {
         let mut diagnostics = Diagnostics::new();
         assert_eq!(
@@ -1622,6 +1639,19 @@ fn a_bit_stream_cast_checks_known_widths_without_reading_operands() {
         );
         assert_eq!(reported_text(expression, error.range), expression);
     }
+    // No choice of the unread base puts all four bytes within this array.
+    let expression = "b_t'({>>{pair with [i+:2]}})";
+    let mut diagnostics = Diagnostics::new();
+    assert_eq!(
+        typed_sv_diags(&scope, expression, &mut diagnostics),
+        DataType::Error
+    );
+    let [error] = diagnostics.errors() else {
+        panic!("{expression}: {diagnostics:?}");
+    };
+    assert!(diagnostics.unsupported_constructs().is_empty());
+    assert!(error.message.contains("shall lie within its bounds"));
+    assert_eq!(reported_text(expression, error.range), "[i+:2]");
 }
 
 /// The value of a cast is read after its type, and replaces what its type
@@ -1637,8 +1667,17 @@ fn a_bit_stream_cast_typed_before_its_value_is_reported_once() {
         diagnostics
     };
     for count in [3, 4] {
-        for around in ["@ == z", "1 ? @ : z", "(1 ? @ : z) === z", "!(z != @)"] {
-            let cast = format!("b_t'(text({count}))");
+        for (ty, around) in [
+            ("b_t", "@ == z"),
+            ("b_t", "1 ? @ : z"),
+            ("b_t", "(1 ? @ : z) === z"),
+            ("b_t", "!(z != @)"),
+            // A dynamic bound reads its argument in a separate probe (§20.7).
+            ("w_t", "$size(@)"),
+            ("w_t", "$high(@)"),
+            ("w_t", "$right(@)"),
+        ] {
+            let cast = format!("{ty}'(text({count}))");
             let expression = around.replace('@', &cast);
             let diagnostics = read(&expression);
             let (reports, others) = if count == 4 {

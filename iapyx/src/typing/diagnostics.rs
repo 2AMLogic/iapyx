@@ -37,8 +37,6 @@ pub struct Diagnostics {
     /// The constructs reported by [`Self::unread_value`], each one of
     /// `unsupported` as well.
     unread_values: Vec<Diagnostic>,
-    /// How often such a construct was met, a repeated one included.
-    unread_values_met: usize,
 }
 
 impl Diagnostics {
@@ -128,7 +126,6 @@ impl Diagnostics {
     /// [`Self::reading_value`] withdraws it, and the read of the value says
     /// what is wrong. Typed twice, the construct is reported once.
     pub(super) fn unread_value(&mut self, range: TextRange, construct: &str) {
-        self.unread_values_met += 1;
         let report = Self::not_supported(range, construct);
         if !self.unread_values.contains(&report) {
             self.unsupported.push(report.clone());
@@ -154,9 +151,21 @@ impl Diagnostics {
         self.unread_values.contains(report)
     }
 
-    /// How often [`Self::unread_value`] has been called so far.
-    pub(super) fn unread_values_met(&self) -> usize {
-        self.unread_values_met
+    /// Move the preliminary reports for an operand into the separate
+    /// diagnostics used to read its value. A cast that is actually read
+    /// there can then withdraw its report just as in an ordinary read.
+    pub(super) fn take_unread_values(&mut self, operand: TextRange) -> Self {
+        let unread_values: Vec<_> = self
+            .unread_values
+            .extract_if(.., |report| operand.contains_range(report.range))
+            .collect();
+        self.unsupported
+            .retain(|report| !unread_values.contains(report));
+        Self {
+            unsupported: unread_values.clone(),
+            unread_values,
+            ..Self::new()
+        }
     }
 
     fn not_supported(range: TextRange, construct: &str) -> Diagnostic {
@@ -251,7 +260,6 @@ impl Diagnostics {
         self.undetermined_met += other.undetermined_met;
         self.unsupported.append(&mut other.unsupported);
         self.unread_values.append(&mut other.unread_values);
-        self.unread_values_met += other.unread_values_met;
     }
 }
 
@@ -303,7 +311,6 @@ mod tests {
         more.unread_value(first, "a cast");
         more.unread_value(second, "a cast");
         diagnostics.extend(more);
-        assert_eq!(diagnostics.unread_values_met(), 4);
         assert_eq!(diagnostics.unsupported_constructs().len(), 2);
         assert!(diagnostics.has_errors());
         assert_eq!(diagnostics.error_count(), 0);

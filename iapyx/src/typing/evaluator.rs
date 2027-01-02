@@ -163,7 +163,7 @@ pub(super) fn stream_at(expr: &SyntaxNode) -> Option<SyntaxNode> {
 /// §11.4.12). It decides whether an operator gives its result a two-state
 /// type and whether a concatenation of such operands reads `0` or `x`
 /// where a select leaves its vector (§11.5.1).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum OperandState {
     /// The element of the type: two-state for `bit`, `byte`, `shortint`,
     /// `int` and `longint`, four-state for the other integral types, and
@@ -186,17 +186,18 @@ pub(crate) enum OperandState {
     /// and whose value was not read (§11.4.14), or that operand under a
     /// `with` range (§11.4.14.4). The vector type of the stream lacks it, so
     /// a cast or an enclosing stream takes what is known of the width here.
-    OpenStream(StreamWidth),
+    OpenStream(Box<StreamWidth>),
 }
 
-/// What is known of the number of bits a stream holds before its operands
-/// are read (IEEE 1800-2017 §11.4.14): `least` bits, and any whole number of
-/// times `step` bits more. The width is exact where `step` is zero. Both are
-/// past the widest value there is long before they are past 32 bits.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// A stream before its operands are read (§11.4.14). Each distinct element
+/// width can contribute zero through its own maximum count of elements.
+/// Keeping these counts separate preserves gaps between attainable widths.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct StreamWidth {
-    pub least: u32,
-    pub step: u32,
+    pub least: u128,
+    /// Element width in bits to maximum count. An unbounded count is
+    /// represented by `u128::MAX`, enough to fill any representable width.
+    pub counts: BTreeMap<u128, u128>,
 }
 
 /// What an expression is: its self-determined type, and its value when it

@@ -255,6 +255,20 @@ fn assert_only_the_cast_is_unsupported(sources: &Sources, file: &str, location: 
     assert!(run.stderr.ends_with(" [typing]\n"), "{}", run.stderr);
 }
 
+fn assert_only_the_cast_is_rejected(sources: &Sources, source: &str, location: &str) {
+    let run = sources.write("cast.sv", source).iapyx(&["cast.sv"]);
+    assert_eq!(run.status, REJECTED, "{source}{}", run.stderr);
+    assert_eq!(run.lines().len(), 1, "{source}{}", run.stderr);
+    assert!(
+        run.stderr.starts_with(&format!(
+            "cast.sv:{location}: error: a value cannot be cast to"
+        )),
+        "{source}{}",
+        run.stderr
+    );
+    assert!(!run.stderr.contains(" [typing]"), "{}", run.stderr);
+}
+
 /// A cast to `b_t` in a constant function that declares the type: a
 /// typedef of a dynamically sized array in the module is reported by
 /// elaboration before the cast is read.
@@ -365,17 +379,7 @@ endmodule\n"
             "5:17",
         ),
     ] {
-        let run = sources.write("cast.sv", &source).iapyx(&["cast.sv"]);
-        assert_eq!(run.status, REJECTED, "{source}{}", run.stderr);
-        assert_eq!(run.lines().len(), 1, "{source}{}", run.stderr);
-        assert!(
-            run.stderr.starts_with(&format!(
-                "cast.sv:{location}: error: a value cannot be cast to"
-            )),
-            "{source}{}",
-            run.stderr
-        );
-        assert!(!run.stderr.contains(" [typing]"), "{}", run.stderr);
+        assert_only_the_cast_is_rejected(&sources, &source, location);
     }
     for operand in [
         "{>>{32'h1234}}",
@@ -386,6 +390,35 @@ endmodule\n"
     ] {
         sources.write("fits.sv", &queried(operand));
         assert_only_the_cast_is_unsupported(&sources, "fits.sv", "4:28");
+    }
+}
+
+/// A stream of unread selections must be able to fill the target with
+/// whole elements from within the declared bounds (§11.4.14.4, §6.24.3).
+#[test]
+fn a_bit_stream_cast_counts_only_attainable_selection_widths() {
+    let sources = Sources::new("bit-stream-cast-selections");
+    for (operands, bytes, fits) in [
+        ("a with [0+:i], b with [0+:j]", 1, false),
+        ("{>>{a with [0+:i]}}, b with [0+:j]", 1, false),
+        ("a with [0+:i], b with [0+:j]", 2, true),
+        ("a with [0+:i], b with [0+:j]", 3, true),
+        ("c with [0:i]", 4, false),
+        ("c with [0:i]", 2, true),
+    ] {
+        let source = format!(
+            "module top;
+  typedef byte b_t[{bytes}];
+  shortint a[4]; bit [23:0] b[4]; int i, j; byte c[2];
+  localparam int P = $bits(b_t'({{>>{{{operands}}}}}));
+endmodule\n"
+        );
+        if fits {
+            sources.write("cast.sv", &source);
+            assert_only_the_cast_is_unsupported(&sources, "cast.sv", "4:28");
+        } else {
+            assert_only_the_cast_is_rejected(&sources, &source, "4:28");
+        }
     }
 }
 
@@ -505,6 +538,56 @@ fn a_bit_stream_cast_that_is_not_run_reads_no_operand() {
             run.stderr
         );
     }
+}
+
+/// The length of a dynamic array depends on the value being cast. Its
+/// left bound needs only the type (§20.7).
+#[test]
+fn a_query_reads_a_bit_stream_cast_only_when_it_needs_the_length() {
+    let sources = Sources::new("bit-stream-cast-query");
+    for (query, column) in [("size", 18), ("high", 18), ("right", 19), ("left", 18)] {
+        let module = |text: &str| {
+            format!(
+                "module top;
+  function automatic string g();
+    return \"{text}\";
+  endfunction
+  function automatic int f();
+    typedef int b_t[];
+    return ${query}(b_t'(g()));
+  endfunction
+  localparam int P = f();
+endmodule\n"
+            )
+        };
+        let at = format!("7:{column}");
+        sources.write("query.sv", &module("abcd"));
+        assert_only_the_cast_is_unsupported(&sources, "query.sv", &at);
+        if query == "left" {
+            sources.write("query.sv", &module("abc"));
+            assert_only_the_cast_is_unsupported(&sources, "query.sv", &at);
+        } else {
+            assert_only_the_cast_is_rejected(&sources, &module("abc"), &at);
+        }
+    }
+}
+
+/// A function under a fixed-size query is checked even though it never runs.
+#[test]
+fn a_bit_stream_cast_in_a_type_query_checks_the_call_body() {
+    let sources = Sources::new("bit-stream-cast-body");
+    let declaration = "localparam int X = $bits(b_t'(g()));";
+    let source = operand_call_module("string", "1.25", declaration);
+    let run = sources.write("body.sv", &source).iapyx(&["body.sv"]);
+    assert_eq!(run.status, REJECTED, "{}", run.stderr);
+    assert_eq!(run.lines().len(), 1, "{}", run.stderr);
+    assert!(
+        run.stderr.starts_with("body.sv:5:12: error: "),
+        "{}",
+        run.stderr
+    );
+    assert!(run.stderr.contains("string"), "{}", run.stderr);
+    assert!(run.stderr.contains("real"), "{}", run.stderr);
 }
 
 /// The return type of `g` supplies the width in both forms. A constant

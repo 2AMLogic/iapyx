@@ -965,7 +965,8 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - A target with a dynamically sized part (§6.24.3) takes the bits of its fixed-size parts first. Its first dynamic array, queue or string, which the cast reads as a dynamic array of bytes, takes what they leave in whole elements, and the ones after it stay empty. A stream too short for the fixed-size parts, or one that leaves part of an element, is an error at the cast.
 - An associative array is illegal as the target of a bit-stream cast, alone or as a part of one (§6.24.3).
 - A string contributes eight bits per character. A streaming concatenation contributes the sum of its operand widths, including nested streams. An empty stream contributes zero bits.
-- A type query checks known widths without running the operands. An unread operand of dynamic size leaves the stream width open: the known bits are the least it holds, and the operand adds whole elements. The cast is an error where no number of them fits the target. A `with` range (§11.4.14.4) gives one element for one index, and as many as its constant bounds or its constant count name.
+- A query that needs only the type checks the bodies of called functions without running them. For a dynamic outer dimension, `$size`, `$high` and `$right` need the value (§20.7). They check the cast against the actual operand width.
+- An unread stream operand adds whole elements to the known bits. A `with` range (§11.4.14.4) selects one element for one index or as many as its constant bounds or count specify. The declared bounds of a fixed array limit a variable count. Nested streams keep each element width and its count limit. For example, no combination of 16-bit and 24-bit elements can fill an 8-bit target.
 - When a constant value is required, the evaluator checks the operand for errors even if its type already gives the width. An operator that types the cast before it reads the value, as `?:` and `==` do, reports what the value shows.
 
 **What is not done**
@@ -981,6 +982,7 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - `cast`
 - `stream_target`
 - `StreamTarget::takes`
+- `StreamTarget::takes_stream`
 - `StreamWidth::of_type`
 - `unread_range_width`
 - `cast_type`
@@ -1007,6 +1009,9 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - `tests/cli.rs::a_bit_stream_cast_to_an_unpacked_type_reports_only_the_cast`
 - `tests/cli.rs::a_bit_stream_cast_of_a_dynamic_size_reports_only_the_cast`
 - `tests/cli.rs::a_bit_stream_cast_that_cannot_fit_is_rejected`
+- `tests/cli.rs::a_bit_stream_cast_counts_only_attainable_selection_widths`
+- `tests/cli.rs::a_query_reads_a_bit_stream_cast_only_when_it_needs_the_length`
+- `tests/cli.rs::a_bit_stream_cast_in_a_type_query_checks_the_call_body`
 - `tests/cli.rs::a_bit_stream_cast_checks_its_constant_operand`
 - `tests/cli.rs::a_bit_stream_cast_under_an_operator_reports_what_its_value_shows`
 - `tests/cli.rs::a_bit_stream_cast_that_is_not_run_reads_no_operand`

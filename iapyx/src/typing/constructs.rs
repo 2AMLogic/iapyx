@@ -70,50 +70,56 @@ fn stream_slice_bits(ty: &DataType) -> Option<u128> {
 }
 
 /// The greatest common divisor, which is the other number where one is zero.
-fn gcd<T: Copy + Default + PartialEq + std::ops::Rem<Output = T>>(a: T, b: T) -> T {
-    if b == T::default() {
-        a
-    } else {
-        gcd(b, a % b)
+fn gcd(mut a: u128, mut b: u128) -> u128 {
+    while b != 0 {
+        (a, b) = (b, a % b);
     }
+    a
 }
 
 impl StreamWidth {
-    /// The width of a stream of which nothing is known.
-    const ANY: Self = Self { least: 0, step: 1 };
+    fn exact(bits: u128) -> Self {
+        Self {
+            least: bits,
+            counts: BTreeMap::new(),
+        }
+    }
 
-    const EMPTY: Self = Self { least: 0, step: 0 };
+    fn any() -> Self {
+        Self {
+            least: 0,
+            counts: BTreeMap::from([(1, u128::MAX)]),
+        }
+    }
 
-    /// The width of exactly `bits`. `None` past counting.
-    fn exact(bits: u128) -> Option<Self> {
-        Some(Self {
-            least: u32::try_from(bits).ok()?,
-            step: 0,
-        })
+    fn add_elements(&mut self, bits: u128, count: u128) {
+        if bits != 0 && count != 0 {
+            let total = self.counts.entry(bits).or_default();
+            *total = total.saturating_add(count);
+        }
     }
 
     /// The width of the two streams after each other.
-    fn and(self, other: Self) -> Option<Self> {
-        Some(Self {
-            least: self.least.checked_add(other.least)?,
-            step: gcd(self.step, other.step),
-        })
-    }
-
-    /// The width of `count` streams of this width, whose sizes can differ.
-    fn times(self, count: u128) -> Option<Self> {
-        Some(Self {
-            least: self.least.checked_mul(u32::try_from(count).ok()?)?,
-            step: if count == 0 { 0 } else { self.step },
-        })
-    }
-
-    /// The width of any number of streams of this width.
-    fn repeated(self) -> Self {
-        Self {
-            least: 0,
-            step: gcd(self.least, self.step),
+    fn and(mut self, other: Self) -> Option<Self> {
+        self.least = self.least.checked_add(other.least)?;
+        for (bits, count) in other.counts {
+            self.add_elements(bits, count);
         }
+        Some(self)
+    }
+
+    /// The fixed bits of the required elements contribute to the minimum.
+    /// Every additional element may contribute another group of those bits.
+    fn repeated(mut self, minimum: u128, maximum: u128) -> Option<Self> {
+        if maximum == 0 {
+            return Some(Self::exact(0));
+        }
+        for limit in self.counts.values_mut() {
+            *limit = limit.saturating_mul(maximum);
+        }
+        self.add_elements(self.least, maximum - minimum);
+        self.least = self.least.checked_mul(minimum)?;
+        Some(self)
     }
 
     /// The width a value of the bit-stream type `ty` gives a stream (IEEE
@@ -125,18 +131,25 @@ impl StreamWidth {
             DataType::Array(array) => {
                 let element = Self::of_type(&array.element_type())?;
                 match array.dims.first()? {
-                    ArrayDimension::Fixed(range) => element.times(range.checked_len()?),
-                    _ => Some(element.repeated()),
+                    ArrayDimension::Fixed(range) => {
+                        let count = range.checked_len()?;
+                        element.repeated(count, count)
+                    }
+                    ArrayDimension::Queue { bound: Some(bound) } => {
+                        let count = ArrayDimension::bounded_queue_capacity(*bound);
+                        element.repeated(0, count as u128)
+                    }
+                    _ => element.repeated(0, u128::MAX),
                 }
             }
             DataType::Struct(record) if !record.packed && !record.union => record
                 .members
                 .iter()
-                .try_fold(Self::EMPTY, |width, member| {
+                .try_fold(Self::exact(0), |width, member| {
                     width.and(Self::of_type(&member.ty)?)
                 }),
-            DataType::String => Some(Self { least: 0, step: 8 }),
-            ty if ty.is_integral() => Self::exact(ty.bit_width()?.into()),
+            DataType::String => Self::exact(8).repeated(0, u128::MAX),
+            ty if ty.is_integral() => Some(Self::exact(ty.bit_width()?.into())),
             _ => None,
         }
     }
@@ -162,24 +175,100 @@ impl StreamTarget {
     /// whether some size of it can: the bits known to be there and the size
     /// of its elements can rule out every one.
     fn takes(&self, operand: &Evaluated) -> bool {
-        let held = match (operand.state, operand.ty.bit_width(), &operand.value) {
-            (OperandState::OpenStream(width), ..) => Some(width),
+        let bits = match (&operand.state, operand.ty.bit_width(), &operand.value) {
+            (OperandState::OpenStream(width), ..) => return self.takes_stream(width),
             // The one zero bit of an empty stream is only a placeholder.
-            (OperandState::Ignored, ..) => Some(StreamWidth::EMPTY),
-            (_, Some(width), _) => StreamWidth::exact(width.into()),
-            (_, None, Some(Value::Str(bytes))) => StreamWidth::exact(bytes.len() as u128 * 8),
-            (_, None, _) => StreamWidth::of_type(&operand.ty),
-        }
-        .unwrap_or(StreamWidth::ANY);
-        let (least, step) = (u128::from(held.least), u128::from(held.step));
-        // The side with fewer bits makes up the difference, in steps of its
-        // own. Where both can grow, they meet at a multiple of each step.
+            (OperandState::Ignored, ..) => 0,
+            (_, Some(width), _) => u128::from(width),
+            (_, None, Some(Value::Str(bytes))) => bytes.len() as u128 * 8,
+            (_, None, _) => {
+                return StreamWidth::of_type(&operand.ty)
+                    .is_none_or(|width| self.takes_stream(&width))
+            }
+        };
+        bits >= self.fixed && (bits - self.fixed).is_multiple_of(self.element.unwrap_or(0))
+    }
+
+    /// Check the sums of whole elements the unread operands can supply.
+    /// Only when both sides can grow without bound does divisibility alone
+    /// decide whether they meet. For example, 16- and 24-bit elements can
+    /// never supply just 8 bits between them.
+    fn takes_stream(&self, stream: &StreamWidth) -> bool {
         let element = self.element.unwrap_or(0);
-        (least >= self.fixed || step != 0)
-            && (least <= self.fixed || element != 0)
-            && least
+        let mut multiple = element;
+        let mut unbounded = false;
+        let mut unit = 0;
+        let mut available = 0u128;
+        let flexible = |limit| element != 0 && limit == u128::MAX;
+        for (&bits, &limit) in &stream.counts {
+            if flexible(limit) {
+                multiple = gcd(multiple, bits);
+                unbounded = true;
+            } else {
+                unit = gcd(unit, bits);
+                available = available.saturating_add(bits.saturating_mul(limit));
+            }
+        }
+        let fits = |extra: u128| {
+            let bits = stream.least.saturating_add(extra);
+            (unbounded || bits >= self.fixed) && bits.abs_diff(self.fixed).is_multiple_of(multiple)
+        };
+        if fits(0) {
+            return true;
+        }
+        if unit == 0
+            || !stream
+                .least
                 .abs_diff(self.fixed)
-                .is_multiple_of(gcd(step, element))
+                .is_multiple_of(gcd(unit, multiple))
+        {
+            return false;
+        }
+        if element == 0 {
+            let Some(needed) = self.fixed.checked_sub(stream.least) else {
+                return false;
+            };
+            if needed > available {
+                return false;
+            }
+            if stream.counts.len() == 1 {
+                return true;
+            }
+            available = needed;
+        }
+
+        // Work in units common to all remaining elements. Never allocate
+        // from an unchecked declaration size. Beyond the constant width
+        // limit leave the cast undecided unless the checks above ruled it out.
+        if available / unit > u128::from(MAX_WIDTH) {
+            return true;
+        }
+        let end = (available / unit) as usize;
+        let mut reachable = vec![false; end + 1];
+        reachable[0] = true;
+        for (&bits, &limit) in &stream.counts {
+            if flexible(limit) || bits > available {
+                continue;
+            }
+            // Along each progression a previously reachable sum permits
+            // the next `limit` sums. Visit each entry once per element size.
+            let step = (bits / unit) as usize;
+            for start in 0..step {
+                let mut left = 0;
+                for sum in (start..=end).step_by(step) {
+                    if reachable[sum] {
+                        left = limit;
+                    } else if left != 0 {
+                        left -= 1;
+                        reachable[sum] = true;
+                        if fits(sum as u128 * unit) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
     }
 }
 
@@ -951,7 +1040,7 @@ impl Evaluator<'_> {
         // Whether an operand gave no value and no type gives its width, and
         // what is known of the width of the operands together.
         let mut unread = false;
-        let mut held = Some(StreamWidth::EMPTY);
+        let mut held = Some(StreamWidth::exact(0));
         let mut parts: Vec<Vec4> = Vec::new();
         let mut total = 0u128;
         let mut operands = streaming.expressions().peekable();
@@ -1004,12 +1093,12 @@ impl Evaluator<'_> {
             let known = match (evaluated.state, &bits, width) {
                 (OperandState::OpenStream(width), ..) => {
                     unread = true;
-                    Some(width)
+                    Some(*width)
                 }
-                (_, _, Some(width)) => StreamWidth::exact(width),
-                (_, Some(bits), None) => {
-                    StreamWidth::exact(bits.iter().map(|part| u128::from(part.width())).sum())
-                }
+                (_, _, Some(width)) => Some(StreamWidth::exact(width)),
+                (_, Some(bits), None) => Some(StreamWidth::exact(
+                    bits.iter().map(|part| u128::from(part.width())).sum(),
+                )),
                 (_, None, None) => StreamWidth::of_type(&evaluated.ty),
             };
             held = held.zip(known).and_then(|(held, known)| held.and(known));
@@ -1060,7 +1149,7 @@ impl Evaluator<'_> {
         );
         if unread {
             Evaluated {
-                state: OperandState::OpenStream(held.unwrap_or(StreamWidth::ANY)),
+                state: OperandState::OpenStream(Box::new(held.unwrap_or_else(StreamWidth::any))),
                 ..evaluated
             }
         } else if empty {
@@ -1240,9 +1329,15 @@ impl Evaluator<'_> {
             }
         }
         let (true, Some(Value::Array(elements))) = (want, &read.value) else {
-            let width = self.unread_range_width(&element, &bounds, operator, declared, queue);
+            let width = match self.unread_range_width(&element, &bounds, operator, declared, queue) {
+                Ok(width) => width,
+                Err(range) => return self.error(
+                    select.text_range(),
+                    format!("the `with` range of a fixed-size array shall lie within its bounds `{range}`"),
+                ),
+            };
             return Evaluated {
-                state: OperandState::OpenStream(width),
+                state: OperandState::OpenStream(Box::new(width)),
                 ..Evaluated::new(ranged, None)
             };
         };
@@ -1343,8 +1438,10 @@ impl Evaluator<'_> {
     /// element whatever its value. A range with constant bounds and an
     /// indexed range with a constant count name as many as they write.
     /// Any other `[left:right]` names at least one, but for a queue, where
-    /// a left bound above the right one names none (§7.10.1). A bound that
-    /// holds a call is not read, as no call runs for a type alone.
+    /// a left bound above the right one names none (§7.10.1). The declared
+    /// bounds and any known endpoint limit the count. A bound that holds a
+    /// call is not read, as no call runs for a type alone. An error gives
+    /// the declared bounds that the selection cannot stay within.
     fn unread_range_width(
         &mut self,
         element: &DataType,
@@ -1352,7 +1449,7 @@ impl Evaluator<'_> {
         operator: Option<SyntaxKind>,
         declared: Option<Range>,
         queue: bool,
-    ) -> StreamWidth {
+    ) -> Result<StreamWidth, Range> {
         let mut constant = |bound: &SyntaxNode| {
             if contains_call(bound) {
                 return None;
@@ -1363,33 +1460,58 @@ impl Evaluator<'_> {
                 _ => None,
             }
         };
-        let count = match (bounds, operator) {
-            ([_], _) => Some(1),
-            ([_, count], Some(_)) => constant(count).and_then(|count| u128::try_from(count).ok()),
-            ([left, right], None) => {
-                constant(left)
-                    .zip(constant(right))
-                    .and_then(|(left, right)| {
-                        let ascending = declared.is_none_or(|declared| declared.is_ascending());
-                        if left == right || (left < right) == ascending {
-                            left.abs_diff(right).checked_add(1)
-                        } else {
-                            // The read of the value reports the other arrays.
-                            queue.then_some(0)
-                        }
-                    })
+        let Some(element) = StreamWidth::of_type(element) else {
+            return Ok(StreamWidth::any());
+        };
+        let [first, second] = bounds else {
+            return Ok(element);
+        };
+        let (first, second) = (constant(first), constant(second));
+        let ascending = declared.is_none_or(|range| range.is_ascending());
+        let count = match (first, operator, second) {
+            (_, Some(_), Some(count)) => u128::try_from(count).ok(),
+            (Some(left), None, Some(right)) if left == right || (left < right) == ascending => {
+                left.abs_diff(right).checked_add(1)
             }
+            (Some(_), None, Some(_)) if queue => Some(0),
             _ => None,
         };
-        let Some(element) = StreamWidth::of_type(element) else {
-            return StreamWidth::ANY;
+        if let Some(range) = declared {
+            if count != Some(0)
+                && (first.is_some_and(|i| range.position(i).is_none())
+                    || (operator.is_none() && second.is_some_and(|i| range.position(i).is_none())))
+            {
+                return Err(range);
+            }
+        }
+        // A fixed-size range must stay in the declaration. A dynamic array
+        // or queue can supply absent elements but cannot use negative indices.
+        let span = |a: i128, b: i128| a.abs_diff(b).saturating_add(1);
+        let maximum = match (declared, first, operator, second) {
+            (Some(range), Some(base), Some(op), _) => {
+                let end = if op == SyntaxKind::PLUS_COLON {
+                    range.left.max(range.right)
+                } else {
+                    range.left.min(range.right)
+                };
+                span(base, end)
+            }
+            (Some(range), Some(left), None, _) => span(left, range.right),
+            (Some(range), _, None, Some(right)) => span(range.left, right),
+            (Some(range), ..) => range.checked_len().unwrap_or(u128::MAX),
+            (None, Some(base), Some(SyntaxKind::DASH_COLON), _) => span(0, base),
+            (None, _, None, Some(right)) => span(0, right),
+            _ => u128::MAX,
         };
-        let width = match count {
-            Some(count) => element.times(count),
-            None if operator.is_none() && !queue => element.and(element.repeated()),
-            None => Some(element.repeated()),
-        };
-        width.unwrap_or(StreamWidth::ANY)
+        if let Some(range) = declared {
+            if count.is_some_and(|n| n > maximum) {
+                return Err(range);
+            }
+        }
+        let minimum = u128::from(operator.is_none() && !queue);
+        Ok(element
+            .repeated(count.unwrap_or(minimum), count.unwrap_or(maximum))
+            .unwrap_or_else(StreamWidth::any))
     }
 
     // ---- assignment patterns (IEEE 1800-2017 §10.9) ------------------------------
