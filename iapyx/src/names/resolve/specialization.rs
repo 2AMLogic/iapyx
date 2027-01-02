@@ -1539,7 +1539,7 @@ impl Builder {
                     &ty,
                     &member.name,
                     member.selects.indices,
-                    member.file,
+                    (member.scope, member.file),
                     &member.node,
                     &member.text,
                 );
@@ -2377,7 +2377,7 @@ impl Builder {
         }
         for (site, lexical) in sites.into_iter().rev() {
             for parameter in &plan.scopes[site].params {
-                let Some(&symbol) = self.scopes[lexical].symbols.get(&parameter.name) else {
+                let Some(&symbol) = self.scopes[lexical].symbols.get(parameter.name()) else {
                     continue;
                 };
                 if !matches!(self.symbols[symbol].kind, SymbolKind::TypeParam { .. }) {

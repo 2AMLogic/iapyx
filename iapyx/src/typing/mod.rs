@@ -52,7 +52,7 @@ mod case;
 pub(crate) use case::{CaseComparison, DontCares};
 pub(crate) mod const_fn;
 mod constructs;
-pub(crate) use constructs::WrittenCast;
+pub(crate) use constructs::{WrittenCast, UNREAD_AGGREGATE_CAST};
 pub mod data_type;
 mod declaration;
 pub(crate) use declaration::{enum_member_names, signing_only, writes_type};
@@ -63,8 +63,10 @@ pub(crate) mod literal;
 pub(crate) mod methods;
 mod operators;
 pub(crate) use operators::{
-    is_unsized_literal, replication_count_error, zero_count_select, NO_POSITIVE_OPERAND,
+    is_unsized_literal, replication_count_error, zero_count_select, EMPTY_BRACES,
+    NO_POSITIVE_OPERAND,
 };
+mod pattern_target;
 pub(crate) mod reductions;
 pub mod scope;
 pub(crate) mod system;
@@ -78,7 +80,7 @@ pub use data_type::{
 pub use diagnostics::Diagnostics;
 pub(crate) use evaluator::{Context as EvaluationContext, LookupSite, SELF};
 pub use evaluator::{Evaluator, Options};
-pub(crate) use expr::{index_number, indexed_width_error, reversed_part_select, Index};
+pub(crate) use expr::{index_number, indexed_width_error, operands, reversed_part_select, Index};
 pub use iapyx_value::Sign;
 pub(crate) use operators::compound_step;
 pub use scope::{Binding, IteratorElement, IteratorIndex, MapScope, Resolver};

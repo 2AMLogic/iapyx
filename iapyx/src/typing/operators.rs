@@ -12,13 +12,23 @@ use crate::typing::constructs::flag;
 use crate::typing::data_type::{DataType, ElementType, RealType, VectorType};
 use crate::typing::diagnostics::Diagnostics;
 use crate::typing::evaluator::{
-    checked_total, checked_width, ArrayTarget, Context, Evaluated, Evaluator, OperandState, SELF,
+    checked_total, checked_width, ArrayTarget, Context, Evaluated, Evaluator, OperandState,
+    StreamWidth, SELF,
 };
 use crate::typing::expr::{class_of, integral_bits, signs_together, wildcard_eq, Class, Index};
 use crate::typing::literal::MAX_WIDTH;
 use crate::typing::methods::compare;
 use crate::typing::scope::LocalNames;
 use crate::typing::value::Value;
+
+/// The error of the empty braces `{}` that no unpacked array takes. They
+/// are the unpacked array concatenation of no elements, which stands only
+/// as the source of an assignment-like context whose target is an unpacked
+/// array (IEEE 1800-2017 §10.10; Annex A.8.1, footnote 35), and a vector or
+/// a string concatenation has at least one operand (§11.4.12).
+pub(crate) const EMPTY_BRACES: &str =
+    "`{}` is an empty unpacked array concatenation, which only an assignment to an unpacked \
+     array takes: a vector or a string concatenation has at least one operand";
 
 /// The type of `i ? j : k`: a real when a branch is one, a string when a
 /// branch is one (IEEE 1800-2017 §6.16), and else the wider branch with the
@@ -1043,6 +1053,9 @@ impl Evaluator<'_> {
         let typed_two_state = condition_operand.operand_two_state()
             && true_operand.operand_two_state()
             && false_operand.operand_two_state();
+        let width = (true_operand.ty.is_aggregate() && false_operand.ty.is_aggregate())
+            .then(|| StreamWidth::of_arms(&true_operand, &false_operand))
+            .flatten();
         let (condition_type, true_type, false_type) =
             (&condition_operand.ty, true_operand.ty, false_operand.ty);
         if [condition_type, &true_type, &false_type].contains(&&DataType::Error) {
@@ -1092,11 +1105,10 @@ impl Evaluator<'_> {
                     }
                 }
             }
-            let ty = if aggregate {
-                true_type
-            } else {
-                type_of_branches(&true_type, &false_type, typed_two_state)
-            };
+            if aggregate {
+                return Evaluated::new(true_type, None).streamed_as(width);
+            }
+            let ty = type_of_branches(&true_type, &false_type, typed_two_state);
             return Evaluated::new(ty, None).computed(typed_two_state);
         }
         let condition = if matching {
@@ -1151,7 +1163,7 @@ impl Evaluator<'_> {
             return if branch.ty == DataType::Error {
                 branch
             } else {
-                Evaluated::new(true_type, branch.value)
+                Evaluated::new(true_type, branch.value).streamed_as(width)
             };
         }
         if true_type.is_real() || false_type.is_real() {
@@ -1336,6 +1348,38 @@ impl Evaluator<'_> {
 
     // ---- concatenation and replication (§5.1.9, §5.1.10; §11.4.12) ----
 
+    /// An unpacked array target changes how the braces are read (§10.10).
+    /// A select after the braces leaves them self-determined.
+    pub(super) fn braces(
+        &mut self,
+        node: &SyntaxNode,
+        ctx: Context,
+        want: bool,
+        array: Option<ArrayTarget<'_>>,
+    ) -> Evaluated {
+        let target = array.filter(|_| Self::array_braces(node));
+        if let Some(ArrayTarget::Known { ty, origin }) = target {
+            return self.unpacked_concatenation(node, ty, origin, want);
+        }
+        if node.kind() == SyntaxKind::REPLICATION {
+            return self.replication(node, ctx, want);
+        }
+        let operands = operands_of(node);
+        if matches!(target, Some(ArrayTarget::Failed)) {
+            // A failed formal type cannot require vector sizing or an array
+            // length. Check the items independently.
+            for item in &operands {
+                self.value_of_element(item, SELF, false);
+            }
+            return Self::poison();
+        }
+        if operands.is_empty() && matches!(target, Some(ArrayTarget::Pending)) {
+            // The deferred assignment check decides these braces.
+            return Self::poison();
+        }
+        self.concat(node, &operands, ctx, want)
+    }
+
     /// `{i, ..., j}`: every operand is self-determined and sized; the width
     /// is their sum and the result unsigned (Table 5-22). An operand of the
     /// string type makes the whole a string (IEEE 1800-2017 §6.16): each
@@ -1346,9 +1390,16 @@ impl Evaluator<'_> {
     /// is an error when none does (§11.4.12.1). The one select after it
     /// (IEEE 1800-2017 Annex A.8.1) reads an unsigned vector (§11.4.12)
     /// or one byte of a string (§6.16).
-    pub(crate) fn concat(&mut self, concat: &SyntaxNode, ctx: Context, want: bool) -> Evaluated {
-        let node = concat;
-        let operands = operands_of(node);
+    fn concat(
+        &mut self,
+        node: &SyntaxNode,
+        operands: &[SyntaxElement],
+        ctx: Context,
+        want: bool,
+    ) -> Evaluated {
+        if operands.is_empty() {
+            return self.error(node.text_range(), EMPTY_BRACES);
+        }
         let at = Context {
             zero_replication: true,
             ..SELF
@@ -1614,13 +1665,7 @@ impl Evaluator<'_> {
     /// the string type gives its characters `i` times over, as one string
     /// (IEEE 1800-2017 §6.16). A select reads the result as it reads a
     /// concatenation.
-    pub(crate) fn replication(
-        &mut self,
-        replication: &ast::Replication,
-        ctx: Context,
-        want: bool,
-    ) -> Evaluated {
-        let node = replication.syntax();
+    fn replication(&mut self, node: &SyntaxNode, ctx: Context, want: bool) -> Evaluated {
         let operands = operands_of(node);
         let [count, inner] = operands.as_slice() else {
             return self.error(
@@ -1651,7 +1696,7 @@ impl Evaluator<'_> {
         let inner = if literals && constant_count.is_none() {
             self.joined(&inner, Vec::new(), &literal_list, at, want)
         } else {
-            self.concat(&inner, at, want)
+            self.concat(&inner, &literal_list, at, want)
         };
         if inner.ty == DataType::Error {
             return Self::poison();
@@ -1745,14 +1790,21 @@ impl Evaluator<'_> {
             return self.error(node.text_range(), "`min:typ:max` has no values");
         };
         // The other corners are typed without reading their values.
-        let valid = values
-            .iter()
-            .filter(|value| *value != selected)
-            .all(|value| {
-                let ty = self.result_operand(value, SELF, false, array).ty;
-                ty != DataType::Error && (!want || self.check_untaken_expression(value))
-            });
+        let mut valid = true;
+        for value in values.iter().filter(|value| *value != selected) {
+            let ty = self.result_operand(value, SELF, false, array).ty;
+            if ty == DataType::Error || want && !self.check_untaken_expression(value) {
+                // Each array concatenation has its own element count. A
+                // bad count does not settle the other corners. Preserve
+                // the first error for expressions without an array context.
+                if array.is_none() {
+                    return Self::poison();
+                }
+                valid = false;
+            }
+        }
         if !valid {
+            self.result_operand(selected, SELF, false, array);
             return Self::poison();
         }
         let at = Context {
@@ -1907,7 +1959,7 @@ pub(super) fn can_order_strings(
 }
 
 /// The expression inside any grouping parentheses around an operand.
-fn unparenthesized(node: &SyntaxNode) -> Option<ast::Expr> {
+pub(super) fn unparenthesized(node: &SyntaxNode) -> Option<ast::Expr> {
     let mut expr = ast::expr_of(node.clone())?;
     while let ast::Expr::Node(ast::ExprKind::Paren(paren)) = expr {
         expr = ast::expr_of(paren.inner()?)?;
@@ -1928,7 +1980,9 @@ pub(super) fn is_unbounded_endpoint(bound: &SyntaxElement) -> bool {
 }
 
 fn string_literals(node: &SyntaxNode, operands: &[SyntaxElement]) -> bool {
-    node.language().is_systemverilog() && operands.iter().all(is_string_literal)
+    node.language().is_systemverilog()
+        && !operands.is_empty()
+        && operands.iter().all(is_string_literal)
 }
 
 /// A string literal, including one surrounded by grouping parentheses.

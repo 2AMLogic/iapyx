@@ -91,8 +91,12 @@ pub(in crate::elab) enum Declaration {
         ty: DataType,
         value: Value,
     },
-    /// A named event, which names no value a constant expression reads.
-    Event(ast::DeclItem),
+    /// A named event has a type (including any unpacked dimensions),
+    /// but no value a constant expression may read.
+    Event {
+        base: SyntaxNode,
+        declarator: ast::DeclItem,
+    },
     /// A genvar outside its loop iteration (IEEE 1800-2017 §27.4), which
     /// names no value either.
     Genvar(ast::DeclItem),
@@ -172,7 +176,10 @@ fn item_declaration(item: &Item, name: &str, in_generate: bool) -> Option<Declar
                 base: node.clone(),
                 declarator,
             },
-            Item::Event(_) => Declaration::Event(declarator),
+            Item::Event(_) => Declaration::Event {
+                base: node.clone(),
+                declarator,
+            },
             Item::Genvar(_) => Declaration::Genvar(declarator),
             _ => Declaration::Other(Some(declarator.syntax().text_range())),
         });
@@ -293,7 +300,7 @@ pub(super) fn find_declaration<'a>(
         let (scope, constant) = scope_and_constant(id);
         let mut visible = |declaration: Declaration| {
             let declared = match &declaration {
-                Declaration::Object { declarator, .. } | Declaration::Event(declarator) => {
+                Declaration::Object { declarator, .. } | Declaration::Event { declarator, .. } => {
                     Some(loc(scope.file, declarator.syntax().text_range()))
                 }
                 Declaration::Specparam { declared, .. } => *declared,
@@ -615,7 +622,12 @@ struct Evaluation<'a> {
     /// already accounts for the failed read.
     unnamed_value: Cell<bool>,
     ran: RefCell<HashSet<Loc>>,
-    typing_declarations: RefCell<Vec<(ScopeId, String)>>,
+    /// Resolve the name at each use before sharing its declaration's type.
+    /// A pending entry breaks cycles. A completed one includes the bounds
+    /// in this instance and the specparam visibility of the read.
+    object_types: RefCell<HashMap<(ScopeId, TextRange, bool), DataType>>,
+    #[cfg(test)]
+    object_reads: Cell<usize>,
     /// A function may read the same literal on every iteration of a loop.
     undefined_escapes: RefCell<BTreeMap<Loc, Undefined>>,
 }
@@ -696,18 +708,22 @@ impl ScopeView<'_, '_> {
         }
     }
 
-    fn object_type(
-        &self,
-        id: ScopeId,
-        name: String,
-        base: &SyntaxNode,
-        declarator: &ast::DeclItem,
-    ) -> DataType {
-        let key = (id, name);
-        if self.evaluation.typing_declarations.borrow().contains(&key) {
-            return DataType::Error;
+    fn object_type(&self, id: ScopeId, base: &SyntaxNode, declarator: &ast::DeclItem) -> DataType {
+        let key = (
+            id,
+            declarator.syntax().text_range(),
+            self.scopes.allow_specparam_values,
+        );
+        let types = &self.evaluation.object_types;
+        if let Some(ty) = types.borrow().get(&key) {
+            return ty.clone();
         }
-        self.evaluation.typing_declarations.borrow_mut().push(key);
+        // A recursive lookup sees the error type until the read finishes.
+        types.borrow_mut().insert(key, DataType::Error);
+        #[cfg(test)]
+        self.evaluation
+            .object_reads
+            .set(self.evaluation.object_reads.get() + 1);
         // Both packed and unpacked bounds are lexical to the declaration.
         let owner = ScopeView {
             scopes: Scopes {
@@ -723,9 +739,39 @@ impl ScopeView<'_, '_> {
             let ty = evaluator.type_in(base).unwrap_or_else(DataType::logic);
             evaluator.with_dimensions(&ty, declarator)
         });
-        self.evaluation.typing_declarations.borrow_mut().pop();
+        types.borrow_mut().insert(key, ty.clone());
         ty
     }
+}
+
+/// Each declaration depends on the preceding one twice. Count the actual
+/// type reads in a single resolution independently of machine speed.
+#[test]
+fn repeated_type_operands_read_each_declaration_once() {
+    use crate::elab::{plan, SourceFile};
+    use iapyx_syntax::parse_systemverilog;
+
+    let mut source = String::from("module top; logic [3:0] x0;");
+    for i in 0..10 {
+        source.push_str(&format!("var type(x{i} + x{i}) x{};", i + 1));
+    }
+    source.push_str("endmodule");
+    let file = SourceFile::new("top.sv", parse_systemverilog(&source));
+    let plan = plan::build(vec![file], None);
+    let site = Site {
+        reference: None,
+        in_specparam: false,
+        declaration: &|_, _| None,
+    };
+    let evaluation = Evaluation::default();
+    let binding = Scopes::resolved(&plan, &site).with_evaluator(
+        plan.roots[0],
+        &evaluation,
+        &mut Diagnostics::new(),
+        |evaluator| evaluator.scope.lookup(&["x10"]).unwrap(),
+    );
+    assert_eq!(binding.ty().unwrap().bit_width(), Some(4));
+    assert_eq!(evaluation.object_reads.get(), 11);
 }
 
 /// A probe can visit a block that statement lowering skipped. Resolve the
@@ -904,12 +950,13 @@ impl Resolver for ScopeView<'_, '_> {
             return None;
         };
         let name = identifier_key(name);
-        let site = self
+        let (site, type_reference) = self
             .evaluation
             .lookup_site
             .borrow()
             .as_ref()
-            .and_then(|site| site.path.child_node(iapyx_syntax::SyntaxKind::PATH_NAME));
+            .map(|site| (site.path.child_node(PATH_NAME), site.type_reference))
+            .unwrap_or_default();
         // An operand can itself declare a net. Resolve it at its own
         // position even when typing a larger expression such as {~x, x}.
         let scopes = Scopes {
@@ -934,8 +981,11 @@ impl Resolver for ScopeView<'_, '_> {
                 Value::Type(ty) => Some(Binding::Type(data_type(&ty))),
                 value => typed_value(&value).map(|value| Binding::constant(ty, value)),
             },
-            Declaration::Object { base, declarator } => {
-                let ty = self.object_type(id, name.to_owned(), &base, &declarator);
+            // A named event supplies a type to `type(...)` (§6.23), but
+            // remains unavailable as a constant, even in a skipped operand.
+            Declaration::Event { .. } if !type_reference => return None,
+            Declaration::Object { base, declarator } | Declaration::Event { base, declarator } => {
+                let ty = self.object_type(id, &base, &declarator);
                 Some(Binding::variable(ty))
             }
             Declaration::DefiningParameter | Declaration::NoValue(_) => {
@@ -944,7 +994,7 @@ impl Resolver for ScopeView<'_, '_> {
             // A declaration outside the value/type namespace has no binding.
             // No diagnostic has been reported for this use yet, so leave the
             // lookup site undiagnosed even when only its type is needed.
-            Declaration::Event(_) | Declaration::Genvar(_) | Declaration::Other(_) => return None,
+            Declaration::Genvar(_) | Declaration::Other(_) => return None,
         };
         if binding.is_none() {
             self.evaluation.unnamed_value.set(true);
@@ -1272,6 +1322,27 @@ pub(super) fn type_in_building<T>(
     type_read(scopes, cx.scope, node, read)
 }
 
+/// What the evaluator reads in the scopes being built, where the expression
+/// stands in the scope `cx` and `hierarchical` gives the types of the
+/// hierarchical names in it. What it reports is dropped: the read asks what
+/// an expression is, and lowering reports what is wrong with it.
+pub(super) fn inspect_in_building<T>(
+    cx: &mut Context<'_>,
+    hierarchical: &[(SyntaxNode, DataType)],
+    read: impl FnOnce(&mut Evaluator<'_>) -> T,
+) -> T {
+    let builder = RefCell::new(&mut *cx.builder);
+    let scopes = Scopes::building(cx.design, &builder, cx.in_specparam);
+    let evaluation = Evaluation {
+        lowered: Lowered {
+            hierarchical,
+            ..Lowered::default()
+        },
+        ..Evaluation::default()
+    };
+    scopes.with_evaluator(cx.scope, &evaluation, &mut Diagnostics::new(), read)
+}
+
 /// [`type_read`] in a finished plan, where the declaration stands in `site`.
 pub(in crate::elab) fn type_resolved<T>(
     plan: &Plan,
@@ -1368,7 +1439,7 @@ impl Scope {
         };
         self.params
             .iter()
-            .filter_map(|p| Some((p.name.as_str(), p.binding()?)))
+            .filter_map(|p| Some((p.name(), p.binding()?)))
             .chain(index)
     }
 }
@@ -1611,12 +1682,14 @@ fn read_name(
             .unwrap_or(Value::Error)
     };
     if matches!(value, Value::Error) && !evaluated.is_type {
-        if let Some((_, Declaration::Event(_) | Declaration::Genvar(_) | Declaration::Other(_))) =
-            declared
+        if let Some((
+            _,
+            Declaration::Event { .. } | Declaration::Genvar(_) | Declaration::Other(_),
+        )) = declared
         {
             // An instance, a generate block, an event or a genvar outside
-            // its loop is no value to read at all. The resolver leaves it
-            // without a binding; report what a read of its value requires.
+            // its loop supplies no constant value, even when a type query
+            // can read its type.
             let at = reported.first().and_then(|diagnostic| diagnostic.loc);
             reported.retain(|diagnostic| diagnostic.code == Code::Unsupported);
             if let (Some(at), Some(name)) = (at, name) {
@@ -1699,10 +1772,14 @@ fn reports(file: usize, evaluation: &Evaluation, diagnostics: &Diagnostics) -> V
         })
         .collect();
     reported.extend(evaluation.take_literal_diagnostics());
+    // A value that an error of the source kept from being read is no gap of
+    // its own: the error is what the expression reports.
+    let source_error = !diagnostics.errors().is_empty();
     reported.extend(
         diagnostics
             .unsupported_constructs()
             .iter()
+            .filter(|diagnostic| !(source_error && diagnostics.is_unread_value(diagnostic)))
             .map(|diagnostic| {
                 let what = diagnostic
                     .message
@@ -1938,7 +2015,8 @@ pub(in crate::elab) type Formals = (SyntaxNode, BTreeMap<String, DataType>);
 pub(in crate::elab) struct Lowered<'a> {
     /// The fixed-size slices already checked in this instance.
     pub fixed_slices: &'a [(SyntaxNode, DataType)],
-    /// The types of the hierarchical names resolved so far.
+    /// Types of resolved paths and the formal types of supplied inputs,
+    /// keyed by the path and the written argument respectively.
     pub hierarchical: &'a [(SyntaxNode, DataType)],
     /// The arguments of the functions the expression calls.
     pub formals: &'a [Formals],

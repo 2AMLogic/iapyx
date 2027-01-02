@@ -14,7 +14,7 @@ use std::ops::Range;
 
 use iapyx_syntax::ast::{self, AstNode, Item};
 use iapyx_syntax::SyntaxKind::*;
-use iapyx_syntax::SyntaxNode;
+use iapyx_syntax::{SyntaxNode, TextRange};
 
 use super::clocking::Binding;
 use super::decl::ConstantSite;
@@ -25,13 +25,14 @@ use super::stmt::{
 use super::subroutine::{CallSite, HeldCall};
 use super::{plan, Ctx, Elaborator, ImplicitNets, LexicalDeclaration, NonValueName};
 use crate::design::{
-    path_segments, CastTarget, ClockingDirection, ClockingId, ClockingVar, Code, DefKind, Design,
-    Diagnostic, Edge, Element, ExprId, ExprKind, Found, InstanceId, Loc, LoopDimension,
-    LoopVariable, ObjKind, ObjectId, ScopeId, Section, StmtId, StmtKind, SubroutineId,
-    SubroutineKind,
+    path_segments, Callee, CastTarget, ClockingDirection, ClockingId, ClockingVar, Code, DefKind,
+    Design, Diagnostic, Direction, Edge, Element, ExprId, ExprKind, Found, InstanceId, Loc,
+    LoopDimension, LoopVariable, ObjKind, ObjectId, ScopeId, Section, StmtId, StmtKind,
+    SubroutineId, SubroutineKind,
 };
 use crate::typing::data_type::DataType;
 use crate::typing::scope::{hierarchical_name_error, identifier_key};
+use crate::typing::{Evaluator, EMPTY_BRACES};
 
 /// What lowering makes of a hierarchical name where an expression stands.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,6 +47,23 @@ pub(super) enum HierarchicalNames {
 }
 
 impl Ctx {
+    /// Begin lowering an instance or generate block in its own scope.
+    pub(super) fn new(instance: InstanceId, scope: ScopeId, plan_scope: plan::ScopeId) -> Self {
+        Self {
+            instance,
+            scope,
+            plan_scope,
+            in_process: false,
+            array_actual: false,
+            fold_selects: false,
+            implicit_nets: ImplicitNets::None,
+            destination: false,
+            initializer: None,
+            names: HierarchicalNames::Read,
+            body: crate::body_rules::Body::Process,
+        }
+    }
+
     /// The same place, where a hierarchical name is read as `names` says.
     pub(super) fn with_names(self, names: HierarchicalNames) -> Ctx {
         Ctx { names, ..self }
@@ -102,6 +120,35 @@ struct Segment {
     name: String,
     indices: Vec<i64>,
     loc: Loc,
+}
+
+/// Where to look for the first name of a value path (IEEE 1800 §23.8).
+/// A local child decides the path. For an upward match, try the whole
+/// path before accepting it, including the final object or subroutine.
+#[derive(Clone, Copy)]
+pub(super) enum PathStart<S> {
+    Local(S),
+    Module(S),
+    Enclosing(S),
+    Root,
+}
+
+/// Planning and lowering have different scope tables, but search them in
+/// the same order. The instance's own name is a child of its parent scope.
+pub(super) fn path_starts<S: Copy>(
+    scope: S,
+    from_root: bool,
+    lexical_parent: impl Fn(S) -> Option<S>,
+    instance_parent: impl Fn(S) -> Option<S>,
+) -> impl Iterator<Item = PathStart<S>> {
+    use PathStart::*;
+    let first = if from_root { Root } else { Local(scope) };
+    std::iter::successors(Some(first), move |&start| match start {
+        Local(id) => Some(lexical_parent(id).map_or(Module(id), Local)),
+        Module(id) => Some(instance_parent(id).map_or(Root, Enclosing)),
+        Enclosing(id) => Some(lexical_parent(id).map_or(Module(id), Enclosing)),
+        Root => None,
+    })
 }
 
 /// What a hierarchical name is lowered as.
@@ -248,31 +295,50 @@ pub(super) enum Typed {
     Unknown,
 }
 
-/// A value whose type could not be read where it was lowered, because a
-/// hierarchical name inside it had yet to resolve.
+/// The context needed to finish typing an assignment value after
+/// resolving its hierarchical names.
 #[derive(Clone, Debug)]
 pub(super) struct Retype {
     ctx: Ctx,
+    /// A local initializer has already checked its slices and the
+    /// declarations that complete the arguments of local functions.
+    fixed_slices: Vec<(SyntaxNode, DataType)>,
+    formals: Vec<plan::Formals>,
+    /// The branch the value stood in when the first query ran.
+    untaken: Option<TextRange>,
     value: SyntaxNode,
     /// The lowered form of the value.
     expr: ExprId,
     /// The references inside the value, by their indices in `met`.
     references: Vec<usize>,
+    /// At the evaluator's depth limit, the operands of the value are typed
+    /// one by one, so that the limit alone rejects nothing.
+    by_operand: bool,
+}
+
+/// What a value written in braces leaves to report until its target is
+/// known.
+#[derive(Clone, Debug, Default)]
+pub(super) struct Braces {
+    /// The value is written as a concatenation, which gives an unpacked
+    /// array its elements (IEEE 1800 §10.10).
+    pub concatenation: bool,
+    /// Its empty braces `{}` the target takes, which are in error unless
+    /// the target is an unpacked array.
+    pub empty: Vec<Loc>,
 }
 
 #[derive(Clone, Debug)]
 pub(super) enum Check {
-    /// The value is assignment-compatible with the target. `braces` says it
-    /// is written as a concatenation, which gives an unpacked array its
-    /// elements (IEEE 1800 §10.10).
+    /// The value is assignment-compatible with the target.
     Assignment {
         target: Typed,
         source: Option<Typed>,
-        braces: bool,
+        braces: Braces,
         loc: Loc,
-        value: String,
-        /// Reads the type of the value again, where `source` has none.
-        retype: Option<Retype>,
+        value: SyntaxNode,
+        /// Reads the value again where its type or its operands are unknown.
+        retype: Option<Box<Retype>>,
     },
     /// An operand of a concatenation target is no `real`.
     TargetOperand(ExprId),
@@ -295,6 +361,8 @@ pub(super) enum Check {
     },
     /// An edge is detected on an integral expression.
     Edge { edge: Edge, expr: ExprId, loc: Loc },
+    /// A gate or primitive terminal cannot take an unpacked array.
+    Terminal { instance: InstanceId, index: usize },
     /// A weight of a `randcase` is an integral expression.
     Weight { expr: ExprId, loc: Loc },
     /// An event trigger, or an event of a `wait_order`, names a named event.
@@ -548,6 +616,26 @@ impl Elaborator<'_> {
         }
     }
 
+    /// A bare assignment source needs only its declared type. Calls and
+    /// compound values can also need their operands checked. Other uses
+    /// such as select indices need even a bare name retyped.
+    pub(super) fn retype_assignment(
+        &self,
+        ctx: Ctx,
+        expr: ExprId,
+        value: &SyntaxNode,
+        by_operand: bool,
+    ) -> Option<Retype> {
+        if self.is_name_reference(expr) {
+            return None;
+        }
+        let retype = self.retype_later(ctx, expr, value)?;
+        Some(Retype {
+            by_operand,
+            ..retype
+        })
+    }
+
     /// What it takes to type `value`, lowered as `expr`, once the names
     /// inside it are resolved; `None` where it holds no such name.
     pub(super) fn retype_later(
@@ -558,30 +646,54 @@ impl Elaborator<'_> {
     ) -> Option<Retype> {
         let root = expr;
         let mut references = Vec::new();
+        let mut formals = Vec::new();
         let mut pending = vec![expr];
         while let Some(expr) = pending.pop() {
-            references.extend(self.references.by_expr.get(&expr).copied());
+            if let Some(&index) = self.references.by_expr.get(&expr) {
+                references.push(index);
+                // The call has no lowered operands until it is bound.
+                if let Referred::Call(held) = &self.references.met[index].kind {
+                    pending.extend(held.supplied().map(|(expr, _)| expr));
+                }
+            }
+            if ctx.initializer.is_some() {
+                self.record_formals(self.design().expr(expr), &mut formals);
+            }
             pending.extend(self.design().expr(expr).operands());
         }
         (!references.is_empty()).then(|| Retype {
             ctx,
+            fixed_slices: self.fixed_slices.clone(),
+            formals,
+            untaken: self.untaken_branch(),
             expr: root,
             value: value.clone(),
             references,
+            by_operand: false,
         })
     }
 
-    pub(super) fn check_assignment_later(
+    /// Assignments and declaration initializers can wait for either
+    /// side's type or for the type of an operand inside the value.
+    pub(super) fn finish_assignment(
         &mut self,
         ctx: Ctx,
         target: Typed,
         source: Option<Typed>,
-        braces: bool,
+        braces: Braces,
         value: &SyntaxNode,
         retype: Option<Retype>,
     ) {
         let loc = self.loc(value);
-        let value = value.text().to_owned();
+        if !matches!(target, Typed::Awaited(_))
+            && !matches!(source, Some(Typed::Awaited(_)))
+            && retype.is_none()
+        {
+            if let Some(source) = source {
+                self.compare_assigned(&target, &source, loc, value.text());
+            }
+            return;
+        }
         self.check_later(
             ctx,
             Check::Assignment {
@@ -589,8 +701,8 @@ impl Elaborator<'_> {
                 source,
                 braces,
                 loc,
-                value,
-                retype,
+                value: value.clone(),
+                retype: retype.map(Box::new),
             },
         );
     }
@@ -1792,61 +1904,49 @@ impl Elaborator<'_> {
         let mut fault = None;
         // An object of an enclosing instance the first name is that of.
         let mut object = None;
-        // A path from a candidate for the first name: whether it ends the
-        // search, or its fault is kept and the search goes on.
-        let mut attempt = |candidate: Result<Node, Miss>| match candidate
-            .and_then(|node| self.descend(tree, node, rest))
-        {
-            Err(Miss::Fault(found)) => {
-                fault.get_or_insert(found);
-                None
-            }
-            decided => Some(decided),
-        };
-        if !reference.root {
-            let mut instance = design.scope(reference.ctx.scope).instance;
-            for scope in self.scopes_around(reference.ctx.scope) {
-                if let Some(child) = self.child(tree, scope, first) {
-                    return child.and_then(|node| self.descend(tree, node, rest));
-                }
-                if self.declares_unread(tree, scope, &first.name) {
-                    return Err(Miss::Unread);
-                }
-            }
-            loop {
-                if self.is_module_name(instance, first) {
-                    if let Some(decided) = attempt(Ok(Node::Instance(instance))) {
-                        return decided;
+        let starts = path_starts(
+            reference.ctx.scope,
+            reference.root,
+            |id| design.scope(id).parent,
+            |id| design.instance(design.scope(id).instance).parent_scope,
+        );
+        for start in starts {
+            let candidate = match start {
+                PathStart::Local(scope) | PathStart::Enclosing(scope) => {
+                    if matches!(start, PathStart::Enclosing(_)) {
+                        object = object.or_else(|| design.lookup(scope, &first.name));
                     }
-                }
-                let found = design.instance(instance);
-                let (Some(parent), Some(around)) = (found.parent, found.parent_scope) else {
-                    break;
-                };
-                for scope in self.scopes_around(around) {
-                    object = object.or_else(|| design.lookup(scope, &first.name));
-                    match self.child(tree, scope, first) {
-                        Some(child) => {
-                            if let Some(decided) = attempt(child) {
-                                return decided;
-                            }
-                        }
-                        None if self.declares_unread(tree, scope, &first.name) => {
+                    let Some(child) = self.child(tree, scope, first) else {
+                        if self.declares_unread(tree, scope, &first.name) {
                             return Err(Miss::Unread);
                         }
-                        None => {}
-                    }
+                        continue;
+                    };
+                    child
                 }
-                instance = parent;
-            }
-        }
-        if let Some(&root) = tree
-            .roots
-            .get(identifier_key(&first.name))
-            .filter(|_| first.indices.is_empty())
-        {
-            if let Some(decided) = attempt(Ok(Node::Instance(root))) {
-                return decided;
+                PathStart::Module(scope) => {
+                    let instance = design.scope(scope).instance;
+                    if !self.is_module_name(instance, first) {
+                        continue;
+                    }
+                    Ok(Node::Instance(instance))
+                }
+                PathStart::Root => {
+                    let Some(&root) = tree
+                        .roots
+                        .get(identifier_key(&first.name))
+                        .filter(|_| first.indices.is_empty())
+                    else {
+                        continue;
+                    };
+                    Ok(Node::Instance(root))
+                }
+            };
+            match candidate.and_then(|node| self.descend(tree, node, rest)) {
+                Err(Miss::Fault(found)) if !matches!(start, PathStart::Local(_)) => {
+                    fault.get_or_insert(found);
+                }
+                decided => return decided,
             }
         }
         if let Some(fault) = fault {
@@ -2103,14 +2203,10 @@ impl Elaborator<'_> {
                 });
         };
         let planned = &self.hierarchy.scopes[planned];
-        if !planned.incomplete_generates.is_empty() {
+        if !planned.incomplete_generates.is_empty() || planned.declares_instance(key) {
             return true;
         }
         let unread = planned.items.iter().any(|item| match item {
-            ast::GenerateKind::Item(Item::Instantiation(inst)) => inst
-                .syntax()
-                .child_nodes(INSTANCE)
-                .any(|instance| instance.child_text(NAME).map(identifier_key) == Some(key)),
             ast::GenerateKind::Item(item) => is_unread_item(item) && names(item.syntax()),
             _ => false,
         });
@@ -2187,7 +2283,7 @@ impl Elaborator<'_> {
                     }
                     target => target,
                 };
-                if matches!(target, Typed::Known(DataType::Array(_))) && braces {
+                if matches!(target, Typed::Known(DataType::Array(_))) && braces.concatenation {
                     self.unsupported(
                         Section::SvAssignments,
                         loc,
@@ -2195,13 +2291,27 @@ impl Elaborator<'_> {
                     );
                     return;
                 }
+                // No array takes the empty braces. A path that leads
+                // nowhere is the one error of its assignment. A scalar
+                // target still needs the other operands checked.
+                if !braces.empty.is_empty() {
+                    if matches!(target, Typed::Unknown) {
+                        return;
+                    }
+                    for at in braces.empty {
+                        self.error(Code::Assignment, at, EMPTY_BRACES.to_owned());
+                    }
+                }
                 let source = match source {
                     Some(Typed::Awaited(expr)) => self.stored_type(expr).map(Typed::Known),
                     source => source,
                 };
-                let source = source.or_else(|| self.retyped(&retype?, met).map(Typed::Known));
+                let source = retype
+                    .and_then(|read| self.retyped(*read, loc, met))
+                    .map(Typed::Known)
+                    .or_else(|| source.filter(|_| !self.reported_in_apart_from_selects(loc)));
                 if let Some(source) = source {
-                    self.compare_assigned(&target, &source, loc, &value);
+                    self.compare_assigned(&target, &source, loc, value.text());
                 }
             }
             Check::TargetOperand(operand) => self.check_target_operand(operand),
@@ -2249,6 +2359,7 @@ impl Elaborator<'_> {
                     self.check_edge_type(edge, loc, &ty);
                 }
             }
+            Check::Terminal { instance, index } => self.check_terminal(instance, index, None),
             Check::Weight { expr, loc } => {
                 if let Some(ty) = self.stored_type(expr) {
                     self.check_weight_type(loc, &ty);
@@ -2303,7 +2414,7 @@ impl Elaborator<'_> {
         ctx: Ctx,
         node: &SyntaxNode,
         hierarchical: &[(SyntaxNode, DataType)],
-        read: impl FnOnce(&mut crate::typing::Evaluator<'_>) -> T,
+        read: impl FnOnce(&mut Evaluator<'_>) -> T,
     ) -> T {
         let lowered = plan::Lowered {
             hierarchical,
@@ -2324,25 +2435,129 @@ impl Elaborator<'_> {
 
     /// The type of a value, read with what each hierarchical name inside it
     /// turned out to hold. A name that leads nowhere leaves it unknown.
-    fn retyped(&self, retype: &Retype, met: &[Reference]) -> Option<DataType> {
-        let Retype { ctx, ref value, .. } = *retype;
-        let hierarchical = self.reference_types(retype, met);
-        let loc = self.loc(value);
+    fn retyped(&mut self, retype: Retype, loc: Loc, met: &[Reference]) -> Option<DataType> {
+        let Retype {
+            ctx,
+            fixed_slices,
+            formals,
+            untaken,
+            references,
+            by_operand,
+            ref value,
+            ..
+        } = retype;
+        let mut hierarchical = Vec::new();
+        for index in references {
+            let reference = &met[index];
+            hierarchical.push(self.resolved_reference_type(reference)?);
+            if let Referred::Call(held) = &reference.kind {
+                self.resolved_inputs(reference.expr, held, &mut hierarchical);
+            }
+        }
+        hierarchical.sort_by_key(|(node, _)| node.text_range().start);
         let lowered = plan::Lowered {
             hierarchical: &hierarchical,
-            ..self.lowered()
+            fixed_slices: &fixed_slices,
+            formals: &formals,
+            untaken,
         };
-        self.with_expression_site(ctx, loc, |site| {
+        let mut depth_limited = false;
+        let queried = self.with_expression_site(ctx, loc, |site| {
             plan::query_expression_resolved(
                 self.hierarchy,
                 ctx.plan_scope,
                 site,
                 lowered,
-                |evaluator| evaluator.type_of(value),
+                |evaluator| {
+                    let ty = evaluator.type_of(value);
+                    depth_limited = evaluator.depth_limited();
+                    ty
+                },
             )
+        });
+        let found = match queried {
+            Ok(ty) => return (ty != DataType::Error).then_some(ty),
+            Err(found) => found,
+        };
+        if !(depth_limited && by_operand) {
+            self.report_resolved(loc, &found);
+            return None;
+        }
+        let (in_operands, aggregates) = self.type_operands(ctx, value, loc, lowered, false);
+        self.report_resolved(loc, &in_operands);
+        for aggregate in aggregates {
+            if !self.reported_around(aggregate.loc) {
+                self.report(aggregate);
+            }
+        }
+        // The walk can also refuse an operator above the one it stopped at.
+        // It says nothing new about one whose operand is in error.
+        for diagnostic in &found {
+            if !Evaluator::is_depth_error(&diagnostic.message)
+                && !diagnostic
+                    .loc
+                    .is_some_and(|at| self.reported_in_apart_from_selects(at))
+            {
+                self.report_resolved(loc, std::slice::from_ref(diagnostic));
+            }
+        }
+        None
+    }
+
+    /// Reports what a read with resolved names finds in the value at `loc`.
+    /// Resolution checks casts and clockvar selects itself: their
+    /// diagnostics stand, and a different operand is still reported.
+    fn report_resolved(&mut self, loc: Loc, found: &[Diagnostic]) {
+        for diagnostic in found {
+            if !self.reported_around(diagnostic.loc) {
+                self.report_in_value(loc, std::slice::from_ref(diagnostic));
+            }
+        }
+    }
+
+    /// Whether an error was reported at a place that holds `at`.
+    fn reported_around(&self, at: Option<Loc>) -> bool {
+        at.is_some_and(|at| {
+            self.diagnostics.iter().any(|prior| {
+                prior.severity == crate::design::Severity::Error
+                    && prior.loc.is_some_and(|reported| reported.contains(at))
+            })
         })
-        .ok()
-        .filter(|ty| *ty != DataType::Error)
+    }
+
+    /// Binding has put the actuals in formal order. Match them back to
+    /// their written arguments by expression identity so named arguments
+    /// take the right type and defaults stay in the callee (§13.5).
+    fn resolved_inputs(
+        &self,
+        call: ExprId,
+        held: &HeldCall,
+        types: &mut Vec<(SyntaxNode, DataType)>,
+    ) {
+        let call = self.design().expr(call);
+        // A failed binding retains the actuals in written order for
+        // recovery. They cannot be paired with formals by position.
+        if self.reported_in_apart_from_selects(call.loc) {
+            return;
+        }
+        let ExprKind::Call {
+            callee: Callee::Function(id),
+            args,
+        } = &call.kind
+        else {
+            return;
+        };
+        let supplied: HashMap<_, _> = held.supplied().collect();
+        let formals = &self.design().subroutine(*id).arguments;
+        for (formal, expr) in formals.iter().zip(args) {
+            let Some(arg) = supplied.get(expr) else {
+                continue;
+            };
+            if formal.direction != Direction::Input {
+                continue;
+            }
+            types.push((arg.syntax().clone(), self.object_type(formal.object)));
+        }
     }
 
     /// A `foreach` over an array named through a hierarchy, `foreach

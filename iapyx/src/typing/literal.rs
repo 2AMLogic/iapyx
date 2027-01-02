@@ -173,9 +173,7 @@ fn ungrouped(expr: &SyntaxNode) -> Option<SyntaxNode> {
     loop {
         node = match node.kind() {
             SyntaxKind::PAREN_EXPR => ast::ParenExpr::from_syntax(node).inner()?,
-            SyntaxKind::EXPR => node
-                .children()
-                .find(|c| c.kind() != SyntaxKind::ATTRIBUTE)?,
+            SyntaxKind::EXPR => node.child_after_attributes()?,
             _ => return Some(node),
         };
     }

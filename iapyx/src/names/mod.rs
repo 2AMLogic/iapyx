@@ -61,6 +61,7 @@ use iapyx_syntax::ast;
 use iapyx_syntax::text::TextRange;
 use iapyx_syntax::{Language, SyntaxKind, SyntaxNode};
 
+pub(crate) use resolve::assigned_net_names;
 pub use symbol::{
     Direction, Element, ElementKind, Export, Instance, Modport, Scope, ScopeKind, Symbol,
     SymbolKind, WildcardImport,

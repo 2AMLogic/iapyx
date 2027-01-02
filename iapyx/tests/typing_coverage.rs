@@ -113,15 +113,59 @@ const PROBES: &[Probe] = &[
         source: "specparam PATHPULSE$ = (1, 2);",
     },
     Probe {
+        section: "§10.9",
+        construct: "concatenation as a target",
+        source: "function automatic int f(); shortint a, b; int d; int c[2] = '{1, 2}; \
+                 '{{a, b}, d} = c; return d; endfunction localparam P = f();",
+    },
+    Probe {
+        section: "§10.9",
+        construct: "operand of a concatenation that is assigned",
+        source: "typedef logic [1:0][3:0] t; function automatic int f(); logic [3:0] a, b, c; \
+                 {t'{a, b}, c} = 12'habc; return a; endfunction localparam int P = f();",
+    },
+    Probe {
         section: "§6.24",
         construct: "bit-stream cast from an integral value",
         source: "typedef byte b_t[4]; localparam b_t X = b_t'(32'h12345678);",
     },
     Probe {
         section: "§6.24",
+        construct: "bit-stream cast to a dynamic array",
+        source: "function automatic int f(); typedef byte b_t[]; b_t b = b_t'(32'h12345678); \
+                 return b.size(); endfunction localparam int P = f();",
+    },
+    Probe {
+        section: "§6.24",
+        construct: "bit-stream cast to a queue",
+        source: "function automatic int f(); typedef byte b_t[$]; b_t b = b_t'(32'h12345678); \
+                 return b.size(); endfunction localparam int P = f();",
+    },
+    Probe {
+        section: "§6.24",
+        construct: "bit-stream cast to a struct with a dynamically sized member",
+        source: "function automatic int f(); \
+                 typedef struct { byte head; byte data[]; byte tail; } b_t; \
+                 b_t b = b_t'(32'h12345678); return b.data.size(); endfunction \
+                 localparam int P = f();",
+    },
+    Probe {
+        section: "§6.24",
+        construct: "bit-stream cast from a string",
+        source: "typedef byte b_t[4]; localparam string S = \"abcd\"; \
+                 localparam b_t X = b_t'(S);",
+    },
+    Probe {
+        section: "§6.24",
         construct: "bit-stream cast",
         source: "typedef logic [15:0] word_t; localparam byte A[2] = '{8'h12, 8'h34}; \
                  localparam word_t W = word_t'(A);",
+    },
+    Probe {
+        section: "§6.24",
+        construct: "between kinds of array",
+        source: "typedef int queue_t[$]; localparam int B[2] = '{7, 9}; \
+                 localparam queue_t Q = queue_t'(B);",
     },
     Probe {
         section: "§7.5, §7.8, §7.10",
@@ -197,13 +241,11 @@ const HEADER_PROBES: &[Probe] = &[];
 /// the body of a module it is written in is a syntax error inside the
 /// probe, so nothing of the construct reaches the typing layer, which has
 /// no diagnostic of its own to give. The probe fails when the parser reads
-/// the construct: the row then says what the typing layer makes of it.
-const UNPARSED_PROBES: &[Probe] = &[Probe {
-    section: "§10.9",
-    construct: "an assignment pattern as the target",
-    source: "function automatic int f(); int a, b; int c[2] = '{3, 4}; '{a, b} = c; return a; \
-             endfunction localparam P = f();",
-}];
+/// the construct: the row then says what the typing layer makes of it. No
+/// row lists one at present: the parser reads an assignment pattern as the
+/// target of an assignment, the one construct this list held, and §10.9
+/// says what the typing layer makes of it.
+const UNPARSED_PROBES: &[Probe] = &[];
 
 /// Where a probe stands, and so how it is read.
 #[derive(Clone, Copy, PartialEq)]

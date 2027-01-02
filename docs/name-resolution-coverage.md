@@ -52,6 +52,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 | §23.3.2, §23.10 | partial |
 | §23.6, §27.4 | partial |
 | §3.13, §23.3 | partial |
+| §23.4, §25.3 | partial |
 | §9.3 | done |
 | §12.6 | partial |
 | §13 | done |
@@ -65,7 +66,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 | §17.2, §17.3 | partial |
 | §23.11 | partial |
 | §33.2, §33.2.1, §33.3.1, §33.4.1, §33.4.2, §33.4.3 | partial |
-| A.1.2, A.2.3, A.2.4, A.2.10, A.2.11, A.4.2, A.6.11 | partial |
+| A.1.2, A.2.3, A.2.4, A.2.10, A.2.11, A.4.2, A.5.1, A.6.11 | partial |
 | §19.3–§19.10 | partial |
 | §15.5.3, §16.9.11, §16.13.5 | partial |
 | §11.12, §16.8, §16.12 | partial |
@@ -220,7 +221,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 
 **Rules**
 
-- An identifier used in the port connections of an instance, in the terminals of a primitive instance or on the left of a continuous assignment, which nothing declares before it in the scope or in an enclosing one, declares an implicit net of that name (IEEE 1800 §6.10; IEEE 1364-2005 §4.5): in a connection by position and by name, to an input, an output or an `inout` port, in a terminal of a gate or of a primitive, and on the left of a continuous assignment, a simple name within a concatenation or a streaming concatenation (§11.4.14.3) included.
+- An identifier used in the port connections of an instance, in the terminals of a primitive instance or on the left of a continuous assignment, which nothing declares before it in the scope or in an enclosing one, declares an implicit net of that name (IEEE 1800 §6.10; IEEE 1364-2005 §4.5): in a connection by position and by name, to an input, an output or an `inout` port, in a terminal of a gate or of a primitive, and on the left of a continuous assignment, including simple names within concatenations, streams (§11.4.14.3) and bare or typed assignment patterns (§10.9).
 - A connection and a terminal declare a net for each simple name their expression uses: an operand, an argument of a function, an element of a concatenation, of a replication, of a stream or of an assignment pattern, the operand of a cast and the index of a select of a value, and for each name of an event or a sequence that a static checker instance connects. A variable a pattern binds (§12.6) is none of them, and neither is an argument a call binds: the iterator of an array method with a `with` clause (§7.12) and the variables `randomize` names (§18.11, §18.12).
 - Names in pattern constants (§12.6) and the bounds of a cycle delay or a sequence repetition (§16.9) declare no implicit nets. In `x [*n]` only the operand `x` can declare a net.
 - The implicit net is a scalar, so a name that is selected declares none, and neither does a name within a constant: a repeat count, the bounds or the width of a part-select, a size of a cast or of a stream, the index of an instance array, of a loop generate or of an array of interfaces (§23.6, §27.4), and an index on the left of a continuous assignment (§10.3.1). A `with` range of a stream selects too (§11.4.14.4). Icarus Verilog 13.0 and Verilator 5.054 refuse `x[0]`, `y[x:0]` and `{x{1'b1}}` in a connection, and the resolver reports `x`.
@@ -234,10 +235,15 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - An implicit net keeps the default net type in effect where it is declared (§6.10, §22.8). `Symbol::net_type` records that type and the built-in net type written in a net or port declaration. A compilation unit starts with `wire`, and `resetall` restores it. While `default_nettype none` is in effect, no net is declared and the identifier is reported where it stands.
 - The files read together are one compilation unit, so a directive reaches the files after its own, in the order they are given. A comment in the directive is white space, and the directive ends with its net type, so another directive after it on the line is read as well. A missing or unknown operand, or a net type that cannot be a default (`supply0`, `supply1` or `interconnect`), is reported at the directive and leaves the previous default in effect.
 - `default_nettype_operands_against_the_references` in `tests/name_resolution_differential.rs` checks §22.8. Icarus Verilog 13.0 and the resolver accept `tri`, `tri0`, `tri1`, `wand`, `triand`, `wor` and `trior` as defaults. Verilator 5.054 supports only `wire` and `none`. Both references refuse `trireg` and `uwire`, which the resolver accepts like the preprocessor. Both refuse `supply0`, an unknown word and a missing operand. For the missing operand Icarus reports the next line's `module`, while Verilator and the resolver report the directive.
+- `default_nettype` "can be used only outside of design elements" (§22.8): a module, an interface, a program, a package, a checker, a primitive and a configuration (§3.2). One written inside an element is reported where it stands, with the element that holds it, and changes nothing: the default before it stays in effect in the element, in the elements after it and in the files after its own. A directive whose operand is missing or invalid as well is reported for its operand alone, as the preprocessor reports it.
+- The element is its whole declaration, from the attribute instances before its keyword (§A.1.2) to the keyword that closes it and the label after that: a directive in a header, in a generate block, in a subprogram or in a class of the element is inside it, and a checker declared in a module holds its own. A directive before the first token of an element or after its last, on the same line or not, is outside it, and so is one in a class, a function or a task of the compilation unit, none of which is a design element.
+- IEEE 1364-2005 §19.2 keeps the directive "outside of module definitions" and names no other description, so in a Verilog-2005 file one inside a module is reported and one inside a primitive or a configuration is read from where it stands.
+- `default_nettype_inside_a_module_follows_the_standard_as_icarus_reads_it`, `default_nettype_inside_the_other_design_elements_follows_the_standard` and `default_nettype_outside_a_design_element_matches_the_references` in `tests/name_resolution_differential.rs` check the placement. Icarus Verilog 13.0 refuses a directive inside a module, an interface or a program, as the resolver does. Verilator 5.054 accepts each and reads it from where it stands: it declares the net that a `none` before the module forbids, and refuses the net that a `none` inside the module or inside an earlier one forbids. All three read a directive outside an element from where it stands.
 
 **What is not resolved**
 
-- The resolver checks the operand of `default_nettype` but still applies the directive inside a module (§22.8, IEEE 1364-2005 clause 19). For `default_nettype wire` between `module top;` and `assign x = 1;`, Icarus Verilog 13.0 requires the directive outside the module. Verilator 5.054 accepts it.
+- Icarus Verilog 13.0 and Verilator 5.054 accept a `default_nettype` inside a package, a primitive and a configuration, which Icarus Verilog 13.0 skips, and after the attribute instances of a module, and read it from where it stands; §22.8 with §3.2 refuses each, and the resolver reports the directive and leaves the default as it was. Icarus Verilog 13.0 reads no checker, and Verilator 5.054 accepts the directive inside one. `default_nettype_inside_the_other_design_elements_follows_the_standard` holds each to its verdict.
+- A `resetall` inside a design element (§22.3) is reported by the preprocessor alone: the resolver reads it as the return to `wire`.
 - The instantiation of a `bind` directive declares no implicit net in its target (§23.11); Verilator 5.054 declares it in the scope the directive is written in, which §23.11 does not read, so that form has no agreeing reference.
 - The index of a name that the scopes do not find, before the last name of a hierarchical name in a connection, `.p(a.b[x].c)`, is read as that of an instance array, and declares no net.
 - A name other than that of a net or a variable that the scope of the use itself declares later is read there and declares no net: a parameter, an enumeration name or an event, `leaf u(x); localparam x = 1;`, which Icarus Verilog 13.0 and Verilator 5.054 accept; a genvar, which is then reported as one outside its loop (§27.4), as Verilator 5.054 reports it; and an instance, a generate block, a named block, a task, a function or a type, `assign x = 1; leaf x(a);`, which Icarus Verilog 13.0 accepts and Verilator 5.054 refuses, except for the instance of a gate.
@@ -269,6 +275,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 **Tests**
 
 - `tests/name_resolution.rs::an_undeclared_name_in_an_implicit_net_position_declares_a_net`
+- `tests/name_resolution.rs::a_pattern_target_declares_implicit_nets_for_its_members`
 - `tests/name_resolution.rs::an_undeclared_name_within_an_expression_of_a_connection_declares_a_net`
 - `tests/name_resolution.rs::a_name_in_a_connection_that_no_scalar_net_can_be_declares_none`
 - `tests/name_resolution.rs::constants_in_a_connection_declare_no_implicit_net`
@@ -287,6 +294,14 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `tests/name_resolution.rs::invalid_default_nettypes_do_not_enable_implicit_nets`
 - `tests/name_resolution.rs::default_nettype_is_read_past_its_comments`
 - `tests/name_resolution.rs::default_nettype_reaches_the_files_after_it`
+- `tests/name_resolution.rs::default_nettype_inside_a_nested_module_is_read_as_inside_any_module`
+- `tests/name_resolution.rs::default_nettype_inside_a_design_element_is_reported`
+- `tests/name_resolution.rs::default_nettype_is_inside_an_element_wherever_the_element_holds_it`
+- `tests/name_resolution.rs::default_nettype_inside_a_primitive_label_leaves_none_in_effect`
+- `tests/name_resolution.rs::default_nettype_outside_a_design_element_is_in_effect`
+- `tests/name_resolution.rs::default_nettype_inside_a_design_element_leaves_the_default_in_effect`
+- `tests/name_resolution.rs::default_nettype_with_a_bad_operand_inside_a_design_element_is_reported_once`
+- `tests/name_resolution.rs::default_nettype_in_verilog_2005_is_kept_outside_module_definitions`
 - `tests/name_resolution.rs::a_procedural_checker_instance_declares_no_implicit_net`
 - `tests/name_resolution.rs::an_implicit_net_is_declared_in_the_body_of_a_checker`
 - `tests/name_resolution.rs::no_implicit_net_is_declared_outside_the_three_positions`
@@ -849,6 +864,46 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `tests/name_resolution.rs::a_unit_value_and_a_module_definition_can_share_a_name`
 - `tests/name_resolution.rs::generate_dependent_recursion_reports_the_elaboration_limit`
 
+### §23.4, §25.3
+
+**Rules**
+
+- A module declared in a module, and an interface declared in a module or in an interface (§A.1.4, §A.1.6), is a name of the body that declares it and no definition (§3.13 a, e). Two bodies each declare their own, a definition of the same name stands beside them, and the name is taken in its body as any other is: a net, an instance or another declaration of that name there is reported.
+- An instantiation names the module or the interface that a body around it declares, before a definition of the same name (§23.4), before or after the declaration, from a generate block and from another module of the same body. Its parameters and ports are those of the nested declaration. Outside the body that declares it the name is the definition's, or an unknown module type.
+- A nested body sees the nets, variables, parameters, types, functions, imports and instances of the enclosing body unless a local name hides them (§23.4). For a path such as `u.flag`, each reader follows `u` from the enclosing instance that declares it. An enclosing interface port uses that instance's connection both when read directly and when passed on to another instance.
+- A portless nested module has one implicit instance under its own name in each enclosing instance without an explicit instantiation (§23.4). A generate branch in the enclosing module suppresses that implicit instance only where the branch is active. A hierarchical name goes through the implicit instance by the name of the module. An empty port list and parameter declarations add no ports. Nested modules with ports and nested interfaces require an explicit instance.
+- A visible nested interface takes precedence over a file-level interface of the same name in an instance, a port header and a virtual interface declaration (§25.3). A `bind` directive can name a nested module or interface as its target scope (§23.11). The reference records the declaration selected for placement.
+- `nested_modules_follow_the_standard_as_icarus_reads_them` in `tests/name_resolution_differential.rs` holds the references to these rules. Icarus Verilog 13.0 builds `top.inner` for a nested module without ports, builds nothing for one with ports, reads a name of the body around it and a hierarchical name through the instance, as the resolver does. It finds no nested module that an instantiation names, `inner i();`, which §23.4 has. Verilator 5.054 reports every nested module as unsupported.
+
+**What is not resolved**
+
+- A program declared in a module or in an interface (§24.3, §A.1.4, §A.1.6) is parsed and not read: its names are not resolved, and it has no instance (#1512).
+- §23.4 gives the names around a nested module to it "provided the module is declared and instantiated in the same scope". The resolver reads them in every instance of the module, one that a generate block or another nested module of the body writes included, which the clause does not speak of.
+- The instantiation of a `bind` directive names a definition alone (§23.11): one that names a nested module or interface, `bind target inner b();`, is reported as an unknown module type.
+- Elaboration reads no nested declaration: it reports each once where it is declared, and builds no instance of it (#1511, [`elaboration-coverage.md`](elaboration-coverage.md#modules-instances-and-the-top-level-modules)). The plan of the design therefore holds no instance of one, and every branch of a generate construct in a nested module is read as taken: `if (0) begin : g leaf dead(); end` in a nested module builds `dead`, which the same construct in a definition does not.
+
+**Read by**
+
+- `declare_nested_element`
+- `is_nested`
+- `visible_definition`
+- `instantiate_nested_modules`
+- `declaring_instance`
+- `target_scope`
+
+**Tests**
+
+- `tests/name_resolution.rs::a_module_declared_in_a_module_is_a_name_of_that_module`
+- `tests/name_resolution.rs::a_nested_module_reads_the_names_around_it_unless_it_hides_them`
+- `tests/name_resolution.rs::a_nested_module_reads_instances_of_its_own_enclosing_module`
+- `tests/name_resolution.rs::a_nested_module_forwards_the_interface_port_of_its_enclosing_instance`
+- `tests/name_resolution.rs::a_bind_target_scope_references_the_nested_declaration_it_selects`
+- `tests/name_resolution.rs::deeply_nested_module_and_interface_bodies_resolve_on_the_test_stack`
+- `tests/name_resolution.rs::a_nested_module_without_ports_is_instantiated_once_where_it_is_declared`
+- `tests/name_resolution.rs::only_an_active_generate_suppresses_the_implicit_nested_instance`
+- `tests/name_resolution.rs::a_nested_declaration_is_named_wherever_its_body_reaches`
+- `tests/name_resolution.rs::default_nettype_inside_a_nested_module_is_read_as_inside_any_module`
+
 ### §9.3
 
 **Rules**
@@ -874,6 +929,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `tests/name_resolution.rs::a_labelled_assertion_item_owns_the_scopes_of_its_actions`
 - `tests/name_resolution.rs::randsequence_code_blocks_keep_their_labels_local`
 - `tests/name_resolution.rs::a_for_loop_header_declares_its_variables_for_its_body`
+- `tests/name_resolution.rs::a_for_loop_header_declares_the_variables_of_each_of_its_declarations`
 - `tests/name_resolution.rs::the_names_of_a_for_loop_that_declares_no_variable_are_resolved`
 
 ### §12.6
@@ -1981,7 +2037,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 
 - A checker is a scope: its formal arguments and what its body declares are its names, and a name used in it is resolved in the checker, then in the scope the checker is declared in, a module, an interface, a program, a checker, a package, a generate block or `$unit` included.
 - Under §17.2 an omitted direction inherits from the preceding formal and defaults to `input` for the first formal.
-- An input formal of a checker is not modified by it (§17.2): an assignment whose target is the formal, a select or a member of it is reported, in the checker, in a function it declares and in a checker nested in it. The same rule applies when a resolved task, function, method or constructor copies back to an `output` or `inout` actual (§13.5.1). An input used to index another destination is a read.
+- An input formal of a checker is not modified by it (§17.2): an assignment whose target is the formal, a select or a member of it is reported, in the checker, in a function it declares and in a checker nested in it. The same rule applies when a resolved task, function, method or constructor copies back to an `output` or `inout` actual (§13.5.1). These rules apply to each destination in a nested assignment pattern (§10.9). An input used to index another destination is a read.
 - A mutable `ref` formal requires writable storage (§13.5.2). Passing a checker input to it is reported at the actual argument. A `const ref` formal can read the input.
 - A call that omits the actual of an `output`, `inout` or `ref` formal writes its default (§13.5.3). A checker input the default names is reported at the default, once for all the calls. A default no call uses, and the default of an `input` or `const ref` formal, write nothing.
 - A system call's signature identifies its destinations. These include a dynamic cast (§6.24.2), a legacy random seed, driver counts, queue results, programmable logic array outputs (Clause 20), file and string I/O, a memory load and a value plusarg (§21.3–§21.6). Each destination that names a checker input is reported, including later fields of `$sscanf` and `$fscanf`.
@@ -2254,7 +2310,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `tests/name_resolution.rs::an_override_only_use_clause_takes_the_configuration_suffix_of_the_cell_it_selects`
 - `tests/name_resolution.rs::the_label_of_endconfig_names_the_configuration`
 
-### A.1.2, A.2.3, A.2.4, A.2.10, A.2.11, A.4.2, A.6.11
+### A.1.2, A.2.3, A.2.4, A.2.10, A.2.11, A.4.2, A.5.1, A.6.11
 
 **Rules**
 
@@ -2266,7 +2322,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - A signal of a clocking block, and a sequence, property or `let` it declares, is read as `cb.name` (§14.2, §14.3), through an interface port or a virtual interface too.
 - The name in `default clocking name;` is that of a clocking block, declared before or after it (§14.11).
 - The label of a method whose body a declaration outside the class gives names the method (§8.24).
-- The label of `endconfig` is the name of the configuration it closes (A.1.5), and the label of a named procedural block is compared by the parser (A.6.3).
+- The label of `endprimitive` names the primitive (A.5.1). The label of `endconfig` names the configuration (A.1.5), and the parser compares the label of a named procedural block (A.6.3).
 - A generate block and a clocking block written without a name have none for a label to repeat: the parser reports `if (1) begin end : other` and `default clocking @(posedge c); endclocking : other` at the label, as it does the label of an unnamed procedural block. The label introduces no name.
 - Icarus Verilog 13.0 and Verilator 5.054 refuse a label after an unnamed generate block. Verilator 5.054 accepts one after an unnamed default or global clocking block, which Icarus Verilog 13.0 reports as a syntax error.
 - Icarus Verilog 13.0 and Verilator 5.054 refuse a label of another name after `endmodule`, `endprogram`, `endpackage`, `endclass`, `endfunction` and `endtask` and after the `end` of a generate block; Verilator 5.054 reads no label after `endinterface`, and Icarus Verilog 13.0 reads no checker and no method declared outside its class. Verilator 5.054 refuses a label of another name after `endgroup`, `endsequence` and `endproperty` and accepts one after `endclocking`; Icarus Verilog 13.0 reports a syntax error on all four constructs. See the end label probes below.
@@ -2278,7 +2334,6 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 **Read by**
 
 - `check_end_labels`
-- `end_label`
 - `closed_label`
 - `out_of_block_label`
 
@@ -2364,7 +2419,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - An instance of a named sequence, and a formal argument of type `sequence`, have the methods `triggered` and `matched` (§16.9.11, §16.13.5).
 - The state they read is one bit: a member after it is reported.
 - A whole array or subarray of events has no `triggered`, and an event has no `matched`.
-- The state a method reads is not a variable, so it is reported as the target of an assignment: blocking, nonblocking, compound, `++` and `--`, continuous, `force` and `release`, alone or in a concatenation (§15.5.3, §16.13.6, A.8.5). Icarus Verilog 13.0 refuses such an assignment to an event's `triggered`, and Verilator 5.054 accepts it, so the standard decides (`an_assignment_to_a_triggered_state_is_refused_as_icarus_refuses_it`).
+- The state a method reads is not a variable, so it is reported as the target of an assignment: blocking, nonblocking, compound, `++` and `--`, continuous, `force` and `release`, alone or in a concatenation or assignment pattern (§15.5.3, §16.13.6, A.8.5). Icarus Verilog 13.0 refuses such an assignment to an event's `triggered`, and Verilator 5.054 accepts it, so the standard decides (`an_assignment_to_a_triggered_state_is_refused_as_icarus_refuses_it`).
 - An `event` declared in a class is a property of the class, under the rules of one that is not static (§8.10) and of `local` and `protected` (§8.18).
 
 **What is not resolved**
@@ -2421,10 +2476,11 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - Verilog-2005 input uses Verilog-2005 keywords.
 - A non-ANSI output direction declaration and a separate net or variable declaration bind to the same port.
 - An undeclared identifier in a port connection, in a primitive terminal or on the left of a continuous assignment declares an implicit net of the current default type. The initial default is `wire`, and `default_nettype none` forbids an implicit net (IEEE 1364-2005 §4.5, clause 19). The §6.10 row details the shared lookup rules and their limits.
+- `default_nettype` "can be used only outside of module definitions" (IEEE 1364-2005 §19.2): one inside a module is reported where it stands and changes nothing, and one inside a primitive or a configuration, which the clause does not name, is read from where it stands. The §6.10 row has the rule of IEEE 1800 and where the references differ.
 
 **What is not resolved**
 
-- A `default_nettype` directive inside a module definition is still applied (clause 19). The §6.10 row records the reference disagreement.
+- A `resetall` inside a module or a primitive (IEEE 1364-2005 §19.6) is reported by the preprocessor alone: the resolver reads it as the return to `wire`.
 
 **Read by**
 
@@ -2438,10 +2494,11 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `tests/name_resolution.rs::a_non_ansi_output_can_have_a_separate_net_or_variable_declaration`
 - `tests/name_resolution.rs::an_implicit_net_in_verilog_2005_declares_a_net`
 - `tests/name_resolution.rs::default_nettype_records_each_builtin_default_in_both_languages`
+- `tests/name_resolution.rs::default_nettype_in_verilog_2005_is_kept_outside_module_definitions`
 
 ## Totals
 
-37 rows: 16 done, 20 partial, 1 not started.
+38 rows: 16 done, 21 partial, 1 not started.
 
 ## Pattern variable probes against the pinned simulators
 
@@ -5208,7 +5265,7 @@ Each probe has the one top `top` and was run with Icarus Verilog 13.0
 --top-module top`). A label of another name after the keyword that closes a
 declaration is refused by the resolver at the label, and a label that names
 the declaration is a reference to it (A.1.2, A.2.3, A.2.4, A.2.10, A.2.11,
-A.4.2, A.6.11).
+A.4.2, A.5.1, A.6.11).
 
 | Probe | Resolver rule (IEEE 1800-2017) | Icarus 13.0 | Verilator 5.054 |
 |---|---|---|---|
@@ -5217,6 +5274,9 @@ A.4.2, A.6.11).
 | `program p; endprogram : other` | `endprogram [ : program_identifier ]` (A.1.2). | Reject, `program end label other doesn't match program name p` | Reject |
 | `package p; int x; endpackage : other` | `endpackage [ : package_identifier ]` (A.1.2). | Reject, `package end label other doesn't match package name p` | Reject |
 | `class c; endclass : other` | `endclass [ : class_identifier ]` (A.1.2). | Reject, `class end label other doesn't match class name c` | Reject |
+| `primitive p (output o, input a, input b); … endprimitive : other` | `endprimitive [ : udp_identifier ]` (A.5.1). | Reject, `primitive end label other doesn't match primitive name p` | Reject, `End label 'other' does not match begin label 'p'` |
+| `module top; endmodule : top::other` and `endprimitive : p::other` | The label is one identifier, which a scoped name is not (A.1.2, A.5.1): the parser refuses it after every closing keyword. | Reject, `syntax error` | Reject, `syntax error, unexpected IDENTIFIER-::` |
+| `primitive \new (output o, input a, input b); … endprimitive : new` | `new` is a keyword, and only the label of a constructor is one (A.1.9): refuse it, and accept `: \new`. | Reject `: new`, `syntax error`; accept `: \new` | Accept both |
 | `module top; function void f(); endfunction : other endmodule` | `endfunction [ : function_identifier ]` (A.2.3). | Reject, `function end label other doesn't match function name f` | Reject |
 | `module top; task t(); endtask : other endmodule` | `endtask [ : task_identifier ]` (A.2.4). | Reject, `task end label other doesn't match task name t` | Reject |
 | `class c; task t(); endtask : other endclass` | A method of a class is a task. | Reject | Reject |
@@ -5235,6 +5295,11 @@ A.4.2, A.6.11).
 | A sequence and a property declared in `clocking ck @(posedge c)`, each with an end label | Each label must name its own declaration (A.2.10, A.6.11). | Reject, `syntax error` | Reject a mismatch with `ENDLABEL`. With matching labels, report unsupported assertion items in clocking blocks. |
 | `default clocking name;` naming a later clocking block, a variable, or nothing | The name is that of a clocking block (§14.11): accept the first, refuse the others. | Reject all three, `syntax error` | Accept the first; reject the others, `'c' is not a clocking identifier` and `Can't find definition of clocking` |
 
+`user_defined_primitives_are_read_as_both_references_read_them` checks
+the primitive labels against both references during elaboration.
+`a_closing_label_is_one_identifier_as_the_references_part` in
+`iapyx-syntax/tests/conformance.rs` holds the parser and both references to
+the scoped and the keyword labels.
 `end_labels_match_the_references` holds all three to the verdicts they share,
 and `end_labels_a_reference_does_not_read_follow_the_standard` each to its
 own, as is `end_labels_of_verification_constructs_follow_the_standard` for the

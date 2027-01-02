@@ -86,6 +86,16 @@ impl SourceFile {
             .clone()
             .unwrap_or_else(|| SourceUnit::file(&self.name, self.parse.source().into()))
     }
+
+    /// A write to a call result, even inside a concatenation, gives a parser
+    /// error at the start of the target without an error node. Planning and
+    /// lowering must both skip that target.
+    fn rejects_assignment_target(&self, target: &SyntaxNode) -> bool {
+        let start = target.text_range().start;
+        self.parse.diagnostics().iter().any(|diagnostic| {
+            diagnostic.severity == iapyx_syntax::Severity::Error && diagnostic.range.start == start
+        })
+    }
 }
 
 impl Diagnostic {
@@ -151,6 +161,9 @@ pub(crate) struct Ctx {
     fold_selects: bool,
     /// Which undeclared names can introduce nets in this expression.
     implicit_nets: ImplicitNets,
+    /// The expression is the left-hand side of an assignment, or an operand
+    /// of the concatenation that is one.
+    destination: bool,
     /// The enclosing subroutine while lowering a declaration initializer.
     initializer: Option<SubroutineId>,
     /// What a hierarchical name of the expression being lowered stands for.
@@ -267,9 +280,9 @@ pub(crate) struct Elaborator<'a> {
     /// plain name (IEEE 1364-2005 §12.3.2), by definition and by the index
     /// of the port among the definition's ports.
     port_selects: HashMap<(DefId, usize), PortExpression>,
-    /// Self-determined values of nonliteral operands in instance-array connections.
-    /// The design keeps the original expression when a port takes it whole.
-    array_constants: HashMap<ExprId, i128>,
+    /// Nonliteral select operands and replication counts folded in their
+    /// original scope. A connection keeps its expression for later checks.
+    folded_operands: HashMap<ExprId, i128>,
     /// Self-determined types of array operands whose layout is not in the
     /// design: operators, system functions and selects beyond a single vector.
     array_types: HashMap<ExprId, crate::typing::DataType>,
@@ -431,7 +444,7 @@ fn lower(
         port_data: HashMap::new(),
         port_conflicts: std::collections::HashSet::new(),
         port_selects: HashMap::new(),
-        array_constants: HashMap::new(),
+        folded_operands: HashMap::new(),
         array_types: HashMap::new(),
         zero_replications: std::collections::HashSet::new(),
         replications_alone: Vec::new(),
@@ -726,7 +739,7 @@ impl Elaborator<'_> {
 
     /// What lowering holds of a procedural expression the typing layer is
     /// asked about.
-    fn lowered(&self) -> plan::Lowered<'_> {
+    fn lowered(&self) -> plan::Lowered<'static> {
         plan::Lowered {
             untaken: self.untaken_branch(),
             ..plan::Lowered::default()
@@ -924,8 +937,18 @@ impl Elaborator<'_> {
     /// explicit: it passes through expressions, which nest as deep as an
     /// operator chain is long.
     fn check_design_declarations(&mut self, root: &SyntaxNode) {
-        let mut pending: Vec<(SyntaxNode, Option<Place>)> = vec![(root.clone(), None)];
-        while let Some((node, place)) = pending.pop() {
+        // A missing endmodule can make the rest of a file look nested.
+        // Check the body's own closing token once, only on a parse error.
+        let parsed = self.hierarchy.files[self.unit as usize].parse.is_ok();
+        let closed = |body: &SyntaxNode| {
+            parsed
+                || body.children_with_tokens().any(|part| {
+                    matches!(part.kind(), KW_endmodule | KW_endinterface | KW_endprogram)
+                })
+        };
+        let mut pending = vec![(root.clone(), None, true)];
+        while let Some((node, place, parent_closed)) = pending.pop() {
+            let mut body_closed = true;
             let place = match node.kind() {
                 kind @ (MODULE_DECL | INTERFACE_DECL | PROGRAM_DECL) => {
                     if let Some(keyword) = ast::extern_header_keyword(&node) {
@@ -941,6 +964,7 @@ impl Elaborator<'_> {
                         );
                         continue;
                     }
+                    body_closed = closed(&node);
                     match kind {
                         INTERFACE_DECL => Some(Place::OutsideModule("an interface")),
                         PROGRAM_DECL => Some(Place::OutsideModule("a program")),
@@ -972,6 +996,32 @@ impl Elaborator<'_> {
                     self.refuse_verilog_2005_initializers(&node);
                     place
                 }
+                // A module or an interface declared in a body (IEEE 1800
+                // §23.4, §25.3) is not elaborated yet. It is reported whole,
+                // once and at its keyword, in a definition no instance
+                // reaches too: nothing it holds is lowered, so none of the
+                // checks of this walk has anything to read in it.
+                MODULE_ITEM => match Item::from_node(node.clone()) {
+                    item @ (Item::Module(_) | Item::Interface(_))
+                        if !parent_closed || !closed(item.syntax()) =>
+                    {
+                        continue
+                    }
+                    Item::Module(nested) => {
+                        let Some(name) = nested.name() else { continue };
+                        let keyword = nested.keyword().unwrap_or("module");
+                        let what = format!("the nested {keyword} `{name}`");
+                        self.unsupported(Section::Hierarchy, self.loc(nested.syntax()), &what);
+                        continue;
+                    }
+                    Item::Interface(nested) => {
+                        let Some(name) = nested.name() else { continue };
+                        let what = format!("the nested interface `{name}`");
+                        self.unsupported(Section::Interfaces, self.loc(nested.syntax()), &what);
+                        continue;
+                    }
+                    _ => place,
+                },
                 GENERATE_IF | GENERATE_CASE | GENERATE_FOR | GENERATE_BLOCK => {
                     Some(Place::GenerateBlock)
                 }
@@ -1008,7 +1058,7 @@ impl Elaborator<'_> {
             // The stack visits the last child pushed first, so the children
             // are pushed in reverse.
             let before = pending.len();
-            pending.extend(node.children().map(|child| (child, place)));
+            pending.extend(node.children().map(|child| (child, place, body_closed)));
             pending[before..].reverse();
         }
     }
@@ -1426,21 +1476,7 @@ impl Elaborator<'_> {
                     objects: Vec::new(),
                     loc,
                 });
-                (
-                    Ctx {
-                        instance: parent.instance,
-                        scope: block,
-                        plan_scope: id,
-                        in_process: false,
-                        array_actual: false,
-                        fold_selects: false,
-                        implicit_nets: ImplicitNets::None,
-                        initializer: None,
-                        names: HierarchicalNames::Read,
-                        body: crate::body_rules::Body::Process,
-                    },
-                    None,
-                )
+                (Ctx::new(parent.instance, block, id), None)
             }
             plan::ScopeKind::Gate { kind } => {
                 let parent = parent.expect("gate has an enclosing scope");
@@ -1452,7 +1488,7 @@ impl Elaborator<'_> {
                         site.expect("gate instance"),
                         &scope.name,
                         kind,
-                        scope.element.clone(),
+                        scope.element.as_ref(),
                     );
                 }
                 return;
@@ -1487,7 +1523,7 @@ impl Elaborator<'_> {
                         def,
                         node,
                         instantiation,
-                        scope.element.clone(),
+                        scope.element.is_some(),
                     ),
                     _ => (Vec::new(), None),
                 };
@@ -1509,7 +1545,11 @@ impl Elaborator<'_> {
                     time_scale: None,
                     loc,
                 });
-                if parent.is_none() {
+                if let Some(parent) = parent {
+                    if self.design().def(def).kind == DefKind::Udp {
+                        self.bind_terminals(parent, instance, scope.element.as_ref());
+                    }
+                } else {
                     self.builder.add_root(instance);
                 }
                 let Some(module) = module else { return };
@@ -1522,18 +1562,7 @@ impl Elaborator<'_> {
                     objects: Vec::new(),
                     loc: self.loc(module.syntax()),
                 });
-                let ctx = Ctx {
-                    instance,
-                    scope: own_scope,
-                    plan_scope: id,
-                    in_process: false,
-                    array_actual: false,
-                    fold_selects: false,
-                    implicit_nets: ImplicitNets::None,
-                    initializer: None,
-                    names: HierarchicalNames::Read,
-                    body: crate::body_rules::Body::Process,
-                };
+                let ctx = Ctx::new(instance, own_scope, id);
                 self.builder.set_scope(instance, own_scope);
                 self.builder.set_time_scale(instance, definition.time_scale);
                 for diagnostic in &definition.time_diagnostics {
@@ -1602,9 +1631,9 @@ impl Elaborator<'_> {
                 let specparam = &scope.specparams[index];
                 let loc = self.name_loc(&specparam.declared.decl);
                 let (value, ty) = self.constant_object(&specparam.value, &specparam.ty, loc);
-                specparams.push((specparam.name.clone(), index, &specparam.declared.decl));
+                specparams.push((index, &specparam.declared));
                 let object = self.declare(Object {
-                    name: specparam.name.clone(),
+                    name: specparam.declared.name.clone(),
                     scope: ctx.scope,
                     ty,
                     kind: ObjKind::Specparam {
@@ -1636,11 +1665,11 @@ impl Elaborator<'_> {
             let default = param.declared.default.as_ref().map(|node| self.loc(node));
             self.declare_parameter(
                 Object {
-                    name: param.name.clone(),
+                    name: param.declared.name.clone(),
                     scope: ctx.scope,
                     ty: 0.into(),
                     kind: ObjKind::Param {
-                        local: param.local,
+                        local: param.declared.local,
                         default,
                         value: None,
                         origin: param.origin,
@@ -1685,6 +1714,7 @@ impl Elaborator<'_> {
         // Connections can declare implicit nets. Lower children in source order
         // with the enclosing items so later expressions can see those nets.
         let mut children = scope.children.iter().copied().peekable();
+        let mut nested_nets = scope.nested_net_uses.iter().peekable();
         for item in &scope.items {
             if let ast::GenerateKind::Item(item) = item {
                 let start = item.syntax().text_range().start;
@@ -1696,6 +1726,14 @@ impl Elaborator<'_> {
                 }) {
                     self.lower_scope(hierarchy, child, Some(ctx));
                     self.unit = unit;
+                }
+                // A skipped nested instance still declares nets at its
+                // connections in this scope (§6.10).
+                if matches!(item, Item::Instantiation(_)) {
+                    let site = self.loc(item.syntax());
+                    while let Some((name, at)) = nested_nets.next_if(|(_, at)| site.contains(*at)) {
+                        self.expression_object(ctx.connection(false), name, *at, true);
+                    }
                 }
                 // An initializer of a subroutine names what a statement
                 // here would, so it is lowered in its place among the items.
@@ -2209,23 +2247,23 @@ impl Elaborator<'_> {
         self.builder.add_type(Type::of(element))
     }
 
+    /// The left-hand side of an assignment as an expression of the design.
+    pub(crate) fn lower_destination(&mut self, ctx: Ctx, node: &SyntaxNode) -> ExprId {
+        let ctx = Ctx {
+            destination: true,
+            ..ctx
+        };
+        self.lower_expr(ctx, node)
+    }
+
     pub(crate) fn assignment_target(&mut self, ctx: Ctx, node: &SyntaxNode) -> ExprId {
-        // SystemVerilog diagnoses a write to a call result at the start
-        // of the target, including a call nested in a concatenation.
         let loc = self.loc(node);
         if ctx.implicit_nets == ImplicitNets::Target
-            && self.hierarchy.files[self.unit as usize]
-                .parse
-                .diagnostics()
-                .iter()
-                .any(|diagnostic| {
-                    diagnostic.severity == iapyx_syntax::Severity::Error
-                        && diagnostic.range.start == node.text_range().start
-                })
+            && self.hierarchy.files[self.unit as usize].rejects_assignment_target(node)
         {
             return self.unread_expr(loc);
         }
-        let expr = self.lower_expr(ctx, node);
+        let expr = self.lower_destination(ctx, node);
         self.check_writable_target(expr);
         self.check_select_dimensions(expr);
         self.check_concatenation_target(ctx, expr);
@@ -2463,6 +2501,9 @@ impl Elaborator<'_> {
                 self.unsupported(Section::Macros, loc, "a text macro left unexpanded")
             }
             Item::ExternHeader(_) | Item::Error(_) => {}
+            // Reported where it is declared, once for every instance
+            // ([`Self::check_design_declarations`]).
+            Item::Module(_) | Item::Interface(_) => {}
             // The plan read the type a typedef names, in each instance.
             Item::Typedef(decl) if plan::param::reads_typedef(&decl) => {}
             _ => self.unread_item(item, loc),
@@ -2548,9 +2589,10 @@ impl Elaborator<'_> {
 
     /// Records which specparams of the scope the value of each one names,
     /// for an annotator that changes one (IEEE 1364-2001 §16.2.3).
-    fn record_specparam_reads(&mut self, ctx: Ctx, specparams: &[(String, usize, &SyntaxNode)]) {
-        for (name, index, declaration) in specparams {
-            let Some(reader) = self.design().lookup(ctx.scope, name) else {
+    fn record_specparam_reads(&mut self, ctx: Ctx, specparams: &[(usize, &Declared)]) {
+        for (index, declared) in specparams {
+            let declaration = &declared.decl;
+            let Some(reader) = self.design().lookup(ctx.scope, &declared.name) else {
                 continue;
             };
             self.record_specparam_values(ctx, reader, *index, declaration);
@@ -2913,25 +2955,23 @@ enum PortObject {
 /// The object a port of a non-ANSI header written `.external(expression)`
 /// names, by the form of its expression.
 fn port_object(port: &SyntaxNode) -> PortObject {
-    let arguments = port
-        .child_node(ARG_LIST)
-        .map(|list| list.child_nodes(ARG).collect::<Vec<_>>())
-        .unwrap_or_default();
-    let [argument] = arguments.as_slice() else {
-        return if arguments.is_empty() {
-            PortObject::Empty
-        } else {
-            PortObject::Other
-        };
+    let Some(list) = port.child_node(ARG_LIST) else {
+        return PortObject::Empty;
     };
-    let expressions = ast::exprs(argument).collect::<Vec<_>>();
-    let [written] = expressions.as_slice() else {
+    let mut arguments = list.child_nodes(ARG);
+    let argument = match (arguments.next(), arguments.next()) {
+        (Some(argument), None) => argument,
+        (None, _) => return PortObject::Empty,
+        (Some(_), Some(_)) => return PortObject::Other,
+    };
+    let mut expressions = ast::exprs(&argument);
+    let (Some(written), None) = (expressions.next(), expressions.next()) else {
         return PortObject::Other;
     };
     if let Some(ast::ExprKind::Concat(concat)) = ast::expr_kind(written.clone()) {
         return PortObject::Concatenation(concat.syntax().clone());
     }
-    match selected_path(written) {
+    match selected_path(&written) {
         Some((name, path)) if path.child_nodes(SELECT).next().is_some() => {
             PortObject::Select { name, path }
         }
@@ -2940,19 +2980,12 @@ fn port_object(port: &SyntaxNode) -> PortObject {
     }
 }
 
-/// The identifier a port expression names, and whether a select follows
-/// it: `sig`, or `bus[1]`. `None` for any other expression.
-fn selected_name(written: &SyntaxNode) -> Option<(String, bool)> {
-    let (name, path) = selected_path(written)?;
-    Some((name, path.child_nodes(SELECT).next().is_some()))
-}
-
 /// The identifier a port expression names and the path it begins, `sig`
 /// or `bus[3:0]`: one identifier that selects alone may follow. `None` for
 /// any other expression.
 fn selected_path(written: &SyntaxNode) -> Option<(String, SyntaxNode)> {
-    let children = written.children().collect::<Vec<_>>();
-    let [path] = children.as_slice() else {
+    let mut children = written.children();
+    let (Some(path), None) = (children.next(), children.next()) else {
         return None;
     };
     if path.kind() != PATH_EXPR {
@@ -2966,7 +2999,7 @@ fn selected_path(written: &SyntaxNode) -> Option<(String, SyntaxNode)> {
     if parts.any(|part| part.kind() != SELECT) {
         return None;
     }
-    Some((name, path.clone()))
+    Some((name, path))
 }
 
 /// A direction keyword.

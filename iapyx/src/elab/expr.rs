@@ -10,7 +10,7 @@ use iapyx_syntax::SyntaxKind::{self, *};
 use iapyx_syntax::{SyntaxNode, SyntaxToken};
 use iapyx_value::{Bit, Sign, Vec4};
 
-use super::hierarchical::{Check, HierarchicalNames, Typed};
+use super::hierarchical::{Braces, Check, HierarchicalNames, Typed};
 use super::subroutine::CallSite;
 use super::{plan, Ctx, Elaborator, ImplicitNets};
 use crate::design::{
@@ -25,8 +25,8 @@ use crate::typing::system::{
     written_argument_positions, BitQuery,
 };
 use crate::typing::{
-    indexed_width_error, replication_count_error, zero_count_select, Index, WrittenCast,
-    NO_POSITIVE_OPERAND,
+    indexed_width_error, operands as written_operands, replication_count_error, zero_count_select,
+    Evaluator, Index, WrittenCast, NO_POSITIVE_OPERAND, UNREAD_AGGREGATE_CAST,
 };
 
 /// The assignment rules to apply now or once a hierarchical name resolves.
@@ -60,10 +60,20 @@ impl ImplicitNets {
         }
     }
 
-    /// Parentheses preserve a destination. Only a concatenation contains
-    /// further lvalues (IEEE 1800 A.8.5), so f(x) and {2{x}} cannot declare x.
+    /// Parentheses preserve a destination. Concatenations, streams and
+    /// assignment patterns contain further destinations (§10.9, §11.4.14.3, A.8.5).
     pub(super) fn operand(self, kind: SyntaxKind) -> Self {
-        if self == Self::Target && !matches!(kind, EXPR | PAREN_EXPR | CONCAT | PATH_EXPR) {
+        if self == Self::Target
+            && !matches!(
+                kind,
+                EXPR | PAREN_EXPR
+                    | CONCAT
+                    | STREAM_CONCAT
+                    | PATH_EXPR
+                    | ASSIGN_PATTERN
+                    | TYPED_ASSIGN_PATTERN
+            )
+        {
             Self::None
         } else {
             self
@@ -90,7 +100,15 @@ impl Elaborator<'_> {
         if node.contains_error_node() {
             return self.unread_expr(loc);
         }
-        let ctx = ctx.with_implicit_nets(ctx.implicit_nets.operand(node.kind()));
+        let ctx = Ctx {
+            implicit_nets: ctx.implicit_nets.operand(node.kind()),
+            destination: ctx.destination
+                && matches!(
+                    node.kind(),
+                    EXPR | PAREN_EXPR | CONCAT | ASSIGN_PATTERN | TYPED_ASSIGN_PATTERN
+                ),
+            ..ctx
+        };
         match node.kind() {
             EXPR => {
                 let Some(inner) = node
@@ -195,7 +213,20 @@ impl Elaborator<'_> {
                 self.builder.add_expr(Expr { kind, loc })
             }
             kind => {
-                let (section, what) = unread_expression(kind);
+                // Streams and assignment patterns still declare their scalar
+                // destinations even though the write cannot be lowered yet
+                // (§6.10, §10.9, §11.4.14.3).
+                let driven = ctx.implicit_nets == ImplicitNets::Target;
+                if driven && matches!(kind, STREAM_CONCAT | ASSIGN_PATTERN | TYPED_ASSIGN_PATTERN) {
+                    let mut paths = Vec::new();
+                    crate::names::assigned_net_names(node, &mut paths);
+                    for path in paths {
+                        if let Some(name) = implicit_name(&path) {
+                            self.expression_object(ctx, name, self.loc(&path), true);
+                        }
+                    }
+                }
+                let (section, what) = unread_expression(kind, driven || ctx.destination);
                 self.unsupported(section, loc, what);
                 self.unread_expr(loc)
             }
@@ -222,8 +253,15 @@ impl Elaborator<'_> {
         let expr = self.builder.add_expr(Expr { kind, loc });
         if self.awaits_type(operand) {
             self.check_cast_later(ctx, target, operand, loc);
-        } else {
-            self.operand_type(ctx, node, Code::Assignment);
+        } else if self
+            .operand_type(ctx, node, Code::Assignment)
+            .is_some_and(|ty| ty.is_aggregate())
+        {
+            // `cast_target` already refused explicit unpacked targets. Only
+            // `const'` can give the operand's aggregate type here (§6.24.1).
+            // A hierarchical operand goes through `check_cast_operand` later.
+            let what = "a `const` cast of an unpacked array or struct";
+            self.unsupported(Section::SvExpressions, loc, what);
         }
         self.array_operand_type(ctx, node, expr);
         expr
@@ -243,8 +281,7 @@ impl Elaborator<'_> {
             (_, DataType::Error) => return,
             (CastTarget::Const, _) => return,
             (_, ty) if ty.is_aggregate() => {
-                let what = "a cast of an unpacked array or struct";
-                self.unsupported(Section::Typing, loc, what);
+                self.unsupported(Section::Typing, loc, UNREAD_AGGREGATE_CAST);
                 return;
             }
             (CastTarget::Size(_), DataType::String) => {
@@ -488,9 +525,13 @@ impl Elaborator<'_> {
         };
         // A hierarchical part can still turn out to be a string. Allow
         // its count to resolve too, without declaring an implicit net for
-        // an unknown packed count.
+        // an unknown packed count. The built hierarchy already holds the
+        // type of such a part of a connection: where it is a string, the
+        // count is the runtime operand it is beside a local string.
         let string = self.string_count_type(ctx, &count, operand.syntax(), &[]);
-        let count_ctx = if string.is_some() {
+        let count_ctx = if string.is_some()
+            || self.hierarchy.scopes[ctx.plan_scope].repeats_hierarchical_string(loc)
+        {
             ctx
         } else if ctx.fold_selects && node.language().is_systemverilog() {
             ctx.with_implicit_nets(ImplicitNets::None)
@@ -716,7 +757,7 @@ impl Elaborator<'_> {
             return self.unread_expr(loc);
         };
         let selected = path.selects().next().is_some();
-        let implicit = ctx.implicit_nets != ImplicitNets::None && !selected;
+        let implicit = ctx.implicit_nets != ImplicitNets::None && implicit_name(node).is_some();
         let Some(object) = self.expression_object(ctx, name, loc, implicit) else {
             return self.unread_expr(loc);
         };
@@ -822,7 +863,7 @@ impl Elaborator<'_> {
         );
     }
 
-    /// Keep constant operands for array splitting and timing checks. Return
+    /// Keep constant operands for connection and timing checks. Return
     /// whether evaluation needed a runtime value. A failed fold alone
     /// proves nothing about constancy, and a type query can read a net
     /// without needing its value (IEEE 1800 §11.2.1).
@@ -839,9 +880,7 @@ impl Elaborator<'_> {
             plan::expression_resolved(self.hierarchy, ctx.plan_scope, node, site)
         });
         if let Some(value) = evaluated.value.to_i128() {
-            if ctx.array_actual {
-                self.array_constants.insert(expr, value);
-            }
+            self.folded_operands.insert(expr, value);
             if let Ok(value) = i64::try_from(value) {
                 self.builder
                     .specify_facts()
@@ -1695,27 +1734,19 @@ impl Elaborator<'_> {
         Some(DataType::Array(array))
     }
 
-    /// Whether the expression is written in braces, or a branch of it is.
+    /// Whether the expression is written in braces, or a branch or a corner
+    /// of it is, which takes the target the whole does (IEEE 1800 §10.8).
     pub(super) fn is_concatenation(&self, expr: ExprId) -> bool {
         match &self.design().expr(expr).kind {
             ExprKind::Concat(_) | ExprKind::Replicate { .. } => true,
             ExprKind::Conditional {
                 then, otherwise, ..
             } => self.is_concatenation(*then) || self.is_concatenation(*otherwise),
+            ExprKind::MinTypMax { min, typ, max } => [min, typ, max]
+                .into_iter()
+                .any(|corner| self.is_concatenation(*corner)),
             _ => false,
         }
-    }
-
-    /// Whether the expression takes a slice of an unpacked array, which the
-    /// typing evaluator does not read, or an operand of it does.
-    fn has_array_slice(&self, expr: ExprId) -> bool {
-        self.design().walk_expr(expr).any(|expr| match expr.kind {
-            ExprKind::Select {
-                base,
-                select: Select::Part { .. } | Select::Up { .. } | Select::Down { .. },
-            } => matches!(self.stored_type(base), Some(DataType::Array(_))),
-            _ => false,
-        })
     }
 
     /// Whether an error was reported inside `loc`, held back for a call or
@@ -1766,13 +1797,27 @@ impl Elaborator<'_> {
         let loc = self.loc(value);
         // The braces give the elements of an unpacked array (§10.10), which
         // the lowered concatenation of bits does not hold.
-        if matches!(target, Typed::Known(DataType::Array(_))) && self.is_concatenation(rhs) {
+        let concatenation = self.is_concatenation(rhs);
+        if matches!(target, Typed::Known(DataType::Array(_))) && concatenation {
             self.unsupported(
                 Section::SvAssignments,
                 loc,
                 "an unpacked array concatenation",
             );
             return;
+        }
+        // A target named through a hierarchy is known once its path
+        // resolves. Until then nothing says whether an array takes the empty
+        // braces of the value, so the check that waits decides it.
+        let pending = concatenation && matches!(target, Typed::Awaited(_));
+        let mut braces = Braces {
+            concatenation,
+            ..Braces::default()
+        };
+        if pending && !self.reported_in_apart_from_selects(loc) {
+            braces.empty = Evaluator::empty_braces_of(value)
+                .map(|node| self.loc(&node))
+                .collect();
         }
         let lowered = self.lowered();
         let mut depth_limited = false;
@@ -1783,7 +1828,11 @@ impl Elaborator<'_> {
                 site,
                 lowered,
                 |evaluator| {
-                    let ty = evaluator.type_of(value);
+                    let ty = if pending {
+                        evaluator.type_before_target(value)
+                    } else {
+                        evaluator.type_of(value)
+                    };
                     depth_limited = evaluator.depth_limited();
                     ty
                 },
@@ -1793,14 +1842,37 @@ impl Elaborator<'_> {
         // and the evaluator stops at its depth limit. The operands of a
         // net's value are then typed one by one, so that the limit alone
         // rejects nothing and an error in an operand is still found.
-        if depth_limited && kind == AssignmentKind::Net && is_operation(value) {
-            self.check_operands(ctx, value, loc);
+        // A hierarchical name hides what stands beside it from either read,
+        // so both leave the value to be read again once the name resolves.
+        let by_operand = kind == AssignmentKind::Net && is_operation(value);
+        let mut retype = None;
+        if depth_limited && by_operand {
+            if !self.reported_in_apart_from_selects(loc) {
+                retype = self.retype_assignment(ctx, rhs, value, by_operand);
+            }
+            let (found, aggregates) = self.type_operands(ctx, value, loc, lowered, pending);
+            self.report_in_value(loc, &found);
+            for aggregate in aggregates {
+                self.report(aggregate);
+            }
         } else if let Err(found) = &queried {
-            self.forward_value_errors(rhs, loc, found);
+            // Lowering reports an unknown name or an unread construct
+            // itself. The evaluator types fixed slices and checks the
+            // other operands alongside them.
+            if !self.reported_in_apart_from_selects(loc) {
+                self.report_in_value(loc, found);
+                // A fallback type, such as a function's return type, says
+                // nothing about operands the query could not reach.
+                if !depth_limited {
+                    retype = self.retype_assignment(ctx, rhs, value, by_operand);
+                }
+            }
         }
-        // Only a known type of the value is compared: a call the evaluator
-        // could not read has the type its function returns.
-        let source = queried.ok().or_else(|| self.stored_type(rhs));
+        // Do not compare a type recovered from an invalid select.
+        let source = queried.ok().or_else(|| {
+            let ty = self.stored_type(rhs)?;
+            (!self.reported_in_apart_from_selects(loc)).then_some(ty)
+        });
         let source = if self.awaits_type(rhs) {
             Some(Typed::Awaited(rhs))
         } else if source.is_none() && self.is_operator_value(rhs) {
@@ -1808,19 +1880,7 @@ impl Elaborator<'_> {
         } else {
             source.map(Typed::Known)
         };
-        let retype = match source {
-            None => self.retype_later(ctx, rhs, value),
-            Some(_) => None,
-        };
-        if matches!(target, Typed::Awaited(_))
-            || matches!(source, Some(Typed::Awaited(_)))
-            || retype.is_some()
-        {
-            let braces = self.is_concatenation(rhs);
-            self.check_assignment_later(ctx, target, source, braces, value, retype);
-        } else if let Some(source) = source {
-            self.compare_assigned(&target, &source, loc, value.text());
-        }
+        self.finish_assignment(ctx, target, source, braces, value, retype);
     }
 
     /// Reports each `real` operand of a concatenation that is assigned to,
@@ -1856,22 +1916,10 @@ impl Elaborator<'_> {
         }
     }
 
-    /// Reports what the evaluator found wrong inside the value `rhs`, which
-    /// stands at `loc`.
-    fn forward_value_errors(&mut self, rhs: ExprId, loc: Loc, found: &[Diagnostic]) {
-        // Lowering reports a name that resolves to nothing and a construct
-        // it does not read. A slice of an unpacked array is typed from what
-        // is lowered, and what the evaluator says of its expression is not
-        // an error of the source. A reversed part select the layer finds is
-        // lowering's report already.
-        if self.has_array_slice(rhs) || self.reported_in_apart_from_selects(loc) {
-            return;
-        }
-        self.report_in_value(loc, found);
-    }
-
-    /// Reports the errors of the evaluator that stand in the value at `loc`.
-    fn report_in_value(&mut self, loc: Loc, found: &[Diagnostic]) {
+    /// Reports errors inside the value at `loc`. A later query can reach
+    /// new operands as well as old ones. [`Self::report`] deduplicates the
+    /// individual diagnostics from the two reads.
+    pub(super) fn report_in_value(&mut self, loc: Loc, found: &[Diagnostic]) {
         for diagnostic in found {
             // A call the evaluator reads as a constant function reports what
             // the callee declares; that is the callee's, where the callee
@@ -1889,14 +1937,25 @@ impl Elaborator<'_> {
     }
 
     /// Types each operand of a chain of operators on its own, without a
-    /// frame per operator. An unpacked aggregate is no operand of an
-    /// operator other than an equality (§11.2.2).
-    fn check_operands(&mut self, ctx: Ctx, value: &SyntaxNode, loc: Loc) {
+    /// frame per operator. Gives what the evaluator finds in them, and the
+    /// errors of the unpacked aggregates among them: one is no operand of an
+    /// operator other than an equality (§11.2.2). The resolved names of
+    /// `lowered` are in the order of the source. With `before_target`, the
+    /// target has yet to resolve, and the empty braces it reaches through
+    /// the results of `?:` are left to the check that waits (§10.8).
+    pub(super) fn type_operands(
+        &self,
+        ctx: Ctx,
+        value: &SyntaxNode,
+        loc: Loc,
+        lowered: plan::Lowered<'_>,
+        before_target: bool,
+    ) -> (Vec<Diagnostic>, Vec<Diagnostic>) {
         let mut operands = Vec::new();
-        let mut pending = vec![(value.clone(), false)];
-        while let Some((node, numeric)) = pending.pop() {
+        let mut pending = vec![(value.clone(), false, before_target)];
+        while let Some((node, numeric, before_target)) = pending.pop() {
             if !is_grouping(&node) && !is_operation(&node) {
-                operands.push((node, numeric));
+                operands.push((node, numeric, before_target));
                 continue;
             }
             let numeric_operands = match node.kind() {
@@ -1908,47 +1967,66 @@ impl Elaborator<'_> {
                 _ => None,
             };
             let from = pending.len();
-            for (position, child) in node
-                .children()
-                .filter(|child| child.kind() != ATTRIBUTE)
-                .enumerate()
-            {
+            // A string literal is a token. It has no type to check here, and
+            // it still holds its place among the operands.
+            for (position, child) in written_operands(&node).into_iter().enumerate() {
+                let Node(child) = child else {
+                    continue;
+                };
                 // The condition of `?:` is numeric, and its two values are
-                // what the whole expression is.
+                // what the whole expression is. They alone take its target.
                 let condition = node.kind() == CONDITIONAL_EXPR && position == 0;
-                pending.push((child, numeric_operands.unwrap_or(condition || numeric)));
+                pending.push((
+                    child,
+                    numeric_operands.unwrap_or(condition || numeric),
+                    before_target && numeric_operands.is_none() && !condition,
+                ));
             }
             // Diagnostics come in the order of the source.
             pending[from..].reverse();
         }
-        let locs: Vec<Loc> = operands.iter().map(|(node, _)| self.loc(node)).collect();
         let mut types = Vec::new();
         let queried = self.with_expression_site(ctx, loc, |site| {
             plan::query_expression_resolved(
                 self.hierarchy,
                 ctx.plan_scope,
                 site,
-                self.lowered(),
+                lowered,
                 |evaluator| {
-                    types.extend(operands.iter().map(|(node, _)| evaluator.type_of(node)));
+                    // An operand reads the names inside it alone, so a long
+                    // chain of names does not search all of them for each.
+                    let hierarchical = evaluator.hierarchical;
+                    let before =
+                        |at| hierarchical.partition_point(|(name, _)| name.text_range().start < at);
+                    for (node, _, before_target) in &operands {
+                        let range = node.text_range();
+                        evaluator.hierarchical =
+                            &hierarchical[before(range.start)..before(range.end)];
+                        types.push(if *before_target {
+                            evaluator.type_before_target(node)
+                        } else {
+                            evaluator.type_of(node)
+                        });
+                    }
                 },
             )
         });
-        if let Err(found) = &queried {
-            self.report_in_value(loc, found);
-        }
-        for (((node, numeric), ty), at) in operands.iter().zip(types).zip(locs) {
-            if *numeric && ty.is_aggregate() {
-                self.error(
+        let aggregates = operands
+            .iter()
+            .zip(types)
+            .filter(|((_, numeric, _), ty)| *numeric && ty.is_aggregate())
+            .map(|((node, ..), ty)| {
+                Diagnostic::error(
                     Code::Assignment,
-                    at,
+                    self.loc(node),
                     format!(
                         "`{}` is a value of type `{ty}`, which no numeric operator takes",
                         node.text()
                     ),
-                );
-            }
-        }
+                )
+            })
+            .collect();
+        (queried.err().unwrap_or_default(), aggregates)
     }
 
     /// Whether the value is what an operator gives, or a branch of it is:
@@ -2095,7 +2173,7 @@ fn is_grouping(node: &SyntaxNode) -> bool {
 fn ungrouped(node: &SyntaxNode) -> SyntaxNode {
     let mut node = node.clone();
     while is_grouping(&node) {
-        let Some(inner) = node.children().find(|child| child.kind() != ATTRIBUTE) else {
+        let Some(inner) = node.child_after_attributes() else {
             break;
         };
         node = inner;
@@ -2110,6 +2188,14 @@ fn is_operation(node: &SyntaxNode) -> bool {
         ungrouped(node).kind(),
         UNARY_EXPR | BINARY_EXPR | CONDITIONAL_EXPR
     )
+}
+
+/// Only a simple or escaped identifier can declare an implicit net (§6.10).
+pub(super) fn implicit_name(node: &SyntaxNode) -> Option<&str> {
+    match node.first_token()?.kind() {
+        IDENT | ESCAPED_IDENT => simple_name(node),
+        _ => None,
+    }
 }
 
 /// The simple identifier a node is, when it is one: a name with no select.
@@ -2235,11 +2321,15 @@ pub(super) fn binary_op(kind: SyntaxKind) -> Option<BinaryOp> {
 }
 
 /// The section an unread expression belongs to, and how to name it.
-fn unread_expression(kind: SyntaxKind) -> (Section, &'static str) {
+fn unread_expression(kind: SyntaxKind, destination: bool) -> (Section, &'static str) {
     match kind {
         MACRO_ITEM => (Section::Macros, "a text macro left unexpanded"),
         INSIDE_EXPR => (Section::SvExpressions, "an `inside` expression"),
         MATCHES_EXPR => (Section::SvExpressions, "a `matches` expression"),
+        ASSIGN_PATTERN | TYPED_ASSIGN_PATTERN if destination => (
+            Section::SvExpressions,
+            "an assignment pattern as the target of an assignment",
+        ),
         ASSIGN_PATTERN | TYPED_ASSIGN_PATTERN => (Section::SvExpressions, "an assignment pattern"),
         STREAM_CONCAT => (Section::SvExpressions, "a streaming concatenation"),
         TYPE_EXPR => (Section::SvExpressions, "a `type` expression"),

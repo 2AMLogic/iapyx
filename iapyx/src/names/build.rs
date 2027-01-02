@@ -262,6 +262,14 @@ pub(super) struct PortSlot {
     pub backing: SymbolId,
 }
 
+/// Placement needs the element, while the reference names the exact
+/// declaration selected at the directive, which can be nested (§23.11).
+#[derive(Clone, Copy, Debug)]
+pub(super) struct BindScope {
+    pub element: ElementId,
+    pub symbol: SymbolId,
+}
+
 /// How the third pass reads a `bind` directive (IEEE 1800 §23.11).
 #[derive(Clone, Debug)]
 pub(super) enum BindForm {
@@ -269,14 +277,14 @@ pub(super) enum BindForm {
     Unread,
     /// `bind scope instantiation ;` names a target scope: its instances go
     /// into every instance of that element.
-    Scope(ElementId),
+    Scope(BindScope),
     /// `bind scope : instance, ... instantiation ;`, with the target scope,
     /// and `bind instance instantiation ;`, without: the instances of the
     /// instantiation go into the instances the directive names and no
     /// others. What each name denotes is read once the instance tree
     /// stands.
     Instances {
-        scope: Option<ElementId>,
+        scope: Option<BindScope>,
         targets: Vec<BindTarget>,
     },
     /// The directive is written where the standard does not allow it, or
@@ -846,8 +854,6 @@ impl Builder {
         builder.declare_std();
         builder.declare_unit();
         // A package is built before what imports it.
-        // Elements appended while building (nested classes) are built where
-        // they are declared; only the collected ones get a pass here.
         let collected = builder.elements.len();
         for element in 0..collected {
             if builder.elements[element].kind == ElementKind::Package {
@@ -858,6 +864,16 @@ impl Builder {
             if builder.elements[element].kind != ElementKind::Package {
                 builder.build_element(element);
             }
+        }
+        // Use the growing element table as a work list. Each body declares
+        // its nested modules and interfaces without recursing into them.
+        // Nested classes and checkers are built at their declarations.
+        let mut next = collected;
+        while next < builder.elements.len() {
+            if builder.is_nested(next) {
+                builder.build_element(next);
+            }
+            next += 1;
         }
         for (element, owner, item) in std::mem::take(&mut builder.modport_items) {
             builder.define_modport(element, owner, &item);
@@ -1227,7 +1243,7 @@ impl Builder {
             }
             ElementKind::Package => {
                 let package = ast::PackageDecl::from_syntax(node);
-                for item in package.items().collect::<Vec<_>>() {
+                for item in package.items() {
                     self.declare_item(scope, file, item);
                 }
             }
@@ -1295,7 +1311,7 @@ impl Builder {
         let Some(header) = header else {
             return;
         };
-        for import in header.imports().collect::<Vec<_>>() {
+        for import in header.imports() {
             self.declare_import(scope, file, &import);
         }
         if let Some(params) = header.params() {
@@ -1795,7 +1811,7 @@ impl Builder {
                 self.declare_subprogram(scope, file, &node, ScopeKind::Task, SymbolKind::Task);
             }
             Item::Generate(region) => {
-                for item in region.items().collect::<Vec<_>>() {
+                for item in region.items() {
                     self.declare_generate_item(scope, file, &item);
                 }
             }
@@ -1805,7 +1821,7 @@ impl Builder {
             Item::Export(node) => self.scopes[scope].exports.push(node),
             Item::Modport(modport) => {
                 if let Some(element) = self.element_of(scope) {
-                    for item in modport.items().collect::<Vec<_>>() {
+                    for item in modport.items() {
                         if let Some(owner) = item.name().and_then(|name| {
                             self.declare(
                                 scope,
@@ -1886,6 +1902,9 @@ impl Builder {
                 form: BindForm::Unread,
                 placed: Vec::new(),
             }),
+            Item::Module(_) | Item::Interface(_) => {
+                self.declare_nested_element(scope, file, item.syntax().clone());
+            }
             Item::Assign(_)
             | Item::Defparam(_)
             | Item::Timeunit(_)
@@ -1895,6 +1914,41 @@ impl Builder {
             | Item::ExternHeader(_)
             | Item::Error(_) => {}
         }
+    }
+
+    /// A module or an interface declared in a body (IEEE 1800 §23.4, §25.3;
+    /// §A.1.4, §A.1.6). Its name is one of the names of that body and not
+    /// of the definitions name space (§3.13 a, e), so two bodies each
+    /// declare their own. Its own body is a scope inside the one that
+    /// declares it: a name declared there is visible in it unless a local
+    /// name hides it (§23.4).
+    fn declare_nested_element(&mut self, scope: ScopeId, file: FileId, node: SyntaxNode) {
+        let (kind, name) = match node.kind() {
+            INTERFACE_DECL => {
+                let interface = ast::InterfaceDecl::from_syntax(node.clone());
+                (ElementKind::Interface, interface.name().map(str::to_owned))
+            }
+            _ => {
+                let module = ast::ModuleDecl::from_syntax(node.clone());
+                let kind = if module.keyword() == Some("macromodule") {
+                    ElementKind::Macromodule
+                } else {
+                    ElementKind::Module
+                };
+                (kind, module.name().map(str::to_owned))
+            }
+        };
+        let Some(name) = name else {
+            return;
+        };
+        self.new_element(kind, &name, scope, node, file);
+    }
+
+    /// Whether a module, an interface or a program is declared in the body
+    /// of another and so is no definition of the compilation unit.
+    pub(super) fn is_nested(&self, element: ElementId) -> bool {
+        self.elements[element].kind.is_instantiated()
+            && self.scopes[self.elements[element].scope].parent != Some(self.unit)
     }
 
     /// A clocking block has its own scope for assertion item declarations
@@ -3019,7 +3073,7 @@ impl Builder {
             self.declare_params(scope, file, &params, false);
         }
         let name = class.name().unwrap_or_default();
-        for item in class.items().collect::<Vec<_>>() {
+        for item in class.items() {
             if interface {
                 self.check_interface_class_item(file, name, &item);
             }
@@ -3405,11 +3459,7 @@ impl Builder {
                 self.generate_block(scope, file, &block, &mut BTreeMap::new());
             }
             GenerateKind::If(_) | GenerateKind::Case(_) | GenerateKind::For(_) => {
-                if let Some(node) = item
-                    .syntax()
-                    .children()
-                    .find(|child| child.kind() != ATTRIBUTE)
-                {
+                if let Some(node) = item.syntax().child_after_attributes() {
                     self.declare_generate(scope, file, &node);
                 }
             }

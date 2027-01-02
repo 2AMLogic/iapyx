@@ -671,8 +671,10 @@ names no variable is an error at the operand wherever the statement stands
 (`concat_target_operands`, which the pass over a body that does not run
 calls too), and so is one that selects what is no part of its variable or
 is of a type that is not integral, which the declared types tell without
-reading an index (`Evaluator::check_concat_operand`), in either language. A streaming concatenation there (§11.4.14.3) is not
-read and is reported as unsupported.
+reading an index (`Evaluator::check_concat_operand`), in either language.
+A streaming concatenation there (§11.4.14.3) is not read and is reported as
+unsupported, and so is an assignment pattern after its type among the
+operands (§10.9).
 A `foreach` gives each loop variable, in nested loops, the indices of one
 dimension of an array the function names, from the left bound of its range
 to its right bound (§12.7.3): the unpacked dimensions first, then the packed

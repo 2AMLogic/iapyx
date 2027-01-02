@@ -876,7 +876,10 @@ fn evaluate_value(
         // with no type would be reported as standing where nothing gives it
         // one.
         ResolvedType::Error => {
-            if Evaluator::reaches_tagged(node) || Evaluator::reaches_assignment_pattern(node) {
+            if Evaluator::reaches_tagged(node)
+                || Evaluator::reaches_assignment_pattern(node)
+                || Evaluator::has_array_concatenation(node)
+            {
                 cx.expression(node, Some(&DataType::Error));
             } else {
                 cx.expression_in_width(node, None);

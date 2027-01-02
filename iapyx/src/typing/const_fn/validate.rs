@@ -14,6 +14,7 @@ use crate::typing::declaration::{declares_enum, enum_member_names, name_range};
 use crate::typing::diagnostics::Diagnostics;
 use crate::typing::evaluator::SkippedReads;
 use crate::typing::methods::{dotted_method_name, writing_method, ArrayMethod, EnumMethod};
+use crate::typing::pattern_target::PatternTarget;
 use crate::typing::reductions::{children_in_scope, iterator_expression, IteratorClause};
 use crate::typing::scope::{identifier_key, Binding, ConstantName, FunctionScope, Resolver};
 
@@ -938,7 +939,7 @@ fn walk_on(
                     // Each variable a concatenation names is assigned, and
                     // an operand that names none is an error wherever the
                     // statement stands (IEEE 1364-2005 Annex A.8.5). A
-                    // stream among them is reported where it would run,
+                    // stream or a pattern among them is reported where it would run,
                     // and the variables beside it are checked here.
                     match concat_target_operands(&concat) {
                         Ok(operands) => {
@@ -964,6 +965,13 @@ fn walk_on(
                         replication.text_range(),
                         NO_VARIABLE.into(),
                     )));
+                } else if let Some(pattern) = PatternTarget::of_lvalue(&node) {
+                    // Each member of a pattern is a target too (IEEE
+                    // 1800-2017 §10.9, A.8.5).
+                    for path in pattern.paths() {
+                        let checked = check_path(&path, Access::Write, &locals, scope, at_site);
+                        errors.record(checked);
+                    }
                 }
             }
             _ => {}

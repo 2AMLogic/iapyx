@@ -8,7 +8,7 @@ use iapyx_value::width::expression_sign;
 use iapyx_value::{Bit, Sign, Vec4};
 
 use crate::design::TimeUnit;
-use crate::typing::constructs::{MISPLACED_NEW, UNTYPED_TAGGED};
+use crate::typing::constructs::MISPLACED_NEW;
 use crate::typing::data_type::{
     ArrayDimension, ArrayType, DataType, ElementType, PackedArrayType, Range, StructType,
     VectorType,
@@ -17,7 +17,7 @@ use crate::typing::declaration::TYPE_AS_VALUE;
 use crate::typing::diagnostics::Diagnostics;
 use crate::typing::evaluator::{
     checked_width, ArrayTarget, Context, Evaluated, Evaluator, LookupSite, OperandState,
-    PatternOrigin, SharedRead, Unwrapped, ValueProbe, SELF,
+    SharedRead, Unwrapped, ValueProbe, SELF,
 };
 use crate::typing::literal;
 use crate::typing::methods::{
@@ -453,6 +453,18 @@ pub(super) fn value_selections(
     })
 }
 
+/// Whether `step`, a select or a name after a value of type `ty`, names a
+/// method of it: a name after a string, an enum value or an array does, as
+/// `e.next` (IEEE 1800-2017 §6.16, §6.19.5, §7.5.3, §7.10.2), and one after
+/// a struct is its member.
+pub(super) fn names_method(ty: &DataType, step: &SyntaxNode) -> bool {
+    step.kind() == SyntaxKind::PATH_NAME
+        && matches!(
+            ty,
+            DataType::String | DataType::Enum(_) | DataType::Array(_)
+        )
+}
+
 /// The `$` of a select `[ $ ]`, when its expression is that token alone:
 /// the index of the last element a queue holds (IEEE 1800-2017 §7.10.1).
 pub(super) fn last_index(expr: &SyntaxNode) -> Option<TextRange> {
@@ -502,6 +514,9 @@ pub(super) fn part_select_operator(select: &SyntaxNode) -> Option<SyntaxKind> {
         .map(|token| token.kind())
         .find(|kind| matches!(kind, SyntaxKind::PLUS_COLON | SyntaxKind::DASH_COLON))
 }
+
+/// How the error at the evaluator's depth limit starts.
+const TOO_DEEP: &str = "the expression nests deeper than";
 
 /// What reports a `$` that counted from a length the queue no longer has.
 pub(super) const COUNT_CHANGED: &str = "a `$` as an operand in an index of a queue whose length \
@@ -734,6 +749,12 @@ impl Evaluator<'_> {
         result
     }
 
+    /// Whether `message` is the one [`Self::depth_error`] reports, which
+    /// says nothing about the expression itself.
+    pub(crate) fn is_depth_error(message: &str) -> bool {
+        message.starts_with(TOO_DEEP)
+    }
+
     pub(super) fn depth_error(&mut self, range: TextRange) -> Evaluated {
         self.diags.evaluation_limited = true;
         if self.spendings.depth_reported.replace(true) {
@@ -741,10 +762,7 @@ impl Evaluator<'_> {
         }
         self.error(
             range,
-            format!(
-                "the expression nests deeper than {} levels",
-                self.options.max_depth
-            ),
+            format!("{TOO_DEEP} {} levels", self.options.max_depth),
         )
     }
 
@@ -821,6 +839,8 @@ impl Evaluator<'_> {
         value
     }
 
+    // Every level of an operator chain keeps this frame until its operands
+    // return. Keep temporaries specific to one expression kind in its helper.
     fn eval_node(
         &mut self,
         node: &SyntaxNode,
@@ -828,41 +848,19 @@ impl Evaluator<'_> {
         want: bool,
         array: Option<ArrayTarget<'_>>,
     ) -> Evaluated {
-        if let Some(target) = array {
-            if Self::array_braces(node) {
-                return self.unpacked_concatenation(node, target, want);
-            }
-        }
         let kind = ast::expr_kind(node.clone());
         match &kind {
             Some(ExprKind::Number(number)) => self.number(number, ctx, want),
-            // `$unit::P` (§3.12.1) and a resolved hierarchical path such
-            // as `$root.top.a` start with a system identifier but name data.
-            Some(ExprKind::Path(path))
-                if path.is_system()
-                    && path.name() != Some("$unit")
-                    && !self
-                        .hierarchical
-                        .iter()
-                        .any(|(node, _)| node == path.syntax()) =>
-            {
-                self.system_function(path, None, want)
-            }
             Some(ExprKind::Path(path)) => self.path(path, ctx, want),
             Some(ExprKind::Unary(unary)) => self.unary(unary, ctx, want),
             Some(ExprKind::Binary(binary)) => self.binary(binary, ctx, want),
             Some(ExprKind::Conditional(conditional)) => {
                 self.conditional(conditional, ctx, want, array)
             }
-            Some(ExprKind::Concat(concat)) => self.concat(concat.syntax(), ctx, want),
-            Some(ExprKind::Replication(replication)) => self.replication(replication, ctx, want),
-            Some(ExprKind::Call(call)) => match call
-                .callee()
-                .and_then(|callee| self.resolved_type(callee.syntax(), want))
-            {
-                Some(ty) => self.leaf(ty, None, ctx),
-                None => self.call(call, want),
-            },
+            Some(braces @ (ExprKind::Concat(_) | ExprKind::Replication(_))) => {
+                self.braces(braces.syntax(), ctx, want, array)
+            }
+            Some(ExprKind::Call(call)) => self.call_in_expression(call, ctx, want),
             Some(ExprKind::Member(member)) => self.member_of_value(member, ctx, want, false),
             Some(ExprKind::Select(select)) => self.select_of_value(select, ctx, want),
             Some(ExprKind::Paren(paren)) => match paren.inner() {
@@ -874,26 +872,9 @@ impl Evaluator<'_> {
             }
             Some(ExprKind::Cast(cast)) => self.cast(cast, want),
             Some(ExprKind::TypedPattern(typed)) => self.typed_pattern(typed, want),
-            // The type of a tagged union expression shall be known from its
-            // context (IEEE 1800-2017 §11.9). One that reaches here with
-            // none stands where nothing gives it: the design breaks the
-            // rule, which is an error and no gap of this crate.
-            Some(ExprKind::Tagged(tagged)) => match self.tagged_type(tagged.syntax()) {
-                Some(target) => {
-                    let evaluated =
-                        self.tagged_value(tagged, Some(&target), want, PatternOrigin::Expression);
-                    self.leaf(evaluated.ty, evaluated.value, ctx)
-                }
-                None => self.error(tagged.syntax().text_range(), UNTYPED_TAGGED),
-            },
+            Some(ExprKind::Tagged(tagged)) => self.tagged_in_expression(tagged, ctx, want),
             Some(ExprKind::Pattern(pattern)) => self.pattern_in_expression(pattern, ctx, want),
-            Some(ExprKind::Type(reference)) if self.in_type_reference => Evaluated {
-                is_type: true,
-                ..Evaluated::new(self.type_reference(reference.syntax()), None)
-            },
-            Some(ExprKind::Type(reference)) => {
-                self.error(reference.syntax().text_range(), TYPE_AS_VALUE)
-            }
+            Some(ExprKind::Type(reference)) => self.type_in_expression(reference.syntax()),
             Some(ExprKind::Inside(inside)) => self.inside(inside, want),
             Some(ExprKind::Streaming(streaming)) => self.streaming(streaming, want),
             Some(ExprKind::Macro(macro_item)) => self.unsupported(
@@ -922,6 +903,13 @@ impl Evaluator<'_> {
             ),
             None => self.unsupported(node.text_range(), "this expression"),
         }
+    }
+
+    fn type_in_expression(&mut self, node: &SyntaxNode) -> Evaluated {
+        if !self.in_type_reference {
+            return self.error(node.text_range(), TYPE_AS_VALUE);
+        }
+        Evaluated::from_type(self.type_reference(node))
     }
 
     /// An evaluated expression that may only be a value: a type used as one
@@ -1341,7 +1329,36 @@ impl Evaluator<'_> {
         )
     }
 
-    /// The type elaboration resolved for a hierarchical name. An optional
+    fn call_in_expression(&mut self, call: &ast::Call, ctx: Context, want: bool) -> Evaluated {
+        let Some(ty) = call
+            .callee()
+            .and_then(|callee| self.resolved_type(callee.syntax(), want))
+        else {
+            return self.call(call, want);
+        };
+        if !want {
+            self.check_resolved_inputs(call);
+        }
+        self.leaf(ty, None, ctx)
+    }
+
+    /// Elaboration resolved the callee in its instance. Check each
+    /// supplied input in the caller's scope, as for a local function
+    /// (IEEE 1800 §13.5.1). Binding handles the other directions.
+    fn check_resolved_inputs(&mut self, call: &ast::Call) {
+        for argument in Self::arguments(call) {
+            let node = argument.syntax();
+            let Some(target) = self.resolved_type(node, false) else {
+                continue;
+            };
+            let source = self.argument_typed(&argument, &target, false);
+            if source.incompatible_assignment(&target, false) {
+                self.cannot_take(node.text_range(), node.text(), &source.ty, &target);
+            }
+        }
+    }
+
+    /// The type elaboration resolved for a path or input. An optional
     /// constant fold can fall back to that type when it needs a runtime value.
     fn resolved_type(&mut self, path: &SyntaxNode, want: bool) -> Option<DataType> {
         let (_, ty) = self.hierarchical.iter().find(|(node, _)| node == path)?;
@@ -1361,6 +1378,17 @@ impl Evaluator<'_> {
     /// A path: a name with its scope, its member selects and its bit, part
     /// and index selects.
     fn path(&mut self, path: &ast::PathExpr, ctx: Context, want: bool) -> Evaluated {
+        // `$unit::P` (§3.12.1) and a resolved hierarchical path such
+        // as `$root.top.a` start with a system identifier but name data.
+        if path.is_system()
+            && path.name() != Some("$unit")
+            && !self
+                .hierarchical
+                .iter()
+                .any(|(node, _)| node == path.syntax())
+        {
+            return self.system_function(path, None, want);
+        }
         self.read_path(path, ctx, want, None)
     }
 
@@ -1383,7 +1411,10 @@ impl Evaluator<'_> {
         // A pop written without its parentheses writes its queue before the
         // path that names it is read (IEEE 1800-2017 Annex A.8.2, §7.10.2).
         if let Some(popped) = self.bare_array_write(path, want) {
-            return self.leaf(popped.ty, popped.value, ctx);
+            return Evaluated {
+                method_result: true,
+                ..self.leaf(popped.ty, popped.value, ctx)
+            };
         }
         self.resolve_path(path, ctx, want, None, saved, false)
     }
@@ -1538,6 +1569,7 @@ impl Evaluator<'_> {
         let previous = self.lookup_site.and_then(|site| {
             site.replace(Some(LookupSite {
                 path: node.clone(),
+                type_reference: self.in_type_reference && !want,
                 diagnosed: false,
             }))
         });
@@ -1621,10 +1653,7 @@ impl Evaluator<'_> {
                 } else {
                     ty
                 };
-                return Evaluated {
-                    is_type: true,
-                    ..Evaluated::new(ty, None)
-                };
+                return Evaluated::from_type(ty);
             }
             Binding::Type(ty) => {
                 let [member] = &names[bound_names..] else {
@@ -1680,6 +1709,7 @@ impl Evaluator<'_> {
         // bracket. An unpacked element or a slice with dimensions can be
         // selected again (IEEE 1364-2005 §5.2.1, Annex A.8.4; IEEE 1800-2017 §11.5.1).
         let mut bit = false;
+        let mut method_result = false;
         // A call in a selector or a subsequent method argument can change
         // the frame. Keep the resolved selectors to read its current value.
         let mut holder = scope_key
@@ -1717,6 +1747,7 @@ impl Evaluator<'_> {
                         );
                     }
                     holder = None;
+                    method_result = true;
                     ty = index.ty;
                     value = index.value;
                     continue;
@@ -1726,6 +1757,7 @@ impl Evaluator<'_> {
                 return self.repeated_bit_select(&child);
             }
             let packed = ty.is_integral();
+            method_result |= names_method(&ty, &child);
             // A constant of the scope: its `$` is constant too.
             let constant = !is_type_binding
                 && scope_key.is_some_and(|key| {
@@ -1755,6 +1787,7 @@ impl Evaluator<'_> {
         }
         let mut result = self.leaf(ty, value, ctx);
         result.bit_selected = bit;
+        result.method_result = method_result;
         result
     }
 
@@ -1912,14 +1945,7 @@ impl Evaluator<'_> {
         write_at: Option<TextRange>,
         constant: bool,
     ) -> Evaluated {
-        // A name after a string, an enum value or an array is a method of
-        // it, as `e.next` is (IEEE 1800-2017 §6.16, §6.19.5, §7.5.3, §7.10.2).
-        if select.kind() == SyntaxKind::PATH_NAME
-            && matches!(
-                ty,
-                DataType::String | DataType::Enum(_) | DataType::Array(_)
-            )
-        {
+        if names_method(ty, select) {
             if let Some(at) = write_at {
                 return self.error(at, "the assignment target shall be a variable");
             }
@@ -2021,11 +2047,11 @@ impl Evaluator<'_> {
         }
     }
 
-    /// Whether `node` stands in the branch of an `if` that a constant
+    /// Whether `range` stands in the branch of an `if` that a constant
     /// condition of a process leaves, which cannot run.
-    fn in_untaken_branch(&self, node: &SyntaxNode) -> bool {
+    fn in_untaken_branch(&self, range: TextRange) -> bool {
         self.untaken
-            .is_some_and(|branch| branch.contains_range(node.text_range()))
+            .is_some_and(|branch| branch.contains_range(range))
     }
 
     /// What a select of a value of type `ty` takes. `Err` carries the error
@@ -2206,7 +2232,7 @@ impl Evaluator<'_> {
                     // `docs/elaboration-coverage/disagreements/1071-reversed-select-untaken-branch.md`
                     // records.
                     let reversed = reversed_part_select(ty, msb, lsb)
-                        .filter(|_| !self.in_untaken_branch(select));
+                        .filter(|_| !self.in_untaken_branch(select.text_range()));
                     if let Some(message) = reversed {
                         return Err(self.error(select.text_range(), message));
                     }
@@ -2420,9 +2446,13 @@ impl Evaluator<'_> {
         } else {
             let left = self.fixed_slice_bound(left)?;
             let selected = Range::new(left, right);
+            // As for a packed part-select, keep the written bounds in a
+            // branch that cannot run. The slice still gives its type to
+            // the surrounding expression (§7.4.6).
             if left != right
                 && declared.left != declared.right
                 && selected.is_ascending() != declared.is_ascending()
+                && !self.in_untaken_branch(range)
             {
                 return Err(self.error(range, "the slice reverses the declared array direction"));
             }
@@ -2593,7 +2623,10 @@ impl Evaluator<'_> {
     }
 
     /// Read a declaration-time value with the diagnostics kept apart.
-    fn probe<T>(&mut self, read: impl FnOnce(&mut Evaluator<'_>) -> T) -> (T, Diagnostics) {
+    pub(super) fn probe<T>(
+        &mut self,
+        read: impl FnOnce(&mut Evaluator<'_>) -> T,
+    ) -> (T, Diagnostics) {
         let mut diagnostics = Diagnostics::new();
         let mut probe = self.in_constant_scope();
         probe.value_probe = Some(ValueProbe::DeclarationConstant);

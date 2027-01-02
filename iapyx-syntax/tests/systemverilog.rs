@@ -14,6 +14,7 @@ use iapyx_syntax::{
     SyntaxKind::{self, *},
     SyntaxNode,
 };
+use std::time::Instant;
 
 fn kinds(source: &str, language: Language) -> Vec<SyntaxKind> {
     lex_in(source, language)
@@ -3556,6 +3557,365 @@ fn typed_assignment_pattern_suffixes_wrap_the_pattern() {
     );
 }
 
+/// The assignments whose target is an assignment pattern: the kind of the
+/// assignment, the type before the apostrophe, the members in the order
+/// written, and the right-hand side.
+fn pattern_targets(
+    parsed: &iapyx_syntax::Parse,
+) -> Vec<(SyntaxKind, Option<String>, Vec<String>, String)> {
+    parsed
+        .syntax()
+        .descendants()
+        .filter(|node| {
+            matches!(
+                node.kind(),
+                NET_ASSIGN | BLOCKING_ASSIGN | NONBLOCKING_ASSIGN
+            )
+        })
+        .filter_map(|assign| {
+            let lvalue = assign.child_node(LVALUE)?;
+            // The whole target is one child of the left-hand side.
+            let mut targets = lvalue.children();
+            let target = targets.next()?;
+            assert!(targets.next().is_none(), "{}", lvalue.text());
+            let (ty, pattern) = match target.kind() {
+                ASSIGN_PATTERN => (None, ast::AssignPattern::from_syntax(target)),
+                TYPED_ASSIGN_PATTERN => {
+                    let typed = ast::TypedAssignPattern::from_syntax(target);
+                    (
+                        Some(typed.data_type().unwrap().text().to_owned()),
+                        typed.pattern().unwrap(),
+                    )
+                }
+                _ => return None,
+            };
+            let members = pattern
+                .items()
+                .map(|item| item.value().unwrap().text().to_owned())
+                .collect();
+            let value = assign
+                .children()
+                .filter(|child| child.kind() != LVALUE)
+                .last()
+                .unwrap();
+            Some((assign.kind(), ty, members, value.text().to_owned()))
+        })
+        .collect()
+}
+
+/// An assignment pattern, bare or after its type, is a `variable_lvalue`
+/// and a `net_lvalue` (IEEE 1800-2017 Annex A.8.5 and A.6.7.1
+/// `assignment_pattern_variable_lvalue` and `assignment_pattern_net_lvalue`,
+/// §10.9): the target of a blocking, a nonblocking and a continuous
+/// assignment is one node, with its members in the order written.
+#[test]
+fn an_assignment_pattern_is_the_target_of_an_assignment() {
+    let parsed = ok(concat!(
+        "module m;\n",
+        "  typedef int a_t[2];\n",
+        "  typedef logic [31:0] n_t [2];\n",
+        "  int a, b;\n",
+        "  int c[2] = '{3, 4};\n",
+        "  wire [31:0] x, y;\n",
+        "  wire [31:0] z[2];\n",
+        "  assign n_t'{x, y} = z;\n",
+        "  assign '{y, x} = z, '{x, y} = z;\n",
+        "  initial begin\n",
+        "    '{a, b} = c;\n",
+        "    a_t'{b, a} = c;\n",
+        "    '{a, b} <= c;\n",
+        "    a_t'{b, a} <= #1 c;\n",
+        "    a_t'{a, b} = '{3, 4};\n",
+        "    lbl: '{a, c[0]} = c;\n",
+        "  end\n",
+        "  initial '{b, a} = c;\n",
+        "  function automatic int f();\n",
+        "    int p, q;\n",
+        "    int r[2] = '{3, 4};\n",
+        "    a_t'{p, q} = r;\n",
+        "    '{q, p} = r;\n",
+        "    return 10*p+q;\n",
+        "  endfunction\n",
+        "endmodule\n",
+    ));
+    let target = |kind, ty: Option<&str>, members: &[&str], value: &str| {
+        (
+            kind,
+            ty.map(str::to_owned),
+            members
+                .iter()
+                .map(|member| (*member).to_owned())
+                .collect::<Vec<_>>(),
+            value.to_owned(),
+        )
+    };
+    assert_eq!(
+        pattern_targets(&parsed),
+        [
+            target(NET_ASSIGN, Some("n_t"), &["x", "y"], "z"),
+            target(NET_ASSIGN, None, &["y", "x"], "z"),
+            target(NET_ASSIGN, None, &["x", "y"], "z"),
+            target(BLOCKING_ASSIGN, None, &["a", "b"], "c"),
+            target(BLOCKING_ASSIGN, Some("a_t"), &["b", "a"], "c"),
+            target(NONBLOCKING_ASSIGN, None, &["a", "b"], "c"),
+            target(NONBLOCKING_ASSIGN, Some("a_t"), &["b", "a"], "c"),
+            target(BLOCKING_ASSIGN, Some("a_t"), &["a", "b"], "'{3, 4}"),
+            target(BLOCKING_ASSIGN, None, &["a", "c[0]"], "c"),
+            target(BLOCKING_ASSIGN, None, &["b", "a"], "c"),
+            target(BLOCKING_ASSIGN, Some("a_t"), &["p", "q"], "r"),
+            target(BLOCKING_ASSIGN, None, &["q", "p"], "r"),
+        ]
+    );
+    // Neither the braces alone nor the type alone is read as something
+    // else: no concatenation, and no task named as the type is.
+    for kind in [CONCAT, TASK_ENABLE, CALL, ERROR] {
+        assert!(parsed.syntax().descendant(kind).is_none(), "{kind:?}");
+    }
+}
+
+/// Each type an assignment pattern expression takes (A.6.7.1
+/// `assignment_pattern_expression_type`) opens a pattern target too, as the
+/// first statement of a block, after another statement and in the clauses
+/// of a `for` header. A pattern written as a member is a target of its own
+/// (A.8.5).
+#[test]
+fn a_pattern_target_takes_each_type_and_stands_where_a_target_does() {
+    for prefix in [
+        "row_t",
+        "pkg::row_t",
+        "$unit::row_t",
+        "C#(int)::row_t",
+        "byte",
+        "shortint",
+        "int",
+        "longint",
+        "integer",
+        "time",
+        "type(c)",
+    ] {
+        // The first statement must get past declaration lookahead. Later
+        // statements must keep their type through statement recovery.
+        for (before, end) in [
+            ("initial begin", "end"),
+            ("initial begin a = 1;", "end"),
+            ("initial fork a = 1;", "join"),
+            ("task t(); a = 1;", "endtask"),
+            ("function void f(); a = 1;", "endfunction"),
+        ] {
+            let source = format!("module m; {before} {prefix}'{{a, b}} = c; {end} endmodule");
+            let parsed = ok(&source);
+            let [(kind, ty, members, value)] = &pattern_targets(&parsed)[..] else {
+                panic!("{source}");
+            };
+            assert_eq!(*kind, BLOCKING_ASSIGN, "{source}");
+            assert_eq!(ty.as_deref(), Some(prefix), "{source}");
+            assert_eq!(members, &["a", "b"], "{source}");
+            assert_eq!(value, "c", "{source}");
+            assert!(parsed.syntax().descendant(BLOCK_ITEM).is_none(), "{source}");
+        }
+        // The first clause of a `for` header stays an assignment: a type
+        // there opens a declaration only before a name (A.6.8).
+        let source = format!(
+            "module m; initial for ({prefix}'{{a, b}} = c; a < 3; {prefix}'{{b, a}} = d) ; endmodule"
+        );
+        let parsed = ok(&source);
+        let targets = pattern_targets(&parsed);
+        let [(_, _, first, init), (_, _, second, step)] = &targets[..] else {
+            panic!("{source}");
+        };
+        for (kind, ty, ..) in &targets {
+            assert_eq!(*kind, BLOCKING_ASSIGN, "{source}");
+            assert_eq!(ty.as_deref(), Some(prefix), "{source}");
+        }
+        assert_eq!(
+            (first, init.as_str()),
+            (&vec!["a".to_owned(), "b".to_owned()], "c")
+        );
+        assert_eq!(
+            (second, step.as_str()),
+            (&vec!["b".to_owned(), "a".to_owned()], "d")
+        );
+        assert!(parsed.syntax().descendant(VAR_DECL).is_none(), "{source}");
+
+        // The same lookahead runs after a comma in an assignment list.
+        let source =
+            format!("module m; initial for (i = 0, {prefix}'{{a, b}} = c; i < 3; i++) ; endmodule");
+        let parsed = ok(&source);
+        assert_eq!(pattern_targets(&parsed), targets[..1], "{source}");
+        assert!(parsed.syntax().descendant(VAR_DECL).is_none(), "{source}");
+    }
+    // A declaration in that clause is still one, a pattern as its value too.
+    for declaration in ["int i = 0", "row_t r = '{1, 2}"] {
+        let source = format!("module m; initial for ({declaration}; a < 3; a++) ; endmodule");
+        let parsed = ok(&source);
+        assert!(pattern_targets(&parsed).is_empty(), "{source}");
+        assert!(parsed.syntax().descendant(VAR_DECL).is_some(), "{source}");
+    }
+    let parsed = ok(concat!(
+        "module m;\n",
+        "  initial begin\n",
+        "    for ('{a, b} = c; a < 3; a_t'{a, b} = c, '{b, a} = c) ;\n",
+        "    '{a, '{b, d}} = s;\n",
+        "    force '{a, b} = c;\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    assert_eq!(pattern_targets(&parsed).len(), 4);
+    let nested = parsed
+        .syntax()
+        .descendants()
+        .filter(|node| node.kind() == ASSIGN_PATTERN)
+        .map(|node| node.text().to_owned())
+        .collect::<Vec<_>>();
+    assert!(nested.contains(&"'{a, '{b, d}}".to_owned()), "{nested:?}");
+    assert!(nested.contains(&"'{b, d}".to_owned()), "{nested:?}");
+    let forced = node(&parsed, PROCD_ASSIGN);
+    let forced = forced.child_node(LVALUE).unwrap();
+    assert!(forced.child_node(ASSIGN_PATTERN).is_some());
+}
+
+/// The targets and the values the pattern target stands beside are read as
+/// before: a braced list is a concatenation, a streaming concatenation is
+/// one, a type before `'(` is a cast, and a pattern on the right is a value.
+#[test]
+fn a_pattern_target_leaves_concatenations_casts_and_pattern_values_alone() {
+    let parsed = ok(concat!(
+        "module m;\n",
+        "  initial begin\n",
+        "    {a, b} = 64'd5;\n",
+        "    {>>{a, b}} = c;\n",
+        "    d = int'(a);\n",
+        "    c = '{a, b};\n",
+        "    c = a_t'{a, b};\n",
+        "    d = type(q)'{4, 5}.size();\n",
+        "  end\n",
+        "  assign {x, y} = z;\n",
+        "endmodule\n",
+    ));
+    assert!(pattern_targets(&parsed).is_empty());
+    let targets = parsed
+        .syntax()
+        .descendants()
+        .filter(|node| node.kind() == LVALUE)
+        .map(|lvalue| lvalue.children().next().unwrap().kind())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        targets,
+        [
+            CONCAT,
+            STREAM_CONCAT,
+            PATH_EXPR,
+            PATH_EXPR,
+            PATH_EXPR,
+            PATH_EXPR,
+            CONCAT
+        ]
+    );
+    assert_eq!(node(&parsed, CAST_EXPR).text(), "int'(a)");
+    let values = parsed
+        .syntax()
+        .descendants()
+        .filter(|node| node.kind() == TYPED_ASSIGN_PATTERN)
+        .count();
+    assert_eq!(values, 2);
+}
+
+/// IEEE 1364-2005 has no assignment pattern, so none is a target there
+/// (Annex A.8.5 of that standard). In IEEE 1800 a `defparam` and a genvar
+/// name an identifier alone (A.4.1.3, A.4.2), a `new[...]` is the value of
+/// a `nonrange_variable_lvalue` alone (A.6.2), which a pattern is not, and
+/// a select or a member of a pattern is no target.
+#[test]
+fn a_pattern_target_is_refused_where_the_grammar_has_none() {
+    for body in [
+        "initial '{a, b} = c;",
+        "initial a_t'{a, b} = c;",
+        "initial '{a, b} <= c;",
+        "initial a_t'{a, b} <= c;",
+        "assign '{x, y} = z;",
+        "assign n_t'{x, y} = z;",
+    ] {
+        let source = format!("module m; {body} endmodule");
+        ok(&source);
+        let verilog = parse(&source);
+        assert!(!verilog.is_ok(), "{source}");
+        assert_eq!(verilog.syntax().text(), source);
+        assert!(
+            verilog.syntax().descendant(ASSIGN_PATTERN).is_none(),
+            "{source}"
+        );
+    }
+    for (body, at, message) in [
+        ("defparam '{a, b} = 1;", "'", "expected a name"),
+        (
+            "for (genvar i = 0; i < 2; '{i} = i + 1) begin end",
+            "'",
+            "expected a name",
+        ),
+        (
+            "initial '{a, b} = new[3];",
+            "new[3]",
+            "whole right-hand side",
+        ),
+        (
+            "initial a_t'{a, b} = new[3];",
+            "new[3]",
+            "whole right-hand side",
+        ),
+        // The pattern is the whole target (A.8.5): nothing selects from it.
+        ("initial a_t'{a, b}[0] = c;", "[", "expected an assignment"),
+        ("initial a_t'{a, b}.x = c;", ".", "expected an assignment"),
+        ("initial '{a, b}[0] = c;", "[", "expected an assignment"),
+    ] {
+        let source = format!("module m; {body} endmodule");
+        let parsed = round_trip(&source);
+        let first = parsed
+            .diagnostics()
+            .first()
+            .unwrap_or_else(|| panic!("{source}"));
+        assert!(
+            first.message.contains(message),
+            "{source}: {}",
+            first.message
+        );
+        assert_eq!(parsed.syntax().text_at(first.range), at, "{source}");
+    }
+}
+
+/// An assignment pattern is a statement as the target of a write alone: it
+/// is no subroutine call (IEEE 1800-2017 A.6.2, A.6.9). The statement after
+/// it is read on its own.
+#[test]
+fn a_pattern_without_an_assignment_is_no_statement() {
+    for pattern in [
+        "'{a, b}",
+        "pair_t'{a, b}",
+        "int'{a, b}",
+        "type(c)'{a, b}",
+        "'{'{a, b}, c}",
+    ] {
+        let source = format!("module m; initial begin {pattern}; a = b; end endmodule");
+        let parsed = round_trip(&source);
+        let [error] = parsed.diagnostics() else {
+            panic!("{source}: {:?}", parsed.diagnostics());
+        };
+        assert!(
+            error.message.contains("expected an assignment"),
+            "{source}: {}",
+            error.message
+        );
+        assert_eq!(parsed.syntax().text_at(error.range), ";", "{source}");
+        assert!(
+            parsed.syntax().descendant(TASK_ENABLE).is_none(),
+            "{source}"
+        );
+        assert!(
+            parsed.syntax().descendant(BLOCKING_ASSIGN).is_some(),
+            "{source}"
+        );
+    }
+}
+
 #[test]
 fn assignment_patterns_use_one_key_form_in_every_context() {
     for (declaration, entry) in [
@@ -4483,7 +4843,7 @@ fn closes_with(node: &SyntaxNode, keyword: SyntaxKind) -> bool {
 fn a_list_element_that_reads_nothing_is_reported_once_with_or_without_white_space() {
     // Each pair differs only in the white space before the offending
     // token, which the element's node emits before it reads anything.
-    let cases: [(&str, &str, &str, &str); 8] = [
+    let cases: [(&str, &str, &str, &str); 9] = [
         (
             "interface i;\n  modport m ( 5 );\nendinterface\n",
             "interface i;\n  modport m (5 );\nendinterface\n",
@@ -4496,11 +4856,20 @@ fn a_list_element_that_reads_nothing_is_reported_once_with_or_without_white_spac
             "endtask",
             "expected a case item, found `endtask`",
         ),
+        // An interface is an item of a module (§A.1.4), so this one is
+        // read, and reported for its missing closer where the module ends.
         (
             "module m;\n  interface x;\nendmodule\n",
             "module m;interface x;\nendmodule\n",
-            "interface",
-            "expected a module item, found `interface`",
+            "endmodule",
+            "expected `endinterface`, found `endmodule`",
+        ),
+        // The keyword of a description no body holds, without a name.
+        (
+            "module m;\n  primitive ;\nendmodule\n",
+            "module m;primitive;\nendmodule\n",
+            "primitive",
+            "expected a module item, found `primitive`",
         ),
         (
             "package p;\n  interface x;\nendpackage\n",
@@ -7502,6 +7871,68 @@ fn an_omitted_end_label_is_not_the_declared_name() {
     assert_eq!(groups, [None, Some("g2".to_owned())]);
 }
 
+/// The label after a closing keyword is one identifier (A.1.2, A.1.5,
+/// A.2.6, A.2.7, A.2.10, A.2.11, A.4.2, A.5.1). A scoped name is reported
+/// at its `::` and a keyword where the name belongs. An escaped identifier
+/// spells either as a name. Only a constructor ends in `: new` (A.1.9).
+#[test]
+fn a_closing_label_is_one_identifier() {
+    for (opening, closing) in [
+        ("module NAME;", "endmodule"),
+        ("interface NAME;", "endinterface"),
+        ("program NAME;", "endprogram"),
+        ("package NAME;", "endpackage"),
+        ("class NAME;", "endclass"),
+        ("checker NAME;", "endchecker"),
+        (
+            "primitive NAME(output o, input i); table 0 : 1; 1 : 0; endtable",
+            "endprimitive",
+        ),
+        ("config NAME; design m;", "endconfig"),
+        ("module m; function void NAME();", "endfunction"),
+        ("module m; task NAME();", "endtask"),
+        ("module m; if (1) begin : NAME", "end"),
+        ("module m; sequence NAME; 1;", "endsequence"),
+        ("module m; property NAME; 1;", "endproperty"),
+        ("module m; covergroup NAME;", "endgroup"),
+        (
+            "module m(input c); clocking NAME @(posedge c);",
+            "endclocking",
+        ),
+    ] {
+        let tail = if opening.starts_with("module m") {
+            "endmodule\n"
+        } else {
+            ""
+        };
+        let source = |name: &str, label: &str| {
+            let opening = opening.replace("NAME", name);
+            format!("{opening}\n{closing} : {label}\n{tail}")
+        };
+        for name in ["a", "\\new ", "\\a::b "] {
+            ok(&source(name, name));
+        }
+
+        let scoped = source("a", "a::b");
+        let parsed = parse_systemverilog(&scoped);
+        let at = format!("m.sv:2:{}: error: expected a ", closing.len() + 5);
+        let rendered = parsed.render("m.sv");
+        assert!(rendered.starts_with(&at), "{scoped}{rendered}");
+        assert!(rendered.contains("found `::`"), "{scoped}{rendered}");
+        assert_eq!(parsed.syntax().text(), scoped);
+
+        if closing != "endfunction" {
+            let keyword = source("\\new ", "new");
+            let parsed = parse_systemverilog(&keyword);
+            let at = format!("m.sv:2:{}: error: expected a name\n", closing.len() + 4);
+            assert_eq!(parsed.render("m.sv"), at, "{keyword}");
+            assert_eq!(parsed.syntax().text(), keyword);
+        }
+    }
+    ok("class c; function new(); endfunction : new endclass");
+    ok("class c; extern function new(); endclass function c::new(); endfunction : new");
+}
+
 #[test]
 fn deeply_nested_sequence_prefixes_are_reported_not_a_crash() {
     let delays = "##1 ".repeat(5000);
@@ -9251,6 +9682,259 @@ fn a_nested_program_parses_after_other_items_and_after_another_program() {
     }
 }
 
+/// The declarations of a body, by kind and name, and the other items by
+/// kind alone.
+fn nested_in(body: &SyntaxNode) -> Vec<(SyntaxKind, Option<String>)> {
+    body.child_nodes(MODULE_ITEM)
+        .map(Item::from_node)
+        .map(|item| match &item {
+            Item::Module(module) => (MODULE_DECL, module.name().map(str::to_string)),
+            Item::Interface(interface) => (INTERFACE_DECL, interface.name().map(str::to_string)),
+            item => (item.kind(), None),
+        })
+        .collect()
+}
+
+#[test]
+fn a_module_and_an_interface_are_declared_inside_a_module() {
+    // §A.1.4 `non_port_module_item` holds a `module_declaration` and an
+    // `interface_declaration` (§23.4, §25.3). Each is read through its own
+    // closing keyword: the item after it is an item of the module around
+    // it, and the module after that one is a description of its own.
+    for (keyword, declaration, kind) in [
+        (
+            "module",
+            "module inner;\n    initial $display(\"inner\");\n  endmodule",
+            MODULE_DECL,
+        ),
+        (
+            "macromodule",
+            "macromodule inner;\n    wire w;\n  endmodule : inner",
+            MODULE_DECL,
+        ),
+        (
+            "module",
+            "module automatic inner #(parameter N = 1)(input wire a);\n  endmodule",
+            MODULE_DECL,
+        ),
+        (
+            "interface",
+            "interface inner; endinterface",
+            INTERFACE_DECL,
+        ),
+        (
+            "interface",
+            "interface inner(input logic clk);\n    logic v;\n    modport m(input v);\n  endinterface : inner",
+            INTERFACE_DECL,
+        ),
+    ] {
+        let top = format!("module top;\n  {declaration}\n  wire after_inner;\nendmodule");
+        let source = format!("{top}\nmodule following; endmodule\n");
+        let parsed = ok(&source);
+        let descriptions: Vec<_> = ast::SourceFile::from_syntax(parsed.syntax())
+            .descriptions()
+            .collect();
+        let [Description::Module(outer), Description::Module(following)] = descriptions.as_slice()
+        else {
+            panic!("{source}\nunexpected descriptions: {descriptions:?}");
+        };
+        assert_eq!(outer.name(), Some("top"));
+        assert_eq!(outer.syntax().text(), top);
+        assert_eq!(following.syntax().text(), "module following; endmodule");
+        assert_eq!(
+            nested_in(outer.syntax()),
+            [(kind, Some("inner".to_string())), (NET_DECL, None)],
+            "{source}"
+        );
+        let items: Vec<Item> = outer.items().collect();
+        assert_eq!(items[0].syntax().text(), declaration);
+        assert_eq!(items[0].kind(), kind);
+        assert_eq!(items[0].syntax().first_token_text(), Some(keyword));
+        assert_eq!(items[1].syntax().text(), "wire after_inner;");
+    }
+}
+
+#[test]
+fn nested_declarations_stand_beside_programs_and_external_headers() {
+    // Every design element a module holds (§A.1.4), in one body, each
+    // with the attribute instances of its item, and modules in modules.
+    let source = concat!(
+        "module top;\n",
+        "  extern module e(input a);\n",
+        "  program p; initial $display(\"p\"); endprogram\n",
+        "  (* keep *) module inner;\n",
+        "    module innermost; endmodule\n",
+        "    interface bus; endinterface\n",
+        "    wire in_inner;\n",
+        "  endmodule\n",
+        "  (* keep *) interface bus;\n",
+        "    interface leaf; endinterface\n",
+        "    program q; endprogram\n",
+        "    extern interface x;\n",
+        "  endinterface\n",
+        "  inner i();\n",
+        "  bus b();\n",
+        "endmodule\n",
+    );
+    let parsed = ok(source);
+    let top = parsed.syntax().children().next().unwrap();
+    let items: Vec<Item> = top.child_nodes(MODULE_ITEM).map(Item::from_node).collect();
+    let kinds: Vec<_> = items.iter().map(Item::kind).collect();
+    assert_eq!(
+        kinds,
+        [
+            MODULE_DECL,
+            ERROR,
+            MODULE_DECL,
+            INTERFACE_DECL,
+            INSTANTIATION,
+            INSTANTIATION
+        ]
+    );
+    assert!(matches!(items[0], Item::ExternHeader(_)));
+    // A program in a module has no item of its own in the typed view yet.
+    assert!(items[1].syntax().child_node(PROGRAM_DECL).is_some());
+    let Item::Module(inner) = &items[2] else {
+        panic!("not a module: {:?}", items[2]);
+    };
+    assert_eq!(
+        nested_in(inner.syntax()),
+        [
+            (MODULE_DECL, Some("innermost".to_string())),
+            (INTERFACE_DECL, Some("bus".to_string())),
+            (NET_DECL, None)
+        ]
+    );
+    let Item::Interface(bus) = &items[3] else {
+        panic!("not an interface: {:?}", items[3]);
+    };
+    assert_eq!(
+        nested_in(bus.syntax())[0],
+        (INTERFACE_DECL, Some("leaf".to_string()))
+    );
+    assert!(matches!(bus.items().nth(2), Some(Item::ExternHeader(_))));
+    // The attribute instances are those of the item, as for any other.
+    for item in [2, 3] {
+        let node = top.child_nodes(MODULE_ITEM).nth(item).unwrap();
+        assert_eq!(node.child_node(ATTRIBUTE).unwrap().text(), "(* keep *)");
+    }
+}
+
+#[test]
+fn a_declaration_nests_only_where_the_grammar_holds_it() {
+    // An interface holds interfaces and no module (§A.1.6
+    // `non_port_interface_item`), a program and a package hold neither
+    // (§A.1.7, §A.1.11), and no generate construct holds a description
+    // (§A.4.2). `interface class` is a class (§A.1.2).
+    ok("interface i; interface inner; endinterface logic v; endinterface");
+    ok("module m; interface class ic; endclass endmodule");
+    for (source, message) in [
+        (
+            "interface i; module inner; endmodule endinterface",
+            "expected `endinterface`, found `module`",
+        ),
+        (
+            "program p; module inner; endmodule endprogram",
+            "expected `endprogram`, found `module`",
+        ),
+        (
+            "program p; interface inner; endinterface endprogram",
+            "expected `endprogram`, found `interface`",
+        ),
+        (
+            "package p; module inner; endmodule endpackage",
+            "expected `endpackage`, found `module`",
+        ),
+        (
+            "module m; generate module inner; endmodule endgenerate endmodule",
+            "expected `endgenerate`, found `module`",
+        ),
+        (
+            "module m; if (1) begin : g interface inner; endinterface end endmodule",
+            "expected `end`, found `interface`",
+        ),
+    ] {
+        let parsed = parse_systemverilog(source);
+        assert_eq!(parsed.syntax().text(), source);
+        assert_eq!(
+            parsed.diagnostics()[0].message,
+            message,
+            "{source}\n{}",
+            parsed.render("test.sv")
+        );
+    }
+    // IEEE 1364-2005 nests no module (§A.1.4).
+    let source = "module top; module inner; endmodule endmodule";
+    assert!(parse_systemverilog(source).is_ok());
+    let verilog = parse(source);
+    assert_eq!(
+        verilog.diagnostics()[0].message,
+        "expected a module item, found `module`"
+    );
+}
+
+#[test]
+fn a_nested_declaration_without_its_closer_ends_where_the_body_around_it_does() {
+    // The declaration lacks its own closing keyword, so it is reported
+    // where the keyword of the body around it stands, which still closes
+    // that body: one diagnostic, and the description after it is whole.
+    for (source, at, message) in [
+        (
+            "module m;\n  interface x;\n  wire w;\nendmodule\nmodule n; endmodule\n",
+            "endmodule",
+            "expected `endinterface`, found `endmodule`",
+        ),
+        (
+            "interface i;\n  interface x;\nendinterface\nmodule n; endmodule\n",
+            "module n",
+            "expected `endinterface`, found `module`",
+        ),
+        (
+            "module m;\n  module a;\n    interface x;\n  endmodule\nendmodule\nmodule n; endmodule\n",
+            "endmodule",
+            "expected `endinterface`, found `endmodule`",
+        ),
+    ] {
+        let parsed = parse_systemverilog(source);
+        assert_eq!(parsed.syntax().text(), source);
+        assert_eq!(
+            parsed.render("test.sv").lines().count(),
+            1,
+            "{source}\n{}",
+            parsed.render("test.sv")
+        );
+        assert_eq!(parsed.diagnostics()[0].message, message, "{source}");
+        let span = parsed
+            .line_index()
+            .span(source, parsed.diagnostics()[0].range.start);
+        assert_eq!(
+            (span.line, span.column),
+            position(source, at),
+            "{source}"
+        );
+        let last = parsed.syntax().children().last().unwrap();
+        assert_eq!(last.text(), "module n; endmodule", "{source}");
+    }
+}
+
+#[test]
+fn deeply_nested_modules_are_reported_not_a_crash() {
+    // Modules nest without a bound in the grammar (§A.1.4). The depth is
+    // counted as it is for statements, and the module after the deep one
+    // is read.
+    for (open, close) in [
+        ("module m; ", "endmodule "),
+        ("interface i; ", "endinterface "),
+    ] {
+        let source = format!(
+            "module top; {}wire w; {}endmodule\nmodule last; endmodule\n",
+            open.repeat(600),
+            close.repeat(600)
+        );
+        assert_nesting_reported(parse_systemverilog, source);
+    }
+}
+
 #[test]
 fn checkers_are_read_at_the_compilation_unit_and_in_a_module() {
     // §A.1.5 `checker_declaration`: a description at the compilation-unit
@@ -10556,6 +11240,33 @@ fn a_bracket_with_clause_belongs_to_the_stream_expression() {
 }
 
 #[test]
+fn commas_separate_declaration_items_and_for_initializer_declarations() {
+    let parsed = ok("module t; int a, b = 1; wire x, y[0:1]; endmodule");
+    let items: Vec<_> = parsed
+        .syntax()
+        .descendants()
+        .filter_map(ast::DeclItem::cast)
+        .collect();
+    let names: Vec<_> = items.iter().map(|item| item.name().unwrap()).collect();
+    assert_eq!(names, ["a", "b", "x", "y"]);
+    assert_eq!(items[1].value().unwrap().text(), "1");
+    assert_eq!(items[3].dimensions().next().unwrap().text(), "[0:1]");
+
+    for (init, expected) in [("int i = 0, j = 1", 1), ("int i = 0, bit j = 1", 2)] {
+        let parsed = ok(&format!(
+            "module t; initial for ({init}; i < 2; i++) ; endmodule"
+        ));
+        let spec = node(&parsed, FOR_SPEC);
+        assert_eq!(spec.child_nodes(VAR_DECL).count(), expected, "{init}");
+        let items: Vec<_> = spec.descendants().filter_map(ast::DeclItem::cast).collect();
+        assert_eq!(
+            items.iter().map(AstNode::text).collect::<Vec<_>>(),
+            ["i = 0", "j = 1"]
+        );
+    }
+}
+
+#[test]
 fn for_step_calls_are_confined_to_procedural_systemverilog_steps() {
     let parsed = ok(r#"module top;
         initial for (;; f, $random, p::f(1, 2), $unit::f(), (obj).m(), get().m(), a[i].m()) ;
@@ -10596,6 +11307,817 @@ fn for_step_calls_are_confined_to_procedural_systemverilog_steps() {
         let source = format!("module top; integer i; {statement} endmodule");
         let parsed = lang.parse(&source);
         assert!(!parsed.is_ok(), "{statement}");
+    }
+}
+
+/// A `for` step takes a method call on a typed assignment pattern (IEEE
+/// 1800-2017 A.6.8, A.8.2) and a write to one (A.8.5). The pattern alone is
+/// neither, and a member or a select of one is no variable.
+#[test]
+fn a_for_step_tells_a_call_on_a_typed_pattern_from_a_write_to_one() {
+    for (step, kind) in [
+        ("type(q)'{4, 5}.size()", MEMBER_EXPR),
+        ("row_t'{4, 5}.sum()", MEMBER_EXPR),
+        ("row_t'{4, 5}.sum", MEMBER_EXPR),
+        ("row_t'{4, 5}.sum() with (item)", MEMBER_EXPR),
+        ("row_t'{a, b}[0].m()", MEMBER_EXPR),
+        ("pkg::row_t'{4, 5}.sum()", MEMBER_EXPR),
+        ("$unit::row_t'{4, 5}.sum()", MEMBER_EXPR),
+        ("C#(int)::row_t'{4, 5}.sum()", MEMBER_EXPR),
+        ("row_t'{a, b} = c", BLOCKING_ASSIGN),
+        ("$unit::row_t'{a, b} = c", BLOCKING_ASSIGN),
+        ("type(c)'{a, b} = c", BLOCKING_ASSIGN),
+        ("'{a, b} = c", BLOCKING_ASSIGN),
+    ] {
+        for (steps, kinds) in [
+            (step.to_owned(), vec![kind]),
+            (
+                format!("a++, {step}, f()"),
+                vec![BLOCKING_ASSIGN, kind, CALL],
+            ),
+        ] {
+            let source = format!("module m; initial for (; a < 3; {steps}) ; endmodule");
+            let parsed = ok(&source);
+            let found: Vec<_> = node(&parsed, FOR_SPEC)
+                .children()
+                .skip(1)
+                .map(|child| child.kind())
+                .collect();
+            assert_eq!(found, kinds, "{source}");
+        }
+    }
+    for (step, at) in [
+        ("row_t'{a, b}", "row_t"),
+        ("'{a, b}", ")"),
+        ("row_t'{a, b}[0]", "row_t"),
+        ("row_t'{a, b}[0] = 1", "row_t"),
+        ("row_t'{a, b}.x = 1", "row_t"),
+        ("row_t'{a, b}.x[0] = 1", "row_t"),
+        ("row_t'{a, b}.sum() = 1", "row_t"),
+        ("'{a, b}.size()", "."),
+    ] {
+        let source = format!("module m; initial for (; a < 3; {step}) ; endmodule");
+        let parsed = round_trip(&source);
+        let first = parsed
+            .diagnostics()
+            .first()
+            .unwrap_or_else(|| panic!("{source}"));
+        assert_eq!(parsed.syntax().text_at(first.range), at, "{source}");
+    }
+}
+
+/// A name a `for` header declares, with its initializer.
+type HeaderName = (String, Option<String>);
+
+/// A declaration of a `for` header: the text before its first name, which
+/// is its `var` and its type, and its names.
+type HeaderDeclaration = (String, Vec<HeaderName>);
+
+/// The declarations of the first clause of a `for` header, in order: the
+/// text of each before its first name, which is its `var` and its type, and
+/// each name with its initializer. A declaration is a child of the header,
+/// so one read inside another, or inside an error node, is not listed.
+fn header_declarations(spec: &SyntaxNode) -> Vec<HeaderDeclaration> {
+    spec.child_nodes(VAR_DECL)
+        .map(|node| {
+            let text = node.text();
+            let first = node.child_node(DECL_ITEM).unwrap();
+            let offset = first.text_range().as_usize().0 - node.text_range().as_usize().0;
+            let decl = ast::VarDecl::cast(node.clone()).unwrap();
+            let names = decl
+                .names()
+                .iter()
+                .map(|item| {
+                    (
+                        item.name().unwrap().to_owned(),
+                        item.value().map(|value| value.text().to_owned()),
+                    )
+                })
+                .collect();
+            (text[..offset].trim_end().to_owned(), names)
+        })
+        .collect()
+}
+
+/// A name with its initializer, as [`header_declarations`] gives it.
+fn initialized(name: &str, value: &str) -> HeaderName {
+    (name.to_owned(), Some(value.to_owned()))
+}
+
+/// The header of a `for` holds several declarations, each with a type of
+/// its own (IEEE 1800-2017 §12.7.1, Annex A.6.8 `for_initialization`,
+/// `for_variable_declaration`). After a comma, a data type of A.2.2.1 with
+/// the declared name after it starts the next declaration, with `var` or
+/// without it, and a name alone goes on with the declaration before it. A
+/// type that is a name was read as the next variable of the declaration
+/// before it, and the declared name after it was a syntax error (#1510).
+#[test]
+fn a_for_header_declares_with_a_type_of_its_own_after_a_comma() {
+    let parsed = ok(concat!(
+        "module t;\n",
+        "  typedef int row_t[2];\n",
+        "  typedef byte b_t;\n",
+        "  initial begin\n",
+        "    for (int i = 0, b_t k = 2; i < 2; i++) $display(\"%0d %0d\", i, k);\n",
+        "    for (int i = 0, row_t r = '{1, 2}; i < 1; i++) $display(\"%0d %0d\", r[0], r[1]);\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    let headers: Vec<_> = parsed
+        .syntax()
+        .descendants()
+        .filter(|node| node.kind() == FOR_SPEC)
+        .map(|spec| header_declarations(&spec))
+        .collect();
+    assert_eq!(
+        headers,
+        [
+            [
+                ("int".to_owned(), vec![initialized("i", "0")]),
+                ("b_t".to_owned(), vec![initialized("k", "2")]),
+            ],
+            // The comma of the pattern stays in the initializer.
+            [
+                ("int".to_owned(), vec![initialized("i", "0")]),
+                ("row_t".to_owned(), vec![initialized("r", "'{1, 2}")]),
+            ],
+        ]
+    );
+
+    // Each form of a data type, after a comma and as the first declaration,
+    // keeps its whole type, its name and its initializer. The last four
+    // were read before: `var` or a type that is one keyword opened the
+    // next declaration, and a name its first.
+    for (declaration, ty, value) in [
+        ("b_t k = 2", "b_t", "2"),
+        ("row_t k = '{1, 2}", "row_t", "'{1, 2}"),
+        ("pkg::t k = 2", "pkg::t", "2"),
+        ("C#(int)::t k = 2", "C#(int)::t", "2"),
+        ("pkg::C#(int, 4)::t k = 2", "pkg::C#(int, 4)::t", "2"),
+        ("$unit::b_t k = 2", "$unit::b_t", "2"),
+        ("type(seed) k = 2", "type(seed)", "2"),
+        ("b_t [3:0] k = 2", "b_t [3:0]", "2"),
+        ("\\b_t k = 2", "\\b_t", "2"),
+        (
+            "struct packed { bit a, b; } k = '{1, 0}",
+            "struct packed { bit a, b; }",
+            "'{1, 0}",
+        ),
+        (
+            "union packed { bit a; bit b; } k = 1",
+            "union packed { bit a; bit b; }",
+            "1",
+        ),
+        ("enum { A, B } k = B", "enum { A, B }", "B"),
+        ("virtual bus k = null", "virtual bus", "null"),
+        ("var b_t k = 2", "var b_t", "2"),
+        ("var type(seed) k = 2", "var type(seed)", "2"),
+        ("bit c = 1", "bit", "1"),
+        ("logic signed [3:0] k = 2", "logic signed [3:0]", "2"),
+    ] {
+        let name = declaration[ty.len()..].split_whitespace().next().unwrap();
+        let this = (ty.to_owned(), vec![initialized(name, value)]);
+        let int = ("int".to_owned(), vec![initialized("i", "0")]);
+
+        let source =
+            format!("module m; initial for (int i = 0, {declaration}; i < 2; i++) ; endmodule");
+        let parsed = ok(&source);
+        let spec = node(&parsed, FOR_SPEC);
+        assert_eq!(
+            header_declarations(&spec),
+            [int.clone(), this.clone()],
+            "{source}"
+        );
+        // The comma between two declarations stands between their nodes,
+        // and the comma inside a type or an initializer inside its own.
+        let between: Vec<_> = spec
+            .children_with_tokens()
+            .take_while(|element| element.kind() != SEMI)
+            .filter(|element| !element.kind().is_trivia())
+            .map(|element| element.kind())
+            .collect();
+        assert_eq!(between, [VAR_DECL, COMMA, VAR_DECL], "{source}");
+
+        let source =
+            format!("module m; initial for ({declaration}, int i = 0; i < 2; i++) ; endmodule");
+        let parsed = ok(&source);
+        assert_eq!(
+            header_declarations(&node(&parsed, FOR_SPEC)),
+            [this, int],
+            "{source}"
+        );
+    }
+}
+
+/// A name after a comma goes on with the declaration before it, and a type
+/// with its name starts the next: `int i = 0, j = 1, b_t k = 2, m = 3, bit
+/// c = 1` is three declarations of two, two and one variables (IEEE
+/// 1800-2017 Annex A.6.8 `for_variable_declaration`).
+#[test]
+fn a_for_header_groups_its_variables_by_the_type_before_them() {
+    let parsed = ok(concat!(
+        "module m;\n",
+        "  initial for (int i = 0, j = 1, b_t k = 2, m = 3, bit c = 1; i < 1; i++) ;\n",
+        "endmodule\n",
+    ));
+    assert_eq!(
+        header_declarations(&node(&parsed, FOR_SPEC)),
+        [
+            (
+                "int".to_owned(),
+                vec![initialized("i", "0"), initialized("j", "1")]
+            ),
+            (
+                "b_t".to_owned(),
+                vec![initialized("k", "2"), initialized("m", "3")]
+            ),
+            ("bit".to_owned(), vec![initialized("c", "1")]),
+        ]
+    );
+
+    let parsed = ok("module m; initial for (var int i = 0, var b_t k = 2; i < 2; i++) ; endmodule");
+    assert_eq!(
+        header_declarations(&node(&parsed, FOR_SPEC)),
+        [
+            ("var int".to_owned(), vec![initialized("i", "0")]),
+            ("var b_t".to_owned(), vec![initialized("k", "2")]),
+        ]
+    );
+
+    // A header that assigns is as it was: each assignment a child of the
+    // header, and no declaration.
+    let parsed =
+        ok("module m; initial for (i = 0, j = 1, a[0] = 2, p::v = 3; i < 2; i++) ; endmodule");
+    let spec = node(&parsed, FOR_SPEC);
+    assert!(header_declarations(&spec).is_empty());
+    let assigned: Vec<_> = spec
+        .child_nodes(BLOCKING_ASSIGN)
+        .map(|assign| assign.text().to_owned())
+        .collect();
+    assert_eq!(assigned, ["i = 0", "j = 1", "a[0] = 2", "p::v = 3", "i++"]);
+}
+
+/// A variable of a `for` header is `variable_identifier = expression` (IEEE
+/// 1800-2017 §12.7.1, Annex A.6.8 `for_variable_declaration`). Each name
+/// without its initializer is one error, at the name, in the first
+/// declaration and in a later one, for the first name of a type and for one
+/// that goes on with it. The parser reports it wherever the loop stands,
+/// because only some loops are lowered. The names after it, their types and
+/// the rest of the header are read in their places.
+#[test]
+fn a_name_without_an_initializer_in_a_for_header_is_one_error() {
+    let missing = |name: &str| (name.to_owned(), None);
+    // The header, the text from each name reported, and the declarations.
+    for (header, at, declarations) in [
+        ("int i", vec!["i;"], vec![("int", vec![missing("i")])]),
+        (
+            "var b_t k",
+            vec!["k;"],
+            vec![("var b_t", vec![missing("k")])],
+        ),
+        (
+            "int i = 0, j",
+            vec!["j;"],
+            vec![("int", vec![initialized("i", "0"), missing("j")])],
+        ),
+        (
+            "int i = 0, b_t k",
+            vec!["k;"],
+            vec![
+                ("int", vec![initialized("i", "0")]),
+                ("b_t", vec![missing("k")]),
+            ],
+        ),
+        (
+            "int i = 0, b_t k = 2, m",
+            vec!["m;"],
+            vec![
+                ("int", vec![initialized("i", "0")]),
+                ("b_t", vec![initialized("k", "2"), missing("m")]),
+            ],
+        ),
+        (
+            "int i = 0, b_t k, m = 3",
+            vec!["k, m"],
+            vec![
+                ("int", vec![initialized("i", "0")]),
+                ("b_t", vec![missing("k"), initialized("m", "3")]),
+            ],
+        ),
+        // Each name has its own error.
+        (
+            "int i, b_t k, m = 3, n, var bit c",
+            vec!["i, b_t", "k, m", "n, var", "c;"],
+            vec![
+                ("int", vec![missing("i")]),
+                (
+                    "b_t",
+                    vec![missing("k"), initialized("m", "3"), missing("n")],
+                ),
+                ("var bit", vec![missing("c")]),
+            ],
+        ),
+    ] {
+        let source = format!("module top; initial for ({header}; i < 2; i++) j = k; endmodule");
+        let parsed = round_trip(&source);
+        let wanted: String = at
+            .iter()
+            .map(|at| {
+                format!(
+                    "test.sv:1:{}: error: a variable declared in a `for` header requires an \
+                     initializer (IEEE 1800 §12.7.1)\n",
+                    position(&source, at).1
+                )
+            })
+            .collect();
+        assert_eq!(parsed.render("test.sv"), wanted, "{source}");
+        let spec = node(&parsed, FOR_SPEC);
+        let declarations: Vec<_> = declarations
+            .into_iter()
+            .map(|(ty, names)| (ty.to_owned(), names))
+            .collect();
+        assert_eq!(header_declarations(&spec), declarations, "{source}");
+        let kinds: Vec<_> = spec.children().map(|child| child.kind()).collect();
+        assert_eq!(
+            kinds[kinds.len() - 2..],
+            [EXPR, BLOCKING_ASSIGN],
+            "{source}"
+        );
+        let r#for = ast::ForStmt::cast(node(&parsed, FOR_STMT)).unwrap();
+        assert_eq!(r#for.body().unwrap().text(), "j = k;", "{source}");
+    }
+
+    // One error for a name that is wrong in another way too, and one for a
+    // declaration that follows an assignment. What is wrong after the `,`
+    // or the `;` is an error of its own.
+    for (header, errors) in [
+        (
+            "int k[2], m; i < 2; i++",
+            vec![("[2]", "takes no dimension"), ("m;", "an initializer")],
+        ),
+        ("int k = ; i < 2; i++", vec![("; i <", "")]),
+        (
+            "i = 0, b_t k, m; i < 2; i++",
+            vec![("b_t", "a declaration cannot follow an assignment")],
+        ),
+        (
+            "int k; i < ; i++",
+            vec![("k;", "an initializer"), ("; i++", "")],
+        ),
+    ] {
+        let source = format!("module top; initial for ({header}) ; endmodule");
+        let parsed = round_trip(&source);
+        let rendered = parsed.render("test.sv");
+        let lines: Vec<_> = rendered.lines().collect();
+        assert_eq!(lines.len(), errors.len(), "{source}\n{rendered}");
+        for (line, (at, message)) in lines.iter().zip(errors) {
+            let place = format!("test.sv:1:{}: error: ", position(&source, at).1);
+            assert!(
+                line.starts_with(&place) && line.contains(message),
+                "{source}\n{rendered}"
+            );
+        }
+    }
+
+    // Where the grammar makes the initializer optional it still is.
+    ok(concat!(
+        "module m; b_t k, n = 1; int i;\n",
+        "  initial begin b_t k, n = 1; automatic int j, l = 2; for (; i < 2; i++) ; end\n",
+        "  function automatic int f(); b_t k, n; return k; endfunction\n",
+        "endmodule\n",
+    ));
+}
+
+/// The initialization of a `for` header either assigns or declares (IEEE
+/// 1800-2017 Annex A.6.8 `for_initialization`): a declaration after an
+/// assignment is one error where the declaration starts, and the rest of
+/// the header is read. The declaration is an error node, so that nothing
+/// reads it as a declaration of the loop.
+#[test]
+fn a_declaration_after_an_assignment_in_a_for_header_is_one_error() {
+    for declaration in [
+        "b_t k = 2",
+        "int k = 2",
+        "var int k = 2",
+        "pkg::t k = 2",
+        "type(i) k = 2",
+        "b_t k = 2, m = 3",
+        "b_t k = 2, bit c = 1",
+    ] {
+        let source =
+            format!("module m; initial for (i = 0, {declaration}; i < 2; i++) j = k; endmodule");
+        let parsed = round_trip(&source);
+        assert_eq!(
+            parsed.render("test.sv"),
+            format!(
+                "test.sv:1:{}: error: a declaration cannot follow an assignment in the \
+                 initialization of a `for` header (IEEE 1800 Annex A.6.8)\n",
+                position(&source, declaration).1
+            ),
+            "{source}"
+        );
+        let spec = node(&parsed, FOR_SPEC);
+        assert!(header_declarations(&spec).is_empty(), "{source}");
+        let kinds: Vec<_> = spec.children().map(|child| child.kind()).collect();
+        assert_eq!(kinds[0], BLOCKING_ASSIGN, "{source}");
+        assert_eq!(kinds[1], ERROR, "{source}");
+        assert_eq!(
+            spec.children()
+                .filter(|child| child.kind() == ERROR)
+                .map(|child| child.text().to_owned())
+                .collect::<Vec<_>>()
+                .join(", "),
+            declaration,
+            "{source}"
+        );
+        // The condition, the step and the body are read in their places.
+        assert_eq!(
+            kinds[kinds.len() - 2..],
+            [EXPR, BLOCKING_ASSIGN],
+            "{source}"
+        );
+        let r#for = ast::ForStmt::cast(node(&parsed, FOR_STMT)).unwrap();
+        assert_eq!(r#for.body().unwrap().text(), "j = k;", "{source}");
+    }
+}
+
+/// A variable of a `for` header is `variable_identifier = expression` (IEEE
+/// 1800-2017 Annex A.6.8 `for_variable_declaration`), with no dimension
+/// after the name, in the first declaration and in a later one, for the
+/// first name of a type and for one that goes on with it. Each name with
+/// dimensions is one error, at its first `[`. The variable, its initializer
+/// and the rest of the header are still read.
+#[test]
+fn a_dimension_after_a_name_in_a_for_header_is_one_error() {
+    // The `[` of each name reported, by the text from it, and the
+    // declarations read.
+    let int = |names: &[(&str, &str)]| {
+        let names: Vec<_> = names.iter().map(|(n, v)| initialized(n, v)).collect();
+        ("int".to_owned(), names)
+    };
+    let b_t = |names: &[(&str, &str)]| ("b_t".to_owned(), int(names).1);
+    for (header, at, declarations) in [
+        ("int k[2] = src", vec!["[2]"], vec![int(&[("k", "src")])]),
+        ("b_t k[2] = src", vec!["[2]"], vec![b_t(&[("k", "src")])]),
+        (
+            "int i = 0, b_t k[2] = src",
+            vec!["[2]"],
+            vec![int(&[("i", "0")]), b_t(&[("k", "src")])],
+        ),
+        (
+            "int i = 0, j [2] = '{1, 2}",
+            vec!["[2]"],
+            vec![int(&[("i", "0"), ("j", "'{1, 2}")])],
+        ),
+        (
+            "int i = 0, b_t k = 1, m[2] = src",
+            vec!["[2]"],
+            vec![int(&[("i", "0")]), b_t(&[("k", "1"), ("m", "src")])],
+        ),
+        (
+            "int i = 0, var b_t k[2] = src",
+            vec!["[2]"],
+            vec![
+                int(&[("i", "0")]),
+                ("var b_t".to_owned(), vec![initialized("k", "src")]),
+            ],
+        ),
+        // Several dimensions of one name are one error, and each name has
+        // its own.
+        (
+            "int j[2][a[0]:0] = x, b_t k[] = y, m = 3, n[$] = z",
+            vec!["[2][", "[] =", "[$]"],
+            vec![
+                int(&[("j", "x")]),
+                b_t(&[("k", "y"), ("m", "3"), ("n", "z")]),
+            ],
+        ),
+        // A dimension that is itself wrong is no second error.
+        (
+            "int j[2 = x, b_t k = 2",
+            vec!["[2 ="],
+            vec![int(&[("j", "x")]), b_t(&[("k", "2")])],
+        ),
+    ] {
+        let source = format!("module m; initial for ({header}; i < 2; i++) j = k; endmodule");
+        let parsed = round_trip(&source);
+        let wanted: String = at
+            .iter()
+            .map(|at| {
+                format!(
+                    "test.sv:1:{}: error: a variable declared in a `for` header takes no \
+                     dimension after its name (IEEE 1800 Annex A.6.8)\n",
+                    position(&source, at).1
+                )
+            })
+            .collect();
+        assert_eq!(parsed.render("test.sv"), wanted, "{source}");
+        let spec = node(&parsed, FOR_SPEC);
+        assert_eq!(header_declarations(&spec), declarations, "{source}");
+        let kinds: Vec<_> = spec.children().map(|child| child.kind()).collect();
+        assert_eq!(
+            kinds[kinds.len() - 2..],
+            [EXPR, BLOCKING_ASSIGN],
+            "{source}"
+        );
+        let r#for = ast::ForStmt::cast(node(&parsed, FOR_STMT)).unwrap();
+        assert_eq!(r#for.body().unwrap().text(), "j = k;", "{source}");
+    }
+
+    // After an assignment the declaration is the error, and its dimension no
+    // second one.
+    let source = "module m; initial for (i = 0, b_t k[2] = src; i < 2; i++) ; endmodule";
+    let parsed = round_trip(source);
+    assert_eq!(
+        parsed.render("test.sv"),
+        format!(
+            "test.sv:1:{}: error: a declaration cannot follow an assignment in the \
+             initialization of a `for` header (IEEE 1800 Annex A.6.8)\n",
+            position(source, "b_t").1
+        )
+    );
+
+    // Brackets that are not dimensions of a declared name: those of a type,
+    // in a typedef or after its name, and the selects of a target, nested
+    // and one after another. An ordinary declaration keeps its dimensions.
+    for source in [
+        "module m; typedef b_t row_t[2]; initial for (int i = 0, row_t k = src; i < 2; i++) ; endmodule",
+        "module m; initial for (int i = 0, b_t [a[0]:0][1:0] k = 2, m = 3; i < 2; i++) ; endmodule",
+        "module m; initial for (logic [3:0][1:0] k = 2; k < 2; k++) ; endmodule",
+        "module m; initial for (i = 0, a[b[0]][c[d[1]]] = 2, a[1] = 3; i < 2; i++) ; endmodule",
+        "module m; b_t k[2], n[a[0]:0][3]; int j[2] = '{1, 2}, l[]; endmodule",
+        "module m; initial begin b_t k[2], n[a[0]:0][3]; int j[2] = '{1, 2}, l[]; end endmodule",
+    ] {
+        ok(source);
+    }
+}
+
+/// A struct and a union have a member, an enum has a name and one after each
+/// comma (IEEE 1800-2017 Annex A.2.2.1). The keyword alone is a forward declaration, which only a
+/// `typedef` makes (§6.18, Annex A.2.1.3). Each malformed type is one error,
+/// in the header of a `for`, after a comma and first, and in an ordinary
+/// declaration, and what follows the type is read in its place.
+#[test]
+fn a_malformed_type_written_out_is_one_error() {
+    let member = "expected a member in the braces of a struct or a union";
+    let after_comma = "expected an enum name after `,`";
+    // The type, the text from the token reported in `<type> k = 2`, and the
+    // message.
+    for (ty, at, message) in [
+        ("struct", "k =", "expected `{`, found `k`"),
+        ("struct packed", "k =", "expected `{`, found `k`"),
+        ("union packed signed", "k =", "expected `{`, found `k`"),
+        ("enum", "k =", "expected `{`, found `k`"),
+        ("enum b_t", "k =", "expected `{`, found `k`"),
+        ("enum logic [1:0]", "k =", "expected `{`, found `k`"),
+        ("struct packed {}", "} k", member),
+        ("union {}", "} k", member),
+        ("enum {}", "} k", "expected a name in the braces of an enum"),
+        ("enum {A, B, C,}", "} k", after_comma),
+        ("enum bit [1:0] {A = 1,}", "} k", after_comma),
+        (
+            "union packed tagged {byte b;}",
+            "tagged",
+            "expected `{`, found `tagged`",
+        ),
+        (
+            "struct packed packed {byte b;}",
+            "packed {",
+            "expected `{`, found `packed`",
+        ),
+    ] {
+        for source in [
+            format!(
+                "module m; initial for (int i = 0, {ty} k = 2; i < 2; i++) ; wire w; endmodule"
+            ),
+            format!(
+                "module m; initial for ({ty} k = 2, int i = 0; i < 2; i++) ; wire w; endmodule"
+            ),
+            format!("module m; {ty} k = 2; wire w; endmodule"),
+            format!("module m; initial begin {ty} k = 2; n = 1; end endmodule"),
+        ] {
+            assert_eq!(
+                round_trip(&source).render("test.sv"),
+                format!("test.sv:1:{}: error: {message}\n", position(&source, at).1),
+                "{source}"
+            );
+        }
+    }
+    for (declaration, at, message) in [
+        ("typedef struct packed t;", "t;", "expected `{`, found `t`"),
+        ("typedef enum logic t;", "t;", "expected `{`, found `t`"),
+        ("typedef struct {} t;", "} t", member),
+        ("typedef enum {A,} t;", "} t", after_comma),
+    ] {
+        let source = format!("module m; {declaration} wire w; endmodule");
+        assert_eq!(
+            round_trip(&source).render("test.sv"),
+            format!("test.sv:1:{}: error: {message}\n", position(&source, at).1),
+            "{source}"
+        );
+    }
+
+    // The complete types, and the forward declarations of a `typedef`.
+    for ty in [
+        "struct {byte b;}",
+        "struct packed {byte b;}",
+        "struct packed signed {byte b, c; bit d;} [1:0]",
+        "union packed {byte b; bit [7:0] c;}",
+        "union tagged packed {byte b;}",
+        "enum {A}",
+        "enum {A, B = 2, C[2]}",
+        "enum b_t {A, B}",
+        "enum pkg::t {A, B}",
+        "enum b_t [1:0] {A, B}",
+        "enum logic [1:0] {A, B} [1:0]",
+        "type(n)",
+    ] {
+        ok(&format!(
+            "module m; typedef {ty} t; {ty} v; \
+             initial for (int i = 0, {ty} k = 2; i < 2; i++) ; endmodule"
+        ));
+    }
+    for keyword in ["struct", "union", "enum"] {
+        let parsed = ok(&format!(
+            "module m; typedef {keyword} t; initial begin typedef {keyword} \\u ; end endmodule"
+        ));
+        let forward: Vec<_> = parsed
+            .syntax()
+            .descendants()
+            .filter_map(iapyx_syntax::ast::TypedefDecl::cast)
+            .map(|decl| (decl.is_forward(), decl.basic_data_type()))
+            .collect();
+        assert_eq!(forward, [(true, Some(keyword)); 2]);
+    }
+}
+
+/// Telling a declaration from an assignment after a comma of a `for` header
+/// looks past the brackets of a select or of a dimension. Where nothing
+/// closes them, that costs no walk over the rest of the file for each token
+/// of it, nor one for each target, also where the brackets that close them
+/// all stand after the header: a header with open brackets takes about as
+/// long as one that closes them. With such walks the open ones took over a
+/// hundred times as long. Nor does looking past a scoped name start over at
+/// each of its parts.
+#[test]
+fn the_lookahead_in_a_for_header_takes_linear_time() {
+    let fastest = |source: &str| {
+        (0..3)
+            .map(|_| {
+                let start = Instant::now();
+                let parsed = parse_systemverilog(source);
+                let took = start.elapsed();
+                assert_eq!(parsed.syntax().text(), source);
+                took
+            })
+            .min()
+            .unwrap()
+    };
+    let wires: String = (0..8_000).map(|n| format!("wire w{n};\n")).collect();
+    let header = |init: &str, rest: &str| {
+        format!("module m; initial for ({init}; i < 2; i++) ;\n{rest}endmodule\n")
+    };
+    for (open, closed) in [
+        // One open bracket before a long file.
+        (
+            header("i = 0, a[0 = 1", &wires),
+            header("i = 0, a[0] = 1", &wires),
+        ),
+        (
+            header("int i = 0, b_t k[0 = 1", &wires),
+            header("int i = 0, b_t k[0] = 1", &wires),
+        ),
+        // Many of them in one list.
+        (
+            header(&format!("i = 0{}", ", a[0 = 1".repeat(8_000)), ""),
+            header(&format!("i = 0{}", ", a[0] = 1".repeat(8_000)), ""),
+        ),
+        // The same, each closed by a bracket at the end of the file.
+        (
+            header(
+                &format!("i = 0{}", ", a[0 = 1".repeat(8_000)),
+                &"]".repeat(8_000),
+            ),
+            header(
+                &format!("i = 0{}", ", a[0] = 1".repeat(8_000)),
+                &"]".repeat(8_000),
+            ),
+        ),
+        // A long scoped name, against as many names in a list.
+        (
+            header(&format!("i = 0, {}j = 1", "p::".repeat(8_000)), ""),
+            header(&format!("i = 0{}", ", j = 1".repeat(8_000)), ""),
+        ),
+    ] {
+        let (open_took, closed_took) = (fastest(&open), fastest(&closed));
+        assert!(
+            open_took < closed_took * 10,
+            "{}...: {open_took:?}, and {closed_took:?} for its control",
+            &open[..50]
+        );
+    }
+}
+
+/// What the header of a `for` read before a type of its own after a comma
+/// is as it was: an ordinary declaration takes one type, so a second type
+/// in its list is the error it was, where it was; and a header read as
+/// Verilog-2005 declares nothing (IEEE 1364-2005 Annex A.6.8).
+#[test]
+fn a_type_after_a_comma_starts_a_declaration_in_a_for_header_only() {
+    for (declaration, at, message) in [
+        ("int a, b_t k;", "k;", "expected `;`, found `k`"),
+        ("int a = 0, b_t k = 2;", "k =", "expected `;`, found `k`"),
+        ("int a, pkg::t k;", "::", "expected `;`, found `::`"),
+        ("int a, bit c;", ", bit", "expected `;`, found `,`"),
+        ("int a, var b_t k;", ", var", "expected `;`, found `,`"),
+    ] {
+        for source in [
+            format!("module m; {declaration} endmodule"),
+            format!("module m; initial begin {declaration} end endmodule"),
+        ] {
+            let parsed = round_trip(&source);
+            assert!(
+                parsed.render("test.sv").starts_with(&format!(
+                    "test.sv:1:{}: error: {message}\n",
+                    position(&source, at).1
+                )),
+                "{source}\n{}",
+                parsed.render("test.sv")
+            );
+        }
+    }
+    ok("module m; int a, b = 2, c [2]; initial begin int d = 0, e; end endmodule");
+
+    for header in [
+        "integer i = 0",
+        "integer i = 0, reg c = 1",
+        "i = 0, integer k = 2",
+        "reg [3:0] k = 0",
+        // `int` and `b_t` are names there, and no name follows a name.
+        "int i = 0, b_t k = 2",
+        "b_t k = 2",
+    ] {
+        let source =
+            format!("module m; integer i; initial for ({header}; i < 2; i = i + 1) ; endmodule");
+        let parsed = Language::Verilog2005.parse(&source);
+        assert!(!parsed.is_ok(), "{source}");
+        assert_eq!(parsed.syntax().text(), source.as_str());
+        assert!(
+            node(&parsed, FOR_SPEC).child_node(VAR_DECL).is_none(),
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn a_concatenation_can_be_an_assignment_target_but_cannot_stand_alone() {
+    use Language::{SystemVerilog, Verilog2005};
+
+    for (language, target, kind) in [
+        (Verilog2005, "{a, b}", CONCAT),
+        (SystemVerilog, "{a, b}", CONCAT),
+        (SystemVerilog, "{<<{a, b}}", STREAM_CONCAT),
+        (SystemVerilog, "{>>{a, b}}", STREAM_CONCAT),
+    ] {
+        let source = format!("module m; reg a, b; initial begin {target}; a = b; end endmodule");
+        let parsed = language.parse(&source);
+        assert_eq!(parsed.syntax().text(), source);
+        assert_eq!(
+            parsed.render("test.v"),
+            format!(
+                "test.v:1:{}: error: a concatenation cannot be a statement\n",
+                position(&source, "; a = b").1
+            ),
+            "{language:?} {source}"
+        );
+        assert!(parsed.syntax().descendant(TASK_ENABLE).is_none());
+        let statements: Vec<_> = node(&parsed, SEQ_BLOCK).child_nodes(STMT).collect();
+        assert_eq!(statements.len(), 2);
+        let error = statements[0].child_node(ERROR).unwrap();
+        assert_eq!(error.text(), format!("{target};"));
+        assert_eq!(error.child_node(kind).unwrap().text(), target);
+        assert_eq!(
+            statements[1].child_node(BLOCKING_ASSIGN).unwrap().text(),
+            "a = b;"
+        );
+
+        let source = format!(
+            "module m; reg a, b; reg [1:0] c; initial begin \
+             {target} = c; {target} <= c; ping; end endmodule"
+        );
+        let parsed = language.parse(&source);
+        assert!(
+            parsed.is_ok(),
+            "{language:?} {source}\n{}",
+            parsed.render("test.v")
+        );
+        for (operator, assignment) in [("=", BLOCKING_ASSIGN), ("<=", NONBLOCKING_ASSIGN)] {
+            let statement = node(&parsed, assignment);
+            assert_eq!(statement.text(), format!("{target} {operator} c;"));
+            let lvalue = statement.child_node(LVALUE).unwrap();
+            assert_eq!(lvalue.child_node(kind).unwrap().text(), target);
+        }
+        assert_eq!(node(&parsed, TASK_ENABLE).text(), "ping;");
     }
 }
 

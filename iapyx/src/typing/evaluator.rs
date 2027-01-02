@@ -163,7 +163,7 @@ pub(super) fn stream_at(expr: &SyntaxNode) -> Option<SyntaxNode> {
 /// §11.4.12). It decides whether an operator gives its result a two-state
 /// type and whether a concatenation of such operands reads `0` or `x`
 /// where a select leaves its vector (§11.5.1).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum OperandState {
     /// The element of the type: two-state for `bit`, `byte`, `shortint`,
     /// `int` and `longint`, four-state for the other integral types, and
@@ -182,6 +182,25 @@ pub(crate) enum OperandState {
     /// whose operands hold no bit, which a stream around it ignores alike
     /// (§11.4.14.1).
     Ignored,
+    /// A streaming concatenation with an operand whose size no type gives
+    /// and whose value was not read (§11.4.14), or that operand under a
+    /// `with` range (§11.4.14.4). The vector type of the stream lacks it, so
+    /// a cast or an enclosing stream takes what is known of the width here.
+    /// Also a conditional of unpacked values that was not read, where an arm
+    /// can hold more than the type of the conditional says (§11.4.11).
+    OpenStream(Box<StreamWidth>),
+}
+
+/// A stream before its operands are read (§11.4.14). Each part is an element
+/// and the most there can be of it, from none up. An element has a width of
+/// its own kind, so what a struct holds in a string or a queue adds to the
+/// stream only together with the fixed members of that struct.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct StreamWidth {
+    pub least: u128,
+    /// An unbounded count is represented by `u128::MAX`, enough to fill any
+    /// representable width.
+    pub parts: Vec<(StreamWidth, u128)>,
 }
 
 /// What an expression is: its self-determined type, and its value when it
@@ -195,6 +214,9 @@ pub(crate) struct Evaluated {
     pub is_type: bool,
     /// Whether the value was obtained by a final packed bit select.
     pub bit_selected: bool,
+    /// Whether a path names a method, as `q.size` does, or a part of what
+    /// one gives: a value that no variable holds, so nothing writes it.
+    pub method_result: bool,
     /// How the state of the type reads where the expression stands as an
     /// operand.
     pub state: OperandState,
@@ -207,7 +229,16 @@ impl Evaluated {
             value,
             is_type: false,
             bit_selected: false,
+            method_result: false,
             state: OperandState::Typed,
+        }
+    }
+
+    /// A named type or a type reference used as an operand.
+    pub(super) fn from_type(ty: DataType) -> Self {
+        Self {
+            is_type: true,
+            ..Self::new(ty, None)
         }
     }
 
@@ -225,6 +256,15 @@ impl Evaluated {
         self
     }
 
+    /// Records the width an unread value gives a stream, where the type does
+    /// not say it.
+    pub(super) fn streamed_as(mut self, width: Option<StreamWidth>) -> Self {
+        if let (None, Some(width)) = (&self.value, width) {
+            self.state = OperandState::OpenStream(Box::new(width));
+        }
+        self
+    }
+
     /// Whether the expression gives a two-state type to the result of the
     /// operator it stands in: by its state and its type, and by its value,
     /// since an unknown bit produced under an operator stays seen under the
@@ -232,7 +272,9 @@ impl Evaluated {
     pub(crate) fn operand_two_state(&self) -> bool {
         let known = self.value.as_ref().is_none_or(|value| !value.is_unknown());
         match self.state {
-            OperandState::Typed => self.ty.is_integral() && self.ty.is_two_state() && known,
+            OperandState::Typed | OperandState::OpenStream(_) => {
+                self.ty.is_integral() && self.ty.is_two_state() && known
+            }
             OperandState::Literal => known,
             OperandState::Computed(two_state) => two_state && known,
             OperandState::Ignored => true,
@@ -256,9 +298,10 @@ impl Evaluated {
         if target.incompatible_assignment_from(&self.ty) {
             return true;
         }
-        want && self.value.as_ref().is_some_and(|value| {
-            (target.is_aggregate() || value.is_aggregate()) && !value.fits(target)
-        })
+        want && self
+            .value
+            .as_ref()
+            .is_some_and(|value| value.misfits_aggregate(target))
     }
 
     pub(crate) fn error() -> Self {
@@ -293,6 +336,9 @@ pub(super) type SharedReads = Rc<RefCell<HashMap<SharedRead, Vec<(SyntaxNode, Ev
 /// that an unavailable binding already has a diagnostic.
 pub(crate) struct LookupSite {
     pub path: SyntaxNode,
+    /// The type operator asks for this path's type. A skipped operand
+    /// of a constant expression can also be typed without reading a value.
+    pub type_reference: bool,
     pub diagnosed: bool,
 }
 
@@ -666,13 +712,18 @@ impl PatternOrigin {
     }
 }
 
-/// An unpacked array target travels only through the assignment-like
-/// operands of an expression (§10.8). Its elements each have their own
-/// self-determined width (§10.10).
+/// The assignment context that reaches braces through an expression
+/// (§10.8, §10.10). Each item still has its own self-determined width.
 #[derive(Clone, Copy)]
-pub(super) struct ArrayTarget<'a> {
-    pub ty: &'a DataType,
-    pub origin: PatternOrigin,
+pub(super) enum ArrayTarget<'a> {
+    Known {
+        ty: &'a DataType,
+        origin: PatternOrigin,
+    },
+    /// A hierarchical target can still resolve to a vector or an array.
+    Pending,
+    /// The target type already failed. Neither set of rules can be assumed.
+    Failed,
 }
 
 /// An assignment pattern or allocation that takes its type from the target.
@@ -687,8 +738,8 @@ pub struct Evaluator<'a> {
     pub(crate) scope: &'a dyn Resolver,
     /// Fixed-size slice types supplied by the elaboration of this expression.
     pub(crate) fixed_slices: &'a [(SyntaxNode, DataType)],
-    /// The result types of hierarchical names and callees elaboration has
-    /// resolved, by the path of each. Read for a type alone, never a value.
+    /// Result types of resolved hierarchical paths and the corresponding
+    /// formal types of supplied inputs. Read for a type alone, never a value.
     pub(crate) hierarchical: &'a [(SyntaxNode, DataType)],
     /// A query that keeps types alongside diagnostics can still use the
     /// element type when a runtime index could not be typed (§7.4.6).
@@ -855,15 +906,32 @@ impl<'a> Evaluator<'a> {
     /// The self-determined type of `expr`: its bit length and signedness,
     /// or `real`, or `string` (IEEE 1364-2005 §5.4.1, Table 5-22; IEEE
     /// 1800-2017 §11.6.1, Table 11-21). The expression need not be constant.
-    /// [`DataType::Error`] when it reports a diagnostic.
+    /// [`DataType::Error`] when it reports a diagnostic, but for a legal cast
+    /// whose value iapyx does not give: the cast writes its type.
     pub fn type_of(&mut self, expr: &SyntaxNode) -> DataType {
+        self.type_with_array_target(expr, None).ty
+    }
+
+    /// A hierarchical target has yet to resolve. Check the operands now
+    /// and leave its empty braces to the assignment check after resolution.
+    pub(crate) fn type_before_target(&mut self, expr: &SyntaxNode) -> DataType {
+        self.type_with_array_target(expr, Some(ArrayTarget::Pending))
+            .ty
+    }
+
+    /// Keep the expression's other properties for checks on assignment targets.
+    pub(super) fn type_with_array_target(
+        &mut self,
+        expr: &SyntaxNode,
+        array: Option<ArrayTarget<'_>>,
+    ) -> Evaluated {
         let met = self.diags.undetermined_met();
-        let ty = self.query(|this| this.eval(expr, SELF, false).ty);
+        let typed = self.query(|this| this.eval_in(expr, SELF, false, array));
         if self.diags.undetermined_met() != met {
             self.check_parameter_reads(expr, None, false);
-            return DataType::Error;
+            return Self::poison();
         }
-        ty
+        typed
     }
 
     /// Whether a walk of this evaluator stopped at the depth limit.
@@ -974,9 +1042,11 @@ impl<'a> Evaluator<'a> {
         origin: PatternOrigin,
     ) -> Evaluated {
         let ctx = target.map_or(SELF, Context::of_target);
-        let array = target
-            .filter(|ty| ty.array().is_some())
-            .map(|ty| ArrayTarget { ty, origin });
+        let array = match target {
+            Some(ty @ DataType::Array(_)) => Some(ArrayTarget::Known { ty, origin }),
+            Some(DataType::Error) => Some(ArrayTarget::Failed),
+            _ => None,
+        };
         let mut evaluated =
             self.with_stream_source(expr, |this| this.eval_in(expr, ctx, want, array));
         let Some(target) = ctx.width else {
@@ -1050,17 +1120,36 @@ impl<'a> Evaluator<'a> {
     /// the target declares for them, and a `new` with a size at its top
     /// has its size and its value in parentheses typed.
     pub fn check_assignment(&mut self, expr: &SyntaxNode, target: &DataType) {
-        self.query(|this| this.type_assignment(expr, target));
+        self.checked_assignment_source(expr, target, false);
     }
 
-    fn type_assignment(&mut self, expr: &SyntaxNode, target: &DataType) {
-        if self.pattern_or_new(expr, Some(target), false).is_some() {
-            return;
+    /// Read the source in its assignment context, before the final conversion.
+    /// A pattern target needs the complete value to check its size (§10.9),
+    /// even when a queue bound or a stream width is known only at the write.
+    pub(super) fn checked_assignment_source(
+        &mut self,
+        expr: &SyntaxNode,
+        target: &DataType,
+        want: bool,
+    ) -> Evaluated {
+        let met = self.diags.undetermined_met();
+        let source = self.query(|this| {
+            if let Some(result) = this.pattern_or_new(expr, Some(target), want) {
+                return result;
+            }
+            let result =
+                this.assignment_source(expr, Some(target), want, PatternOrigin::Expression);
+            if result.incompatible_assignment(target, want) {
+                this.cannot_take(expr.text_range(), expr.text(), &result.ty, target);
+                return Self::poison();
+            }
+            result
+        });
+        if want && self.diags.undetermined_met() != met {
+            self.check_parameter_reads(expr, Some(target), true);
+            return Self::poison();
         }
-        let result = self.assignment_source(expr, Some(target), false, PatternOrigin::Expression);
-        if result.incompatible_assignment(target, false) {
-            self.cannot_take(expr.text_range(), expr.text(), &result.ty, target);
-        }
+        source
     }
 
     /// Report an incompatible assignment at its right-hand side.

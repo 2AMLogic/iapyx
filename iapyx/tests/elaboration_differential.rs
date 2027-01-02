@@ -2201,6 +2201,21 @@ fn place(source: &str, needle: &str) -> String {
     )
 }
 
+/// What elaboration reports of a terminal of a gate or of a user-defined
+/// primitive, `kind` `gate` or `primitive`, that is an unpacked array: the
+/// instance is `name`, the actual `text`, and `dims` the dimensions it keeps.
+fn no_dimension(kind: &str, name: &str, text: &str, dims: &str) -> String {
+    let clause = if kind == "gate" {
+        "IEEE 1800 §28.3.6"
+    } else {
+        "IEEE 1800 clause 29"
+    };
+    format!(
+        "a terminal of the {kind} `{name}` takes a value with no unpacked dimension, and \
+         `{text}` has `{dims}` ({clause})"
+    )
+}
+
 /// An error elaboration reports: its `line:column`, its message and the
 /// `line:column` of each of its notes.
 type Error = (String, String, Vec<String>);
@@ -10244,10 +10259,6 @@ fn block_and_loop_declarations_are_read_as_the_references_read_them() {
                 "module top;\n  initial begin\n    int i;\n    i = 1;\n  end\n",
                 "  initial i = 2;\nendmodule\n"
             ),
-        ),
-        (
-            "a variable of a `for` header without an initializer",
-            "module top;\n  initial for (int i; i < 2; i++) ;\nendmodule\n",
         ),
     ];
     for (index, (name, program)) in refused.iter().enumerate() {

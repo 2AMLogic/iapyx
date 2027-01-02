@@ -39,6 +39,7 @@ pub mod elab;
 pub mod evcd;
 pub mod files;
 pub mod format;
+mod lvalue;
 pub mod memfile;
 pub mod names;
 pub mod path_delay;

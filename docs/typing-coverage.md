@@ -451,9 +451,11 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - an operand that names no variable, a literal, a parenthesized name, an operator, a call or a replication, is an error at the operand wherever the statement stands, as a name the function may not assign is, and an operand of a type that is not integral is an error where the statement runs and where its function is typed without being run;
 - an index of a path in a statement the call does not run is checked for the names in it, and needs a constant value where the statement runs;
 - the name of a supported constant system function written in another case is reported in an index whether or not the statement runs, and a runtime system function in one is accepted where the statement does not run;
+- each branch of an `if` is a statement or a null statement (§9.4, Annex A.6.6; IEEE 1800-2017 §12.4), and a lone `;` holds the position of its branch: in `if (c) ; else s` nothing runs where `c` holds and `s` runs where it does not, `s` is checked and not run in the call that skips it, a null `else` branch is not a branch left out, and an `else` after a null branch belongs to the nearest `if`; Icarus Verilog 13.0 and Verilator 5.054 print the same values;
 - an index outside the declared range, or one with an `x` or a `z`, gives no element a value;
 - the rules of the body that need neither a type nor a scope, decided once for this reader and for elaboration: a `break` and a `continue` outside a loop and a `return` without a value are errors where they stand, in a statement that does not run and in a call that is not made;
 - a label before a statement names a block around it, and a `disable` of the name ends the statement, whatever its kind (IEEE 1800-2017 §9.3.5, §9.6.2);
+- the header of a `for` holds several declarations, each with a data type of its own, one named by a typedef as one that is a keyword (IEEE 1800-2017 §12.7.1, Annex A.6.8): every variable takes the type of its own declaration, a name alone after a comma the type before it, and the initializers run once, in the order written, a later one reading an earlier variable;
 - the name of a block is declared in the scope the block stands in, for the whole of that scope, before the block as after it (IEEE 1800-2017 §3.13 f), §23.9): a read of the name as a value is an error at the read wherever the statement stands, and so is a call through it; a `begin ... end` without a name opens one only where it declares something (§9.3.4), and a `for` only where its header declares its variable, as elaboration reads them; the names come from the one collection elaboration declares them from, a name the scope declares beside a block is reported once at the label of the block, the name of a type in a data declaration is still the type where a block of the scope is named the same, a `disable` of a block that does not enclose the statement is refused, and the header of the function reads the names as the body does: the default of an argument, the range of an argument the header writes or the body declares and the range of the type the function returns are errors at the name of a block of the body, and still name a type
 
 **Implemented by**
@@ -485,6 +487,11 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - `tests/typing_sv.rs::an_index_of_a_statement_a_constant_call_runs_needs_a_constant_value`
 - `tests/typing_sv.rs::a_misspelt_system_function_in_an_index_is_reported_whether_or_not_the_statement_runs`
 - `tests/typing_sv.rs::a_runtime_system_function_in_an_index_of_an_untaken_statement_is_accepted`
+- `tests/elaboration.rs::a_null_first_branch_of_an_if_leaves_the_else_branch_of_a_constant_function`
+- `tests/elaboration.rs::a_written_null_branch_of_an_if_is_told_from_an_absent_else_in_a_constant_function`
+- `tests/elaboration.rs::the_branch_beside_a_null_branch_is_checked_where_a_constant_call_skips_it`
+- `tests/typing_sv.rs::a_runtime_system_function_beside_a_null_branch_is_excused_where_the_condition_leaves_it`
+- `tests/elaboration_differential/null_branches_of_an_if.rs::a_null_branch_of_an_if_in_a_constant_function_is_read_as_the_references_read_it`
 - `tests/typing_sv.rs::a_constant_function_reports_a_name_declared_twice_in_one_scope`
 - `tests/typing_sv.rs::a_disable_in_a_constant_function_ends_the_statement_its_label_names`
 - `tests/typing_sv.rs::a_label_in_a_constant_function_declares_its_name_in_the_scope_it_stands_in`
@@ -492,6 +499,7 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - `tests/typing.rs::a_block_name_is_declared_for_the_whole_of_its_scope_in_a_constant_function`
 - `tests/typing_sv.rs::a_header_of_a_constant_function_reads_the_name_of_a_block_of_its_body_as_the_body_does`
 - `tests/typing_differential.rs::a_disable_of_a_labelled_statement_matches_verilator_at_runtime`
+- `tests/typing_differential.rs::for_headers_that_declare_several_types_match_verilator_at_runtime`
 
 ### 1364-2005 §17.11, §4.8.2
 
@@ -963,33 +971,70 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - a cast to a real type, which reads an integral value by its known bits and a string by its bytes;
 - a cast to `string`, which takes a string or integral operand with no unknown bit;
 - and `void'`, which reads its operand and gives no value, as a function declared `void` does, so a value of that type gives no other type a value;
-- a cast stands before the member, the method call or the select of a `primary`, `e_t'(2).name()` and `string'(S).len()` (Annex A.8.1), which are read as on any other value
+- a cast stands before the member, the method call or the select of a `primary`, `e_t'(2).name()` and `string'(S).len()` (Annex A.8.1), which are read as on any other value;
+- An explicit cast of an unpacked array or struct to a matching or equivalent type (§6.22.1, §6.22.2) gives the value an assignment to that type would store (§6.24.1). In `type(a)'(b)`, the destination type is that of `a`. `$left` and `$right` give its declared bounds. The parts keep their order as each is converted to its destination type.
+- Fixed-size arrays are equivalent when each dimension has the same length and the element types are equivalent, as `int` and `bit signed [31:0]` are. An unpacked struct is equivalent only to its own type. Queue bounds do not affect equivalence. A bounded destination drops elements past its bound (§7.10.5).
+- `const'` preserves an unpacked operand's type and value (§6.24.1). In `const'(c ? a : b)` the selected queue keeps all its elements even when the other arm has a smaller bound.
 - A fixed-size bit-stream cast (§6.24.3) from an integral value requires an equal number of bits in the target. Every array element and struct member must have a bit-stream type.
+- A target with a dynamically sized part (§6.24.3) takes the bits of its fixed-size parts first. Its first dynamic array, queue or string, which the cast reads as a dynamic array of bytes, takes what they leave in whole elements, and the ones after it stay empty. A stream too short for the fixed-size parts, or one that leaves part of an element, is an error at the cast.
+- An associative array is illegal as the target of a bit-stream cast, alone or as a part of one (§6.24.3).
+- A string contributes eight bits per character. A streaming concatenation contributes the sum of its operand widths, including nested streams. An empty stream contributes zero bits.
+- A query that needs only the type checks the bodies of called functions without running them. For a dynamic outer dimension, `$size`, `$high` and `$right` need the value (§20.7). They check the cast against the actual operand width.
+- An unread stream operand adds whole elements to the known bits. A `with` range (§11.4.14.4) selects one element for one index or as many as its constant bounds or count specify. The declared bounds of a fixed array limit a variable count. Nested streams keep each element width and its count limit. For example, no combination of 16-bit and 24-bit elements can fill an 8-bit target.
+- What a struct holds in a dynamically sized member reaches the stream only beside the fixed members of the same element: a range of elements of `struct { shortint header; string data; }` gives no bits or at least 16.
+- A conditional of unpacked values has the type of its first arm and the value of either (§11.4.11), so before it is read a stream counts the larger queue bound of its arms. `const'` keeps that count, and a cast to a written type applies the bound of that type (§7.10.5).
+- When a constant value is required, the evaluator checks the operand for errors even if its type already gives the width. An operator that types the cast before it reads the value, as `?:` and `==` do, reports what the value shows.
 
 **What is not done**
 
 - A `bit-stream cast from an integral value` to an unpacked array or struct (§6.24.3). For a fixed-size target of the same width, the evaluator reports the cast as unsupported and gives no value.
-- A `bit-stream cast` of an unpacked array or struct to an integral type (§6.24.3).
+- A `bit-stream cast to a dynamic array`, a `bit-stream cast to a queue` and a `bit-stream cast to a struct with a dynamically sized member` (§6.24.3). Where the stream fits the target, the evaluator reports the cast as unsupported and gives no value.
+- A `bit-stream cast from a string` to an unpacked array or struct (§6.24.3). Where the bits of its value fit the target, or it has no value to count them from, the evaluator reports the cast as unsupported and gives no value.
+- A `bit-stream cast` of an unpacked array or struct (§6.24.3), to an integral type or to an unpacked type that is not equivalent to its own, two elements as three among them, which is reported at the cast.
+- A cast `between kinds of array`, a fixed-size array as a queue or as a dynamic array, which an assignment makes (§7.6), reported at the cast as well.
 
 **Implemented by**
 
 - `cast`
-- `is_bit_stream`
-- `stream_slice_bits`
+- `stream_target`
+- `StreamTarget::takes`
+- `StreamTarget::takes_stream`
+- `StreamWidth::of_type`
+- `unread_range_width`
 - `cast_type`
 - `cast_size_written`
 - `cast_width`
 - `member_of_value`
 - `select_of_value`
 - `Value::cast_to_real`
+- `DataType::equivalent_element`
+- `Value::convert_to`
 
 **Tests**
 
 - `tests/typing_sv.rs::casts_convert_to_the_cast_type`
 - `tests/typing_sv.rs::bit_stream_casts_from_integral_values_to_unpacked_types_are_reported`
 - `tests/typing_sv.rs::invalid_casts_to_unpacked_types_are_language_errors`
+- `tests/typing_sv.rs::bit_stream_casts_to_dynamically_sized_types_are_reported`
+- `tests/typing_sv.rs::bit_stream_casts_from_strings_are_reported`
+- `tests/typing_sv.rs::bit_stream_casts_take_the_size_of_a_stream_from_its_value`
+- `tests/typing_sv.rs::bit_stream_casts_that_cannot_fit_are_language_errors`
+- `tests/typing_sv.rs::a_bit_stream_cast_checks_known_widths_without_reading_operands`
+- `tests/typing_sv.rs::a_bit_stream_cast_typed_before_its_value_is_reported_once`
 - `tests/typing_sv.rs::casting_an_aggregate_is_reported`
 - `tests/cli.rs::a_bit_stream_cast_to_an_unpacked_type_reports_only_the_cast`
+- `tests/cli.rs::a_bit_stream_cast_of_a_dynamic_size_reports_only_the_cast`
+- `tests/cli.rs::a_bit_stream_cast_that_cannot_fit_is_rejected`
+- `tests/cli.rs::a_bit_stream_cast_counts_only_attainable_selection_widths`
+- `tests/cli.rs::a_bit_stream_cast_counts_a_payload_only_beside_its_header`
+- `tests/cli.rs::a_bit_stream_cast_counts_the_queue_of_either_arm`
+- `tests/cli.rs::a_bit_stream_cast_checks_the_selected_elements_of_a_with_range`
+- `tests/cli.rs::a_query_reads_a_bit_stream_cast_only_when_it_needs_the_length`
+- `tests/cli.rs::a_bit_stream_cast_in_a_type_query_checks_the_call_body`
+- `tests/cli.rs::a_bit_stream_cast_checks_its_constant_operand`
+- `tests/cli.rs::a_bit_stream_cast_under_an_operator_reports_what_its_value_shows`
+- `tests/cli.rs::a_bit_stream_cast_that_is_not_run_reads_no_operand`
+- `tests/cli.rs::a_string_cast_to_an_integral_type_is_accepted`
 - `tests/typing_sv.rs::the_size_of_a_size_cast_is_a_constant_expression`
 - `tests/typing_sv.rs::a_string_cast_to_an_integral_type_keeps_its_low_bytes`
 - `tests/typing_sv.rs::a_cast_to_a_real_reads_the_known_bits_and_the_bytes_of_a_string`
@@ -1005,6 +1050,16 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - `tests/typing_differential.rs::size_casts_of_a_real_operand_match_verilator`
 - `tests/typing_sv.rs::a_void_cast_has_the_type_and_no_value`
 - `tests/typing_sv.rs::a_function_input_is_no_size_of_a_size_cast`
+- `tests/typing_sv.rs::a_cast_to_an_equivalent_unpacked_type_gives_what_an_assignment_gives`
+- `tests/typing_sv.rs::a_const_cast_preserves_the_selected_queue`
+- `tests/typing_sv.rs::a_cast_around_an_unread_bit_stream_cast_adds_no_report`
+- `tests/typing_sv.rs::nested_aggregate_casts_bound_operand_lookups`
+- `tests/typing_sv.rs::a_cast_of_an_unpacked_value_gives_a_pattern_in_its_operand_no_type`
+- `tests/elaboration.rs::a_cast_to_an_equivalent_unpacked_type_is_read_where_a_constant_is_read`
+- `tests/typing_differential.rs::casts_to_an_equivalent_unpacked_type_match_the_plain_assignment`
+- `tests/typing_differential.rs::a_const_cast_of_a_queue_conditional_matches_verilator`
+- `tests/typing_differential.rs::a_queue_cast_keeps_element_order_when_the_bound_and_ranges_change`
+- `tests/typing_differential.rs::the_references_refuse_a_cast_to_an_equivalent_unpacked_type`
 
 ### 1800-2017 §7.2
 
@@ -1450,11 +1505,18 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - a pattern written as an actual argument of a call, as the default value of an omitted argument, or as an argument of a method, has the type of the formal argument it is passed to (§13.5), as an initializer has the type of what it initializes
 - a pattern in a branch of a conditional or in a corner of a `min:typ:max` takes the type of the target of the assignment-like context around it, as a pattern at the top of the right-hand side does (§10.8): in the value of a typed parameter, of an instance override and of a `defparam`, as the value of a positional or a keyed entry of another pattern and of a tagged union expression, and in a constant function in an assignment, the initializer of a local, a `return`, an argument and the default of one. A branch beside a value that has a type of its own takes the target's, and each pattern is checked in it whichever branch the condition selects;
 - a pattern that no assignment-like context gives a type has none (§10.9; §10.8 lists those contexts and admits no other), and is an error at the pattern: the value of a parameter written without a type, an operand of an operator, of `==` beside a value that has a type, of `inside`, of a concatenation, a replication or a stream, of a system function, of a select and of `type`, a condition, the selector and an item of a `case`, the right-hand side of a compound assignment, the operand of a cast, whatever the cast writes, and a branch of a conditional that is the value of a `default` entry, a default correspondence being no assignment-like context (§10.8). A pattern with its type written before it, `T'{...}`, has one wherever it stands;
-- a pattern for a union, unpacked, packed or tagged, is an error at the pattern: it gives values to the elements of an array or to the members of a structure (§10.9.1, §10.9.2), and a union is neither. A `default` that reaches a member that is a union gives it its value as an assignment does, which a packed union takes and an unpacked one does not (§10.9.2)
+- a pattern for a union, unpacked, packed or tagged, is an error at the pattern: it gives values to the elements of an array or to the members of a structure (§10.9.1, §10.9.2), and a union is neither. A `default` that reaches a member that is a union gives it its value as an assignment does, which a packed union takes and an unpacked one does not (§10.9.2);
+- an assignment pattern is the target of a blocking assignment of a function body, `'{a, b} = c;` or after its type, `T'{a, b} = c;` (§10.9, A.6.7.1, A.8.5). It uses the positional notation and names at least one member. Each member is a variable, an element, a member or a select of one, or a pattern of such, of a bit-stream type (§6.24.3) that is assignment compatible with the element it takes and has as many bits. What a method gives, as `q.size` or `s.len` without parentheses, is no variable, and a member of a struct named `size` is one. A real is no bit-stream type, so it has no number of bits for a member to match, and no member takes one;
+- a pattern target after a type takes the elements of that type. The written type applies to the whole right-hand side, including patterns in conditional branches and `min:typ:max` corners (§10.8). An unbased unsized literal such as `'1` fills the packed target (§5.7.1). An integral value with a width of its own must have as many bits as the packed type, and a real, which has no such number, is an error. A pattern target without a type takes the elements of the right-hand side, which has a type of its own.
+- a bare pattern takes the selected queue in full, even inside an array whose unselected conditional arm has a tighter queue bound. A written queue bound is checked against the selected value (§7.10.3). A stream whose width depends on a `with` range (§11.4.14.4) is checked against the packed target before narrowing. Both checks use the value from the single evaluation of the right-hand side.
+- a constant function writes through a pattern target: the right-hand side is read once, before any member is written, so `T'{b, a} = '{a, b};` swaps the two (§10.4.1), and each member then takes the element at its position, in order. The elements of a dynamic array or of a queue are counted where the write runs. A count mismatch points to the pattern that receives that array or queue, even inside another pattern, or to the member of a fixed size that takes it (§7.6). A member whose own size is in its value has as many bits as its element after the write too: elements past the bound of a queue (§7.10.3) and zero bytes of a string (§6.16) are an error at the member where an ordinary assignment drops them, and so is a value with a type of its own that the type before the pattern would shorten. Where the types alone show that no value has the size, as for a string that takes a `bit`, the error is in a statement that does not run too.
+- a queue index such as `q[$-offsets.pop_front()]` in a pattern target evaluates the call once (§7.10.1, §7.10.2). An out-of-range index skips that member. If evaluating the index fails, the write stops and reports the original error.
+- each rule a pattern target breaks is an error at the member, the pattern or the value that breaks it, in a statement that does not run too, and an assignment operator or an increment on a pattern target is an error at the pattern. A nonblocking assignment stays refused in a constant function (§13.4.3)
 
 **What is not done**
 
-- `an assignment pattern as the target` of an assignment, which takes the right-hand side apart into its members (§10.9; Annex A.8.5): the parser reads no statement that opens with a pattern and reports a syntax error there, so nothing of it reaches this layer
+- a `concatenation as a target` written as a member of a pattern target
+- a pattern after its type as an `operand of a concatenation that is assigned` in a constant function, which Annex A.8.5 admits
 
 **Implemented by**
 
@@ -1485,6 +1547,15 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - `pattern_in_expression`
 - `reaches_assignment_pattern`
 - `no_pattern_parts`
+- `check_pattern_target`
+- `pattern_target_source`
+- `checked_assignment_source`
+- `unbased_result`
+- `pattern_target_elements`
+- `pattern_target_member`
+- `pattern_elements`
+- `assign_to_pattern`
+- `store_elements`
 
 **Tests**
 
@@ -1499,6 +1570,25 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - `tests/typing_differential.rs::verilator_refuses_an_assignment_pattern_for_a_union`
 - `tests/typing_differential.rs::verilator_refuses_an_assignment_pattern_that_nothing_gives_a_type`
 - `tests/typing_differential.rs::iverilog_reads_a_positional_pattern_for_a_packed_union_as_one_for_a_structure`
+- `tests/typing_sv.rs::pattern_targets_deconstruct_their_value_in_a_constant_function`
+- `tests/typing_sv.rs::pattern_targets_take_the_members_of_structs_and_of_packed_values`
+- `tests/typing_sv.rs::packed_pattern_targets_give_their_values_a_context`
+- `tests/typing_sv.rs::nested_pattern_targets_check_names_in_source_order`
+- `tests/typing_sv.rs::pattern_target_errors_locate_the_member_the_pattern_or_the_value`
+- `tests/typing_sv.rs::a_pattern_target_counts_the_elements_of_a_queue_where_it_runs`
+- `tests/typing_sv.rs::a_pattern_target_checks_a_queue_index_computed_from_the_last_element`
+- `tests/typing_sv.rs::a_pattern_target_keeps_the_queue_the_conditional_selects`
+- `tests/typing_sv.rs::a_pattern_target_preserves_selected_queues_inside_arrays`
+- `tests/typing_sv.rs::a_pattern_target_checks_the_evaluated_stream_width`
+- `tests/typing_sv.rs::a_pattern_target_member_takes_as_many_elements_as_it_has`
+- `tests/typing_sv.rs::a_pattern_target_member_keeps_every_bit_of_its_element`
+- `tests/typing_sv.rs::a_pattern_target_member_is_no_method_result`
+- `tests/typing_sv.rs::a_pattern_target_takes_no_real`
+- `tests/typing_sv.rs::a_nonblocking_assignment_to_a_pattern_stays_refused_in_a_constant_function`
+- `tests/typing_differential.rs::typed_pattern_targets_match_verilator_at_runtime`
+- `tests/typing_differential.rs::verilator_parts_from_the_standard_on_a_pattern_target`
+- `tests/typing_differential.rs::verilator_parses_no_pattern_target_of_a_continuous_assignment`
+- `tests/typing_differential.rs::iverilog_reads_no_pattern_target`
 - `tests/typing_differential.rs::keyed_dynamic_patterns_against_the_pinned_references`
 - `tests/typing_differential.rs::defaults_through_variable_size_dimensions_against_the_pinned_references`
 - `tests/typing_differential.rs::packed_struct_array_defaults_are_matched_member_by_member`
@@ -1866,7 +1956,8 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - The local, unpinned 5.050 build of Verilator (not the pinned 5.054) streams a queue and a dynamic array at run time and refuses a string and an associative array (`Unsupported: Stream operation on a variable of a type`); Icarus Verilog 13.0 refuses every stream. With a target as wide as the stream Verilator and iapyx agree. With a wider one they differ: for the bytes 1, 2, 3 of a queue in an assignment to 32 bits Verilator gives `00010203`, where §11.4.14 left-justifies to `01020300`, and for `int'({<<byte{v}})` of the bytes 1, 2 it gives `02010000`, where iapyx extends on the left as it does for a cast of any stream. Measured on 2027-01-01.
 - The default block size is one bit. An explicit size is a positive constant integral expression or the width in bits of a simple type. A typedef or type parameter can name a packed type, a real type, or an unpacked aggregate with a fixed width.
 - A range after an operand, `array with [range]`, gives the stream the elements the range names, as a slice of the array does (§11.4.14.4): one index, two bounds in the direction the array counts its elements in, or a base and a count with `+:` or `-:`. The array has one unpacked dimension and is no associative array. A fixed-size array is counted by its declared indices, from its left bound on, and a dynamic array and a queue from 0, where `$` is the last index of a queue (§7.10.1). Each bound is an integral expression read where the stream is, so a variable of a constant function can count the elements. The range gives the width of the operand and no type does, so the stream is read where a dynamically sized one is.
-- The bounds of such a range shall lie within the bounds of a fixed-size array and name no negative index of a dynamic array or a queue (§11.4.14.4). Either is an error at the range, as are a bound that is not known, a negative count, and two bounds against the direction a fixed-size or a dynamic array counts in. The clause asks for positive values in a dynamic array or a queue, and its own example starts at 0, `payload with [0 +: len]`, so 0 is read as an index. Past the elements a dynamic array or a queue holds, the range still gives as many elements as it names, each the value of an element that does not exist (Table 7-1): `0` in a two-state type and `x` in a four-state one. A count of zero names no element, and neither do two bounds of a queue with the left above the right (§7.10.1).
+- When the stream is read, the indices the range names shall lie within the bounds of a fixed-size array and be nonnegative for a dynamic array or a queue (§11.4.14.4). A violation is an error at the range, as are a bound that is not known, a negative count, and two bounds against the direction a fixed-size or a dynamic array counts in. The clause asks for positive values in a dynamic array or a queue, and its own example starts at 0, `payload with [0 +: len]`, so 0 is read as an index. Past the elements a dynamic array or a queue holds, the range still gives as many elements as it names, each the value of an element that does not exist (Table 7-1), `0` in a two-state type and `x` in a four-state one.
+- A count of zero names no element even if the base lies outside the array. Two bounds of a queue with the left above the right also name none (§7.10.1). A `with` range in an unselected conditional arm is never read.
 - The range is read immediately before its array is streamed (§11.4.14.4): a call in the range runs first, and the stream takes the elements the array holds after it.
 - For `{>>{A with [1:2]}}`, Icarus Verilog 13.0 reports a syntax error and Verilator 5.054 reports `Unsupported: with[] stream expression`. Verilator 5.054 accepts the slice `{>>{A[1:2]}}`, which failed on the unpinned 5.050 build. The differential test gives Verilator the selected elements explicitly, `{>>{A[1], A[2]}}`. Measured on 2027-01-01.
 
@@ -1907,6 +1998,7 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - `tests/typing_differential.rs::streams_of_dynamically_sized_operands_match_verilator`
 - `tests/typing_sv.rs::a_with_range_gives_a_stream_the_elements_it_names`
 - `tests/typing_sv.rs::a_with_range_names_as_many_elements_as_it_counts`
+- `tests/typing_sv.rs::a_with_range_checks_bounds_only_when_elements_are_read`
 - `tests/typing_sv.rs::a_with_range_is_read_before_its_array`
 - `tests/typing_sv.rs::a_with_range_that_names_no_elements_of_its_array_is_an_error`
 - `tests/typing_sv.rs::a_with_range_that_is_not_read_is_reported_where_it_is_written`
@@ -1929,7 +2021,10 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - an operator, a conditional (its predicate too), a nested concatenation or a replication when each of its operands is, where the arm a known condition leaves is typed and not run (§11.4.11), so an unknown bit only its evaluation would produce is not seen;
 - a number literal standing as the operand never (§5.7), and inside an operator when its value holds no unknown bit;
 - and an operand whose value holds an unknown bit never, even when a later operator masks it.
-- The type of an operator's result has a two-state element when each operand's type has one
+- The type of an operator's result has a two-state element when each operand's type has one.
+- Empty braces `{}` give an unpacked array zero elements (§10.10, §10.10.2, footnote 35 of Annex A.8.1). Without an unpacked array target they are an error at the braces. A vector or string concatenation needs at least one operand (§11.4.12).
+- An assignment target reaches through parentheses, the three corners of a `min:typ:max` and the result arms of a conditional (§10.8). The predicate and items inside a concatenation have their own contexts.
+- A failed target type leaves its own diagnostic. A hierarchical target determines the meaning of its braces after resolution (§23.6).
 
 **Implemented by**
 
@@ -1940,6 +2035,8 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - `concatenated_two_state`
 - `result_vector`
 - `flag`
+- `empty_braces_of`
+- `type_before_target`
 
 **Tests**
 
@@ -1947,7 +2044,11 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - `tests/typing_sv.rs::concatenation_selects_preserve_the_state_type_of_the_operands`
 - `tests/typing_sv.rs::computed_and_cast_operands_of_a_concatenation_have_the_state_type_of_their_operands`
 - `tests/typing_sv.rs::computed_operands_without_a_value_take_their_state_from_their_types`
+- `tests/typing_sv.rs::empty_braces_are_an_error_where_no_unpacked_array_takes_them`
+- `tests/typing_sv.rs::empty_braces_an_unpacked_array_takes_are_not_reported_as_empty`
+- `tests/typing_sv.rs::the_target_of_one_assignment_does_not_excuse_the_empty_braces_of_another`
 - `tests/typing_differential.rs::known_expressions_match_both_references`
+- `tests/typing_differential.rs::empty_braces_no_unpacked_array_takes_are_refused_as_the_references_refuse_them`
 
 ### 1800-2017 §5.6.3, §20.6.1, §20.6.2, §20.9
 
@@ -2034,7 +2135,7 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - an empty loop variable skips its dimension, fewer loop variables than dimensions iterate the first ones only, a header that names none runs the body not at all, over a dynamic array or a queue the body runs once for each element the array holds when the loop starts, and not at all over an empty one, and so do the loops over a dynamic array, a queue or the keys of an associative array in a later dimension, at the element the loop variables before them select when each loop starts, for as many levels as the array has and under a fixed-size, a dynamic, a queue or an associative dimension alike, a loop over a dimension that follows an empty loop variable being reported as unsupported at its loop variable;
 - a loop variable is an `int` of its loop alone, or of the index type of an associative array, and its value at the end of a pass gives the next index, more loop variables than dimensions are an error, and a second loop variable of one name is an error at the second, a loop variable that hides the receiver name is an error at that variable, receiver subscripts see the implicit loop variables, and the header is checked even in an untaken statement or call;
 - a pattern-matching case (§12.6, §12.6.1) reads its selector once. The first integral constant, wildcard (`.*`) or variable pattern (`.v`) that matches and whose optional `&&&` guard is true selects the statement. A variable takes the selector's type and value for that arm. Constant patterns compare as the items of a `case` do, at the width of the longest of the selector and the constant patterns and as unsigned when one is unsigned (§12.5), and the case keyword determines how they compare unknown bits. Icarus Verilog 13.0 and Verilator 5.054 reject this syntax before evaluation.
-- a `matches` in the condition of an `if` (§12.6.2), alone or as a term joined by `&&&`, takes the same patterns as a pattern-matching case. The terms are read in order up to the first that does not hold, and the variables of a pattern are read by the terms after it and by the first branch, where they hide a local of the same name; the `else` branch and the statements after do not see them. A constant that is the whole pattern compares as an item of a `case` does. Icarus Verilog 13.0 reports a syntax error for this condition.
+- a `matches` in the condition of an `if` (§12.6.2), alone or as a term joined by `&&&`, takes the same patterns as a pattern-matching case. The terms are read in order up to the first that does not hold, and the variables of a pattern are read by the terms after it and by the first branch, where they hide a local of the same name; the `else` branch and the statements after do not see them, a first branch that is a null statement included: in `if (c matches .t) ; else s`, `s` is the `else` branch. A constant that is the whole pattern compares as an item of a `case` does. Icarus Verilog 13.0 reports a syntax error for this condition.
 - the predicate of a conditional operator (§12.6.3) takes the same terms, a `matches` or terms joined by `&&&`, in any expression, a constant function's or a parameter's. The variables of a pattern are read by the later terms and the first branch alone. A predicate with a term that fails is false, the later terms not run; with none that fails and one that is ambiguous it is ambiguous, and the branches combine as §11.4.11 has them. Neither Icarus Verilog 13.0 nor Verilator 5.054 reads `&&&` here, so there is no differential test.
 - a structure pattern (§12.6) matches a packed or an unpacked struct member by member, nested to any depth: by position, one pattern for each member, or `member: pattern` in any order, the members left out ignored. A constant in it shall be integral and compares with its member alone, at the width of the longer of the two and as unsigned when one is unsigned, the case keyword's do-not-cares passed over. Each variable takes its member's type and value, and a name bound twice in one pattern is an error.
 - a `case`, a `casez` and a `casex` compare the selector with the expressions of the arms in order and run the first arm that matches: integral expressions at the width of the longest, and as unsigned when one is unsigned; as reals when a real is among them, an integral expression read on its own (§12.5);
@@ -2090,6 +2191,7 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - `tests/typing_sv.rs::misuses_of_a_matches_predicate_of_a_conditional_operator_are_errors`
 - `tests/typing_sv.rs::a_failed_matches_predicate_is_reported_once`
 - `tests/typing_sv.rs::misuses_of_a_matches_condition_are_errors`
+- `tests/typing_sv.rs::a_null_first_branch_of_a_matches_condition_leaves_the_else_branch`
 - `tests/typing_sv.rs::a_matches_condition_stands_in_recursive_and_skipped_calls`
 - `tests/typing_sv.rs::constant_functions_of_ieee_1800`
 - `tests/typing_sv.rs::calls_bind_actuals_to_formals_in_both_typing_modes`
@@ -2657,6 +2759,61 @@ legal under a concatenation`. Before #519 the evaluator refused
 and value had different widths. The regression is
 `tests/typing_sv.rs::a_replication_with_a_count_of_zero_is_ignored_beside_an_operand_of_a_positive_size`.
 
+### Empty braces that no unpacked array takes
+
+`{}` is the unpacked array concatenation of no elements (IEEE 1800-2017
+§10.10; footnote 35 of Annex A.8.1: it "shall not be used in any other
+form of concatenation"). An unpacked array concatenation stands only as
+the source of an assignment-like context (§10.8) whose target is an
+unpacked array, and has no self-determined type (§10.10.2); braces
+anywhere else are a vector or a string concatenation, which has at least
+one operand (§11.4.12, Annex A.8.1). So empty braces that no unpacked
+array takes are an error, which this crate reports at the braces. Before
+#1473 it read them as a vector of no operand with no diagnostic, and
+`$bits({})` as 1. Measured on 2027-01-01, each form in a module of its
+own, with `iverilog -g2012` and `verilator --lint-only -Wno-fatal`:
+
+| Form | Icarus Verilog 13.0 | Verilator 5.054 | This crate |
+|---|---|---|---|
+| `int z = {};` and `logic [7:0] z = {};` in a module | `Concatenation/replication may not have zero width in this context.` | `Unsupported/Illegal: empty queue ('{}') in this assign context` | the error, at the braces |
+| `int x; x = {};` in a constant function | the same error | the same error | the error, at the braces |
+| `return {1'b1, {}};` in a constant function | the same error | `empty queue ('{}') in this context` | the error, at the inner braces |
+| `string s = {};`, `real r = {};`, `return q == {};` for an `int q[$]` | the same error | `empty queue ('{}') in this context` | the error, at the braces |
+| `return $bits({});` in a constant function | reads it: `P = 0` | `empty queue ('{}') in this context` | the error, at the braces |
+| `localparam int P = {3{}};` | `syntax error` | `syntax error, unexpected '}'` | the error, at the inner braces |
+
+The references disagree on `$bits({})`. Icarus Verilog gives the braces
+no bits and prints 0; Verilator refuses them. The standard decides for
+the refusal: the argument of `$bits` is a data type or an expression
+(§20.6.2), the braces are no vector concatenation, which A.8.1 gives an
+operand, and as an unpacked array concatenation they have no
+self-determined type for the query to read and no array target. Neither 0
+nor 1 is a width of theirs. The last row is a syntax error in both
+references, since A.8.1 gives a replication a concatenation to repeat and
+`{}` is none; this crate parses the braces and reports them as the others.
+
+In a constant function, `q = {}` gives a queue or dynamic array zero
+elements. A fixed array parameter or formal checks that count against its
+declared size. A supplied argument takes the same context whether the
+function or any of the operands needs hierarchy resolution. The array
+rules above (§10.10) also cover defaults of formals, pattern entries and
+the initializer in `new[n](...)`. A `default` entry of a
+pattern is no assignment-like context (§10.8), so `'{default: {}}` is the
+error whatever the pattern is for, as Verilator refuses it for an
+`int q[2][$]`. What an array takes is decided for one assignment at a
+time, and the condition of a conditional and the operands beside the braces
+are read as anywhere else. A target named through a hierarchy, as the `u.a`
+of `u.a = {};`, decides once its path resolves. The regressions are
+`tests/typing_sv.rs::empty_braces_are_an_error_where_no_unpacked_array_takes_them`,
+`tests/typing_sv.rs::empty_braces_an_unpacked_array_takes_are_not_reported_as_empty`,
+`tests/typing_sv.rs::the_target_of_one_assignment_does_not_excuse_the_empty_braces_of_another`,
+`tests/elaboration.rs::empty_braces_that_no_unpacked_array_takes_are_one_error_at_the_braces`,
+`tests/elaboration.rs::what_stands_beside_the_empty_braces_of_an_array_parameter_is_still_read`,
+`tests/elaboration.rs::a_hierarchical_target_decides_what_its_empty_braces_are_once_it_resolves`
+and `tests/cli.rs::empty_braces_that_no_unpacked_array_takes_are_rejected_at_the_braces`,
+and `tests/typing_differential.rs::empty_braces_no_unpacked_array_takes_are_refused_as_the_references_refuse_them`
+runs five of the forms in both references.
+
 ### A part-select of a packed array of signed structs
 
 For `typedef struct packed signed { logic [3:0] x; logic [3:0] y; } S;` and
@@ -3074,11 +3231,10 @@ so `localparam logic [1:0] Q = 1 ? '{1, 0} : '{0, 1};` is `2'b10` there as
 here, in a default, an instance override and a `defparam`.
 
 A pattern as the target of an assignment, `'{a, b} = c;` (§10.9; Annex
-A.8.5), is not read: this crate's parser reports a syntax error at the
-pattern, as Icarus Verilog 13.0 does (`Syntax in assignment statement
-l-value.`). Verilator 5.054 refuses it without a type (`Assignment pattern
-member not underneath a supported construct: ASSIGN`) and reads it with
-one: `U'{a, b} = c;` gives `a` and `b` the elements of `c`.
+A.8.5), takes its type from the right-hand side, which shall have one of
+its own: `'{a, b} = '{3, 4};` is an error at the value. What the
+references make of a pattern target is under
+[An assignment pattern as the target of an assignment](#an-assignment-pattern-as-the-target-of-an-assignment).
 
 Measured on 2027-01-01 with `iverilog -g2012` and `vvp -n`, and with
 `verilator --binary -Wno-fatal`.
@@ -3365,6 +3521,12 @@ where that default is all ones, and the write through the key does nothing.
 A streaming concatenation on the left-hand side (§11.4.14.3) is not read,
 alone or as an operand of a concatenation; the §11.4.14 row lists it. The
 variables beside a stream are checked as those of any concatenation are.
+
+An assignment pattern after its type, `{T'{a, b}, c} = v;`, is a
+`variable_lvalue` too (Annex A.8.5; §10.9), so as an operand it is a gap and
+no error: it is reported as unsupported where the statement runs, and the
+§10.9 row lists it. A pattern without a type has none to take from a
+concatenation, and is an error at the pattern.
 
 ### An assignment to a member of a struct in a constant function
 
@@ -3844,6 +4006,48 @@ still checks the assignment to the result and the operands of its operators
 without executing the entries (§13.4.3). Both iapyx and Verilator reject
 `if (0) return type(r)'{1, 2};` and `if (0) return 2 + type(r)'{1, 2};`
 for an `int` result and `int r[2]`.
+
+### An assignment pattern as the target of an assignment
+
+IEEE 1800-2017 §10.9 and Annex A.8.5 make an assignment pattern a
+`variable_lvalue` and a `net_lvalue`, alone or after its type (A.6.7.1
+`assignment_pattern_variable_lvalue`, `assignment_pattern_net_lvalue`).
+Measured on 2027-01-01 and 2027-01-02 with Icarus Verilog 13.0
+(`iverilog -g2012`) and Verilator 5.054 (`verilator --binary -Wno-fatal`,
+and `--lint-only` for what it refuses), with `typedef int a_t[2]; int a, b; int c[2] = '{3, 4};`:
+
+| Write | Icarus Verilog 13.0 | Verilator 5.054 | iapyx | Why |
+|---|---|---|---|---|
+| `'{a, b} = c;` in a process or a function | syntax error | `Unsupported/Illegal: Assignment pattern member not underneath a supported construct: ASSIGN` | a constant function gives `a` 3 and `b` 4, `10*a+b` is 34, and 43 for `'{b, a}` | §10.9 lets a pattern be one side of an assignment whose other side has a type of its own. Neither reference reads it, so the regression checks the values §10.9 gives |
+| `a_t'{a, b} = c;` and `a_t'{b, a} = c;` | syntax error | prints `3 4`; functions called at run time return 34 and 43 | 34 and 43 | as Verilator 5.054 |
+| `a_t'{a, b} = '{3, 4};` | syntax error | 34 | 34 | the value has no type of its own and is read in the type written (§10.9) |
+| `a = 3; b = 4; a_t'{b, a} = '{a, b};` | syntax error | 33: `b` takes `a`, then `a` takes the `b` just written | 43: the two are swapped | the right-hand side is a value before the assignment writes (§10.4.1), and §10.9 gives the pattern expression on the right the value a variable initialized with it would hold |
+| `a_t'{a, y} = c;` with `byte y` | syntax error | reads it, with the warning `WIDTHEXPAND` at `y` | an error at `y`: it has 8 bits and the element it takes has 32 | §10.9 requires of each member as many bits as the element it takes has |
+| `r_t'{b} = c;` with `typedef real r_t[1]; r_t c = '{513.0}; byte b;` | syntax error | reads it, and the C++ it writes does not compile | an error at `b`: a real is no bit-stream type | §10.9 requires of `b` as many bits as its element has, and a real has no number of bits as a bit stream (§6.24.3) |
+| `pair_t'{x, y} = r;` with `typedef logic [1:0][3:0] pair_t; real r = 3.0;` | syntax error | reads it, with the warning `REALCVT`, and prints 0 and 3 | an error at `r` | §10.9 requires of a right-hand side with a type of its own as many bits as the type of the pattern has |
+| `q_t'{d} = c;` with `typedef int q_t[1][$]; int d[2];` and three elements in `c[0]` | syntax error | `ARRAYSEL is not an unpacked array, but is in an unpacked array context` | an error at `d` where the write runs; two elements are written | a fixed array takes as many elements as it has (§7.6) |
+| `q_t'{q} = c;` with `typedef int q_t[1][$]; int q[$:1];` and three elements in `c[0]` | syntax error | keeps 11 and 22 of 11, 22 and 33, with a warning that the bounded queue overflows | an error at `q` where the write runs; two elements are written | the element has 96 bits and `q` holds 64 of them (§10.9). An ordinary assignment to `q` keeps the two (§7.10.3) |
+| `b_t'{a, b} = q;` with `typedef int b_t[$:1];` and three elements in `int q[$]` | syntax error | gives `a` and `b` 0, with the same warning | an error at `q` on the right where the write runs | §10.9 requires of a right-hand side with a type of its own as many bits as the type of the pattern has |
+| `s_t'{s} = c;` with `typedef bit s_t[1]; string s;` | syntax error | reads it with the warning `WIDTHTRUNC`, and the C++ it writes does not compile | an error at `s` | a string has whole bytes (§6.16), and the element has one bit |
+| `a_t'{a, q.size} = c;` with `int q[$];` | syntax error | reads it, and the C++ it writes does not compile | an error at `q.size` | each member of the pattern is a `variable_lvalue` (A.6.7.1), and `q.size` calls a method (A.8.2) |
+| `a_t'{a, b};` and `'{a, b};` as statements | syntax error | syntax error at `;` | syntax error at `;` | a pattern calls no subroutine, so it is a statement only as the target of a write (A.6.2, A.6.9) |
+| `for (; 0; type(q)'{4, 5}.size()) ;` with `int q[$];` | syntax error | syntax error at the pattern | parsed as a method call | a step takes a `function_subroutine_call` (A.6.8), and a typed pattern is a primary a method is called on (A.8.2, A.8.4) |
+| `{pair_t'{a, b}, d} = c;` with `typedef logic [1:0] pair_t; logic a, b, d; logic [2:0] c = 3'b101;` in a process | syntax error | prints `1 0 1` | parsed; elaboration reports the pattern, as a target, as not elaborated yet | an operand of a concatenation target is a `variable_lvalue` (A.8.5) |
+| `a_t'{a, b} <= c;` | syntax error | prints `3 4` | parsed; a constant function has no nonblocking assignment (§13.4.3), and elaboration reports the target as not elaborated yet | |
+| `assign a_t'{a, b} = c;` and `assign '{a, b} = c;` for nets, `typedef logic [31:0] a_t [2]; wire [31:0] a, b; wire [31:0] c[2];` | syntax error | syntax error at the type, and at `'{` | parsed; elaboration reports the target as not elaborated yet | A.8.5 gives `net_lvalue` the pattern |
+
+On 2027-01-02, Verilator 5.054 at run time and iapyx in a constant
+function agreed on packed targets. For a two-bit target,
+`bits_t'{x, y} = 1 ? '{1'b1, 1'b0} : '{1'b0, 1'b1};` gave `10*x+y` the
+value 10. For two four-bit rows, `rows_t'{x, y} = '1;` gave `16*x+y` the
+value 255. With `s ? '1 : '0` on the right the result was 255 for
+`s = 1` and 0 for `s = 0`. Both literals take the target width (§5.7.1).
+
+The typing layer checks the rules of §10.9 where it types the statements
+of a function body. Elaboration does not lower a pattern target yet: in a
+process and in a continuous assignment it reports the target where it
+stands ([elaboration coverage](elaboration-coverage.md)), so no write is
+dropped and none is read as a concatenation of bits.
 
 ### A pattern for a packed value
 
@@ -6014,8 +6218,54 @@ structs and `real`. For `shortreal`, it warns that it promotes the type to
 width of `shortreal` (IEEE 1800-2017 §6.12 and §11.4.14.2). Measured on
 2026-12-31.
 
+### A cast of an unpacked array or struct to its own type
+
+A cast of an expression that is assignment compatible with the cast's type
+gives what a variable of that type holds once assigned the expression (IEEE
+1800-2017 §6.24.1), and an unpacked array or struct is assignment compatible
+with a type that matches its own or is equivalent to it (§6.22.2, §6.22.3).
+This crate reads such a cast where a constant expression stands. Both
+references reject the casts in the table below.
+
+| Construct, in a function | Icarus Verilog 13.0 | Verilator 5.054 | This crate |
+|---|---|---|---|
+| `a = type(a)'(b);` for `int b[2] = '{1, 2}; int a[2];` | refuses it: `syntax error`, `Malformed statement` | refuses it: `Operator CAST expects a numeric Cast expr operand, but it has data type 'int$[0:1]'` | `a` holds 1 and 2 |
+| `a = a_t'(b);` for `typedef int a_t[2];` and the same variables | refuses it: `Array b needs an array index here.` | refuses it with the same error and `Unsupported: static cast to 'int$[0:1]' from 'bit[31:0]'` | `a` holds 1 and 2 |
+| `a = s_t'(b);` for `typedef struct { int x; int y; } s_t; s_t b = '{3, 4}; s_t a;` | refuses the type: `sorry: Unpacked structs not supported.` | stops with `Internal Error: ../V3Width.cpp:3324: Unimplemented: Casting non-simple data type 'struct top.s_t'` | `a.x` is 3 and `a.y` is 4 |
+
+The values are those of the plain assignment, `a = b;`, which Verilator
+5.054 reads as this crate does: `12` and `34` for the first and the third
+row folded as `a[0] * 10 + a[1]` and `10 * a.x + a.y`, and 7 and 9 under the
+bounds `[0:1]` for an `int b[3:2] = '{7, 9}` assigned to an `int a[0:1]`.
+`tests/typing_differential.rs::casts_to_an_equivalent_unpacked_type_match_the_plain_assignment`
+runs the functions with the plain assignment in Verilator and compares them
+with the casts read here, and
+`tests/typing_differential.rs::the_references_refuse_a_cast_to_an_equivalent_unpacked_type`
+holds what each reference says of the first and the third row. Measured on
+2027-01-01.
+
+When the queue bound and the range of its elements both change, the cast
+and the plain assignment here still agree (§6.22.2, §6.24.1, §7.6).
+Given `int b[$][3:2] = '{'{7, 9}, '{4, 5}, '{1, 2}};` and `int a[$:1][0:1];`,
+both `a = type(a)'(b);` and `a = b;` keep the first two rows (§7.10.5)
+and put 7 at `a[0][0]` and 9 at `a[0][1]`. Verilator 5.054 keeps two rows
+on plain assignment but puts 9 first and 7 second. Icarus Verilog 13.0
+rejects the declarations. Measured on 2027-01-02 and checked for Verilator in
+`tests/typing_differential.rs::a_queue_cast_keeps_element_order_when_the_bound_and_ranges_change`.
+
+For `int a[$:1] = '{1};` and `int b[$] = '{7, 8, 9};`, assigning
+`const'(0 ? a : b)` to an unbounded queue keeps all three elements
+(§6.24.1). Verilator 5.054 agrees at run time. Icarus Verilog 13.0 rejects
+the `const'` syntax. Measured on 2027-01-02 and checked for Verilator in
+`tests/typing_differential.rs::a_const_cast_of_a_queue_conditional_matches_verilator`.
+
 ## How the table is kept true
 
+- On 2027-01-01,
+  `casts_to_an_equivalent_unpacked_type_match_the_plain_assignment` compared
+  four functions that cast an unpacked array or struct to a type equivalent
+  to its own against Verilator 5.054 running the plain assignment. All four
+  agreed. Both references reject the casts with explicit target types.
 - On 2027-01-01,
   `with_ranges_match_verilators_stream_of_the_elements_they_name` compared
   12 streams containing a `with` range against Verilator 5.054 streaming

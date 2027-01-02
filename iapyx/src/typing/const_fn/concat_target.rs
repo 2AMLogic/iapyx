@@ -12,7 +12,7 @@
 use super::{report, whole_expression, Flow, Frame, Part, Ran, Target, REPEATED_BIT_SELECT};
 use crate::typing::{
     evaluator::Unwrapped,
-    expr::{selects_one_bit, value_selections, DeclaredSelection, Selected},
+    expr::{names_method, selects_one_bit, value_selections, DeclaredSelection, Selected},
     literal::MAX_WIDTH,
     operators::Operand,
     DataType, Evaluator, Sign, Value,
@@ -29,6 +29,12 @@ use iapyx_value::Vec4;
 pub(super) const STREAM_TARGET: &str =
     "a streaming concatenation as the target of an assignment in a constant function";
 
+/// What an assignment pattern after its type is reported as among the
+/// operands, `{T'{a, b}, c} = value`: Annex A.8.5 admits it there, and it
+/// is not read yet.
+const PATTERN_OPERAND: &str = "an assignment pattern as an operand of a concatenation that is \
+                               assigned in a constant function";
+
 /// An operand of a concatenation that is assigned which names no variable,
 /// and a replication that stands where the concatenation would.
 pub(crate) const NO_VARIABLE: &str = "what a concatenation assigns shall be a variable, a select \
@@ -42,18 +48,19 @@ const NOT_A_VARIABLE: &str = "the assignment target shall be a variable";
 pub(crate) struct Operands {
     /// The variables it assigns, in source order.
     pub(crate) variables: Vec<ast::PathExpr>,
-    /// The first streaming concatenation among its operands, which is not
-    /// read yet. It is reported where the statement runs; the variables
-    /// beside it are checked wherever the statement stands.
-    pub(crate) stream: Option<TextRange>,
+    /// The first operand that is not read yet, a streaming concatenation
+    /// or an assignment pattern after its type, with what it is reported
+    /// as. It is reported where the statement runs; the variables beside it
+    /// are checked wherever the statement stands.
+    pub(crate) unread: Option<(TextRange, &'static str)>,
 }
 
 /// The variables a concatenation on the left-hand side names, a
 /// concatenation among its operands giving its own (Annex A.8.5). A
-/// replication, a literal, a call or any other expression names no variable
-/// to assign, and is the error given with its place. So does a select of a
-/// concatenation, `{a, b}[3:0]`, which is a value (IEEE 1800-2017 Annex
-/// A.8.4).
+/// replication, a literal, a call, a pattern without a type or any other
+/// expression names no variable to assign, and is the error given with its
+/// place. So does a select of a concatenation, `{a, b}[3:0]`, which is a
+/// value (IEEE 1800-2017 Annex A.8.4).
 pub(crate) fn concat_target_operands(concat: &ast::Concat) -> Result<Operands, TextRange> {
     let mut operands = Operands::default();
     let mut pending = vec![concat.syntax().clone()];
@@ -73,7 +80,13 @@ pub(crate) fn concat_target_operands(concat: &ast::Concat) -> Result<Operands, T
             }
             pending[start..].reverse();
         } else if inner.kind() == SyntaxKind::STREAM_CONCAT {
-            operands.stream.get_or_insert(operand.text_range());
+            operands
+                .unread
+                .get_or_insert((operand.text_range(), STREAM_TARGET));
+        } else if inner.kind() == SyntaxKind::TYPED_ASSIGN_PATTERN {
+            operands
+                .unread
+                .get_or_insert((operand.text_range(), PATTERN_OPERAND));
         } else {
             return Err(operand.text_range());
         }
@@ -152,12 +165,7 @@ impl Evaluator<'_> {
             let step = step.map_err(|(at, message)| self.diags.error(at, message))?;
             let member = step.kind() == SyntaxKind::PATH_NAME;
             // The value of a method, as `q.size`, is no variable.
-            let method = member
-                && matches!(
-                    ty,
-                    DataType::String | DataType::Enum(_) | DataType::Array(_)
-                );
-            if method || (slice && (member || ty.array().is_some())) {
+            if names_method(&ty, &step) || (slice && (member || ty.array().is_some())) {
                 return report(self, range, NOT_A_VARIABLE);
             }
             if bit && !member {
@@ -227,8 +235,8 @@ impl Frame<'_> {
             Ok(operands) => operands,
             Err(range) => return report(evaluator, range, NO_VARIABLE),
         };
-        if let Some(stream) = operands.stream {
-            evaluator.diags.unsupported(stream, STREAM_TARGET);
+        if let Some((range, construct)) = operands.unread {
+            evaluator.diags.unsupported(range, construct);
             return Err(());
         }
         let operands = operands.variables;

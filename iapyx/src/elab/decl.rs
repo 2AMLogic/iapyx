@@ -67,15 +67,29 @@ pub(super) struct Scan {
     /// The data type the declaration names with one identifier, when it
     /// does: a type parameter of the scope, or a type not resolved yet.
     type_name: Option<SyntaxNode>,
+    /// The data type the declaration writes with the type operator,
+    /// `var type(a) v`, when it does.
+    type_expr: Option<ast::DataType>,
     /// `const`, `rand`, `randc`, `static` or `automatic`.
     qualifiers: Vec<&'static str>,
 }
 
 impl Scan {
-    /// Whether the type is one the typing layer reads to the same type as
-    /// elaboration: not a type it names or refuses, and no qualifier.
+    /// A type reference is explicit even when a formal's type has to be
+    /// read in the scope of the subroutine body.
+    fn explicit_type(&self) -> bool {
+        self.element.is_some() || self.complex || self.type_expr.is_some()
+    }
+
+    /// The typing layer can read a type reference in the body scope, but
+    /// only elaboration rejects a packed dimension after the operator.
     pub(super) fn takes_type_from_typing(&self) -> bool {
-        !self.complex && self.type_name.is_none() && self.qualifiers.is_empty()
+        !self.complex
+            && self.qualifiers.is_empty()
+            && self
+                .type_expr
+                .as_ref()
+                .is_none_or(|ty| ty.packed_dimensions().next().is_none())
     }
 
     /// Drops the `const` of a `const ref` argument, a part of its direction
@@ -283,7 +297,7 @@ impl Elaborator<'_> {
     ) {
         let decl = ast::VarDecl::from_syntax(node.clone());
         let scan = self.scan(node);
-        let view = self.view(ctx, node, &scan, None);
+        let view = self.variable_view(ctx, node, &scan);
         for item in decl.names() {
             let Some(name) = item.name() else {
                 continue;
@@ -932,7 +946,7 @@ impl Elaborator<'_> {
         let scan = self.scan(node);
         let variable = scan.variable
             || direction == Some(Direction::Ref)
-            || (direction == Some(Direction::Output) && (scan.element.is_some() || scan.complex));
+            || (direction == Some(Direction::Output) && scan.explicit_type());
         let default_net = self.default_nettype_at(self.word_loc(node).start);
         let net = scan
             .net
@@ -979,51 +993,112 @@ impl Elaborator<'_> {
             self.unsupported(Section::AggregateTypes, loc, what);
         }
         // A single identifier can name a type parameter or a typedef.
-        if let Some(ty) = scan
+        let (ty, ranged, signing) = if let Some(ty) = scan
             .type_name
             .as_ref()
             .and_then(|named| self.named_type(ctx, named, scan.signing, loc))
         {
-            return View {
-                net,
-                ty,
-                ranged: false,
-                signing: None,
-                reg: scan.reg,
-                net_named: scan.net.is_some(),
-                typed: scan.element.is_some() || scan.complex || scan.type_name.is_some(),
-                props: None,
-                loc,
+            (ty, false, None)
+        } else if let Some(operator) = &scan.type_expr {
+            let ty = self.type_operator_type(ctx, operator, loc);
+            let ranged = !ty.packed.is_empty();
+            (self.builder.add_type(ty), ranged, None)
+        } else {
+            let element = match (scan.complex, scan.element) {
+                (true, _) => {
+                    self.unsupported(
+                        Section::AggregateTypes,
+                        loc,
+                        "a struct, an enum, a union, a chandle or a type named by an identifier",
+                    );
+                    Element::Error
+                }
+                (false, Some(element)) => element,
+                (false, None) => Element::Logic,
             };
-        }
-        let element = match (scan.complex, scan.element) {
-            (true, _) => {
-                self.unsupported(
-                    Section::AggregateTypes,
-                    loc,
-                    "a struct, an enum, a union, a chandle or a type named by an identifier",
-                );
-                Element::Error
-            }
-            (false, Some(element)) => element,
-            (false, None) => Element::Logic,
-        };
-        let (packed, ranged) = self.packed_dims(ctx, node);
-        let ty = match packed {
-            Some(packed) => self.make_type(element, scan.signing, packed, loc),
-            None => self.builder.add_type(Type::ERROR),
+            let (packed, ranged) = self.packed_dims(ctx, node);
+            let ty = match packed {
+                Some(packed) => self.make_type(element, scan.signing, packed, loc),
+                None => self.builder.add_type(Type::ERROR),
+            };
+            (ty, ranged, scan.signing)
         };
         View {
             net,
             ty,
             ranged,
-            signing: scan.signing,
+            signing,
             reg: scan.reg,
             net_named: scan.net.is_some(),
-            typed: scan.element.is_some() || scan.complex || scan.type_name.is_some(),
+            typed: scan.explicit_type(),
             props: None,
             loc,
         }
+    }
+
+    /// The view of a variable declaration. A variable declared by the type
+    /// operator writes `var` (IEEE 1800-2017 §6.23), as the typing layer
+    /// requires of a declaration it reads; a port, a net and the result of a
+    /// function do not.
+    pub(super) fn variable_view(&mut self, ctx: Ctx, node: &SyntaxNode, scan: &Scan) -> View {
+        let mut view = self.view(ctx, node, scan, None);
+        if let Some(operator) = scan.type_expr.as_ref().filter(|_| !scan.variable) {
+            view.ty = self.builder.add_type(Type::ERROR);
+            self.error(
+                Code::Syntax,
+                self.loc(operator.syntax()),
+                "a variable declared with a type reference requires `var`".to_owned(),
+            );
+        }
+        view
+    }
+
+    /// The type operator gives a declaration the type of its operand
+    /// (IEEE 1800-2017 §6.23). The grammar gives it no packed dimension.
+    fn type_operator_type(&mut self, ctx: Ctx, operator: &ast::DataType, loc: Loc) -> Type {
+        if let Some(dim) = operator.packed_dimensions().next() {
+            self.error(
+                Code::Syntax,
+                self.loc(&dim),
+                "the type operator takes no range".to_owned(),
+            );
+            return Type::ERROR;
+        }
+        let mut constants = RangeConstants {
+            elaborator: self,
+            ctx,
+            at: loc,
+            site: ConstantSite::Range,
+            defining: None,
+        };
+        let Some(read) = constants.written_type(operator.syntax()) else {
+            return Type::ERROR;
+        };
+        if let Some(ty) = super::plan::elaborated_type(&read) {
+            return ty;
+        }
+        let operand = operator
+            .type_expression()
+            .and_then(|reference| reference.operand());
+        let at = self.loc(operand.as_ref().unwrap_or(operator.syntax()));
+        match read {
+            DataType::Void => self.error(
+                Code::Call,
+                at,
+                "a `void` result cannot supply a declaration's type".to_owned(),
+            ),
+            DataType::Vector(_) => self.error(
+                Code::Range,
+                at,
+                "a packed dimension whose bounds are not 64-bit integers".to_owned(),
+            ),
+            _ => self.unsupported(
+                Section::AggregateTypes,
+                at,
+                &format!("a type operator with an operand of type `{read}`"),
+            ),
+        }
+        Type::ERROR
     }
 
     /// The view of a port of a task or a function whose dimensions are
@@ -1040,7 +1115,7 @@ impl Elaborator<'_> {
             signing: scan.signing,
             reg: scan.reg,
             net_named: scan.net.is_some(),
-            typed: scan.element.is_some(),
+            typed: scan.explicit_type(),
             props: None,
             loc: self.name_loc(node),
         }
@@ -1172,7 +1247,6 @@ impl Elaborator<'_> {
                             let named = node
                                 .child_node(PATH_EXPR)
                                 .or_else(|| node.child_node(CLASS_TYPE))
-                                .or_else(|| node.child_node(TYPE_EXPR))
                                 .is_some();
                             scan.complex = scan.complex || unread || named;
                             let one_name = node.child_node(PATH_EXPR).is_some_and(|path| {
@@ -1181,6 +1255,9 @@ impl Elaborator<'_> {
                             });
                             if one_name {
                                 scan.type_name = Some(node.clone());
+                            }
+                            if node.child_node(TYPE_EXPR).is_some() {
+                                scan.type_expr = Some(ast::DataType::from_syntax(node.clone()));
                             }
                             read(scan, &node);
                         }
@@ -1320,7 +1397,7 @@ impl Elaborator<'_> {
         if expr.kind() == EXPR {
             // A string literal is a token directly inside EXPR. Let the
             // constant evaluator read its packed value.
-            if let Some(inner) = expr.children().find(|child| child.kind() != ATTRIBUTE) {
+            if let Some(inner) = expr.child_after_attributes() {
                 return self.bound_as(ctx, &inner, site, what);
             }
         }
