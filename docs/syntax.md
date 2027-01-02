@@ -524,7 +524,11 @@ the file still parses.
   (`initial begin ... end;`).
 - `typedef name;` and `typedef struct name;` are forward declarations
   (§6.18): the first a `TYPEDEF_DECL` with a name and no type, the second
-  a type whose struct has no members.
+  a type whose struct has no members. Only a `typedef` makes one, with the
+  keyword alone: elsewhere, and after `packed`, a struct, a union or an
+  enum without its braces is an error, as are empty braces and a comma
+  after the last name of an enum (§A.2.2.1). Both references refuse each
+  of these.
 - A concatenation and a replication may carry one select, `{b, c}[9:6]`
   (Annex A.8.1; §11.4.12). A second is a syntax error at its bracket, and
   a concatenation that stands as an lvalue carries none (A.8.3): the
@@ -745,7 +749,34 @@ the file still parses.
 - A module's `default disable iff (rst);` is an `Item::DefaultDisable`.
   `DefaultDisableDecl::condition` returns its condition (§16.15).
 - The header of a `for` may declare several variables, each with its own
-  type: `for (int i = 0, bit c = 1; ...)` (§A.6.8).
+  type: `for (int i = 0, bit c = 1; ...)` (§A.6.8). Each declaration is a
+  `VAR_DECL` child of the `FOR_SPEC`, with the comma between two of them
+  between their nodes. After a comma, a data type of §A.2.2.1 with the
+  declared name after it starts the next declaration, with `var` or
+  without it: a type named by an identifier, `word_t k = 2`,
+  `pkg::t k = 2`, `C#(int)::t k = 2`, a `type(...)`, a struct, a union or
+  an enum, as a type that is one keyword does. A name alone is the next
+  variable of the declaration before it, so
+  `int i = 0, j = 1, word_t k = 2, m = 3, bit c = 1` is three declarations
+  of two, two and one variables. The same types start the first
+  declaration. A variable of a header takes no dimension after its name:
+  `word_t k[2] = src` is one error at the `[`, which both references
+  refuse too, and an array is declared with a type named by a typedef. The
+  dimension is still read, as an `UNPACKED_DIMENSION` of the name. Each
+  variable requires its initializer: `int i = 0, word_t k` is one error at
+  `k`, and the names after it are read. The parser reports it, so a loop
+  that is never lowered, as in a constant function or in a generate branch
+  that is not taken, has the error too.
+  The initialization either assigns or declares: a
+  declaration after an assignment, `i = 0, word_t k = 2`, is one error
+  where the declaration starts, and is read as an `ERROR` node.
+  Verilator 5.054 reads the header forms as written; it also reads a
+  declaration after an assignment, which Annex A.6.8 does not derive.
+  Icarus Verilog 13.0 refuses every header that declares more than one
+  variable. The records are
+  [a second type](elaboration-coverage/disagreements/1510-a-second-type-in-a-for-header.md)
+  and
+  [a declaration after an assignment](elaboration-coverage/disagreements/1510-a-declaration-after-an-assignment-in-a-for-header.md).
 - A covergroup's items stand between its header's `;` and `endgroup`.
   For `int pa: coverpoint a;`, `CoverpointDecl::data_type` gives `int`
   and `CoverpointDecl::label` gives `pa`. A cross bin's `with` filter

@@ -336,7 +336,10 @@ table, under a heading that names the row: `What is not elaborated` and
 - An initializer on a named event (IEEE 1800 §15.5).
 - The value of a variable initializer shall be assignment-compatible with the type of the variable (IEEE 1800 §6.22, §7.6), as the value of an assignment is: a scalar into an unpacked array, an unpacked array into a scalar and arrays of different lengths are errors at the value, for an initializer at the module level, in a named block and in the header of a `for`.
 - The type of the value is read by the typing layer's evaluator in the scope of the initializer, which also reports a type error inside the value that lowering does not, a select of a `real` or an unpacked array as an operand of a concatenation, at it.
-- A slice of an unpacked array of fixed size, which the evaluator does not read, has the type of the elements it takes.
+- The evaluator types a slice of a fixed-size unpacked array as an array with the selected range and the original element type (§7.4.6). It checks the other operands in the initializer too, including those whose types become known only after a hierarchical name resolves.
+- A local initializer in a task or function keeps its lexical scope when a hierarchical operand resolves. An automatic initializer is checked when a call reaches its owner. A static initializer is checked even without a call.
+- For a hierarchical function call in an initializer or assignment value, the evaluator checks supplied inputs in the caller's scope against the formal types of the resolved instance (§13.5.1). This includes named arguments and nested calls. Local and hierarchical array formals give the same type to a concatenation and check its element count (§10.10.2). A string literal can supply a fixed unpacked array of bytes (§5.9). [The reference versions differ on this call](elaboration-coverage/disagreements/1473-array-arguments-after-resolution.md). If the formal's type failed to elaborate, the evaluator checks the items inside the braces independently and leaves the sizing undecided.
+- In initializers and assignment values, ordinary slices require constant bounds in declaration order and indexed slices require a positive constant width. As for packed part-selects, the evaluator keeps the written bounds of a reversed slice in a branch that a constant procedural `if` leaves untaken. [Icarus Verilog and Verilator disagree on the untaken branch](elaboration-coverage/disagreements/1473-reversed-unpacked-slice.md).
 - Icarus Verilog 13.0 refuses a slice assigned to an array of the same length and an assignment of a whole array.
 - Verilator 5.054 and elaboration accept both.
 - Both pinned references and elaboration reject a slice assigned to a scalar.
@@ -467,6 +470,9 @@ table, under a heading that names the row: `What is not elaborated` and
 - `tests/elaboration_coverage.rs::implicit_nets`
 - `tests/elaboration.rs::implicit_nets_are_declared_where_a_connection_or_an_assignment_needs_one`
 - `tests/elaboration.rs::timescale_and_default_nettype_apply_from_where_they_stand`
+- `tests/elaboration.rs::a_default_nettype_inside_a_module_is_reported_and_changes_nothing`
+- `tests/elaboration.rs::a_default_nettype_inside_an_element_without_a_name_is_reported`
+- `tests/elaboration.rs::a_default_nettype_inside_a_primitive_is_reported_in_systemverilog_alone`
 - `tests/elaboration.rs::the_plan_and_connection_use_the_directives_of_their_compilation_unit`
 - `tests/elaboration.rs::an_operand_of_a_connection_or_of_a_driven_concatenation_declares_an_implicit_net`
 - `tests/elaboration.rs::every_use_of_an_implicit_net_names_the_one_net_of_the_default_type`
@@ -933,6 +939,11 @@ table, under a heading that names the row: `What is not elaborated` and
 - `tests/elaboration.rs::a_call_through_a_hierarchy_names_the_task_or_the_function_its_path_leads_to`
 - `tests/elaboration.rs::a_call_statement_through_a_hierarchy_names_its_task`
 - `tests/elaboration.rs::a_call_through_a_hierarchy_is_checked_as_a_call_by_name_is`
+- `tests/elaboration.rs::array_arguments_keep_the_formal_type_after_hierarchical_resolution`
+- `tests/elaboration.rs::an_unresolved_array_formal_does_not_require_sized_items`
+- `tests/elaboration_differential/array_arguments_after_resolution.rs::array_arguments_after_resolution`
+- `tests/elaboration.rs::empty_braces_in_inputs_of_hierarchical_functions_take_the_formal_type`
+- `tests/elaboration_differential/empty_braces_after_resolution.rs::empty_braces_after_resolution_are_refused_by_both_references`
 - `tests/elaboration.rs::a_disable_through_a_hierarchy_ends_the_block_or_the_task_its_path_leads_to`
 - `tests/elaboration.rs::a_disable_through_a_hierarchy_names_a_block_or_a_task`
 - `tests/elaboration.rs::a_call_through_a_hierarchy_in_a_body_such_a_call_reaches_is_bound`
@@ -981,6 +992,8 @@ table, under a heading that names the row: `What is not elaborated` and
 - `tests/elaboration_coverage.rs::procedural_assign`
 - `tests/elaboration.rs::every_statement_of_verilog_2005_lowers_to_a_tree`
 - `tests/elaboration.rs::a_statement_assignment_whose_value_does_not_fit_its_target_is_reported`
+- `tests/elaboration.rs::a_reversed_unpacked_slice_is_allowed_only_in_an_untaken_branch`
+- `tests/elaboration_differential/a_reversed_unpacked_slice.rs::a_reversed_unpacked_slice_in_an_untaken_branch_agrees_with_icarus`
 - `tests/elaboration_differential.rs::assignment_types_agree_with_the_references`
 
 ### Operator assignment and increment and decrement
@@ -1073,6 +1086,17 @@ table, under a heading that names the row: `What is not elaborated` and
 - `tests/elaboration.rs::a_for_header_with_two_assignments_in_a_clause_lowers_each`
 - `tests/elaboration.rs::a_second_assignment_in_a_for_header_requires_systemverilog`
 - `tests/elaboration_differential.rs::for_headers_with_two_assignments_in_a_clause_read_as_verilator_reads_them`
+- `tests/elaboration.rs::a_for_header_declares_variables_of_several_types`
+- `tests/elaboration.rs::a_later_declaration_of_a_for_header_requires_its_initializer`
+- `tests/elaboration.rs::a_for_header_requires_its_initializers_where_the_loop_is_not_lowered`
+- `tests/elaboration.rs::a_malformed_type_in_a_for_header_is_an_error_in_a_constant_function`
+- `tests/elaboration.rs::a_declaration_after_an_assignment_in_a_for_header_declares_nothing`
+- `tests/elaboration.rs::a_dimension_after_a_name_in_a_for_header_is_the_one_error`
+- `tests/elaboration_differential/for_header_declarations.rs::for_header_declarations_of_several_types_run_as_verilator_runs_them`
+- `tests/elaboration_differential/for_header_declarations.rs::a_declaration_after_an_assignment_in_a_for_header_is_refused_where_verilator_reads_it`
+- `tests/elaboration_differential/for_header_declarations.rs::a_dimension_after_a_name_in_a_for_header_is_refused_as_the_references_refuse_it`
+- `tests/elaboration_differential/for_header_declarations.rs::a_missing_initializer_in_a_for_header_is_refused_as_the_references_refuse_it`
+- `tests/elaboration_differential/for_header_declarations.rs::a_malformed_type_in_a_for_header_is_refused_as_the_references_refuse_it`
 - `tests/elaboration.rs::a_for_step_call_uses_function_call_lowering`
 - `tests/elaboration.rs::a_constant_function_runs_its_for_step_calls_after_the_body`
 - `tests/elaboration_differential.rs::subroutine_calls_in_for_steps_keep_their_position`
@@ -1443,6 +1467,7 @@ table, under a heading that names the row: `What is not elaborated` and
 - `tests/elaboration.rs::an_explicitly_typed_argument_cannot_be_redeclared`
 - `tests/elaboration.rs::subroutine_initializers_require_assignment_compatible_types`
 - `tests/elaboration.rs::a_subroutine_initializer_reports_errors_inside_its_value`
+- `tests/elaboration.rs::empty_braces_in_a_subroutine_initializer_wait_for_hierarchical_operands`
 - `tests/elaboration_differential.rs::subroutine_initializer_type_checks_agree_with_references`
 - `tests/elaboration.rs::an_initializer_call_reads_its_function_in_the_scope_that_declares_it`
 - `tests/elaboration_differential.rs::a_local_initializer_call_reads_a_function_of_its_generate_block`
@@ -1484,6 +1509,7 @@ table, under a heading that names the row: `What is not elaborated` and
 - A user-defined primitive (IEEE 1364-2005 clause 8; IEEE 1800 clause 29) is held by the design, `Udp`, where its body was reported as not elaborated yet: the name of its output, which is the first port, whether that output is declared `reg`, which makes a sequential primitive, the names of its inputs in order, the first value its `initial` statement gives the output, and the rows of its table, each with a symbol per input, the current state of a sequential row and what the row gives the output, a level or `-` for no change. `Design::udps` lists the primitives, `Design::udp` gives the one a definition declares and `Design::udp_text` writes it back. An instance of one connects its terminals by position, with its delay and its drive strength, or by the primitive's own port names, `.o(o)` and `.o`, which the grammar of `udp_instance` does not write and both pinned references read.
 - The delay of an instance, its `delay2` (IEEE 1800 A.2.2.3, A.5.4), is held on the instance, `design::Instance::delay`, resolved in the instantiating scope, and is no parameter override, whether the parser read it as a delay or, `#(5)` and `#(3, 4)`, as the values of a parameter value assignment. It is one value, or the rise and fall values; `#()` gives none. Three values or more, a named entry, a data type and a second `#` are errors with the code `udp`, reported once for the statement. Where the references disagree on a form, five files named `1118-*` under `docs/elaboration-coverage/disagreements/` record it.
 - Both headers are read: `output [reg] name` and `input name` in the list of the header, and a list of port names followed by `output [reg] name ;`, `input name {, name} ;` and `reg name ;`, in any order.
+- In SystemVerilog the optional label after `endprimitive` must repeat the primitive's name (A.5.1). Only the header determines the order of its terminals.
 - The rules of the clause are errors with the code `udp`, where they stand, and a primitive a rule leaves without a known output or input is held by none; another is held with the rows that could be read. A rule is not a gap: the design stays complete and is not run for the errors.
   - A primitive has an output and at least one input: an empty list of ports, which Verilator 5.054 reads, and an output alone.
   - The output is the first port and the only one: a first port declared `input`, a second `output` and an `input reg`.
@@ -1507,6 +1533,7 @@ table, under a heading that names the row: `What is not elaborated` and
 - `tests/elaboration_coverage.rs::udps`
 - `tests/elaboration.rs::a_user_defined_primitive_is_held_with_its_ports_its_initial_value_and_its_table`
 - `tests/elaboration.rs::the_rules_of_a_user_defined_primitive_are_errors_with_the_code_udp`
+- `tests/elaboration_differential/user_defined_primitives.rs::user_defined_primitives_are_read_as_both_references_read_them`
 - `tests/elaboration.rs::the_rows_of_a_user_defined_primitive_that_disagree_are_errors_with_the_code_udp`
 - `tests/elaboration_differential/user_defined_primitives.rs::rows_that_disagree_are_read_by_both_references_and_reported_here`
 - `tests/elaboration.rs::udp_arrays_bind_terminals_in_the_instantiating_scope`

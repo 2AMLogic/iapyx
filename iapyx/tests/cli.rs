@@ -188,6 +188,46 @@ fn an_error_in_the_source_is_rejected_at_its_file_line_and_column() {
     assert_eq!(run.stdout, "");
 }
 
+/// Empty braces that no unpacked array takes are an error of the design
+/// (IEEE 1800-2017 §10.10, §11.4.12; Annex A.8.1, footnote 35): each
+/// program parses, and the run is rejected with one error at the braces,
+/// the inner ones where braces that have an operand hold them. The first
+/// three are the programs of #1473, which were accepted.
+#[test]
+fn empty_braces_that_no_unpacked_array_takes_are_rejected_at_the_braces() {
+    let sources = Sources::new("empty-braces");
+    let function = |body: &str| {
+        format!(
+            "function automatic int f();\n  int x;\n  {body}\nendfunction\n\
+             localparam int P = f();"
+        )
+    };
+    for (body, line, column) in [
+        ("int z = {};".to_owned(), 2, 9),
+        (function("x = {};\n  return x + 1;"), 4, 7),
+        (function("return $bits({});"), 4, 16),
+        ("logic [7:0] z = {};".to_owned(), 2, 17),
+        (function("return {1'b1, {}};"), 4, 17),
+    ] {
+        let source = format!("module top;\n{body}\nendmodule\n");
+        sources.write("top.sv", &source);
+        let parsed = sources.iapyx(&["--stop-after", "parsing", "top.sv"]);
+        assert_eq!(parsed.status, ACCEPTED, "{source}\n{}", parsed.stderr);
+        let run = sources.iapyx(&["top.sv"]);
+        assert_eq!(run.status, REJECTED, "{source}\n{}", run.stderr);
+        assert_eq!(
+            run.stderr,
+            format!(
+                "top.sv:{line}:{column}: error: `{{}}` is an empty unpacked array concatenation, \
+                 which only an assignment to an unpacked array takes: a vector or a string \
+                 concatenation has at least one operand\n"
+            ),
+            "{source}"
+        );
+        assert_eq!(run.stdout, "");
+    }
+}
+
 #[test]
 fn a_construct_that_is_not_read_yet_is_unsupported_under_its_section() {
     let sources = Sources::new("unsupported");
@@ -1086,6 +1126,69 @@ fn a_bad_default_nettype_is_reported_once_and_keeps_the_previous_default() {
         lines[3],
         "top.sv:3:20: error: `x` is not declared, and `default_nettype none` forbids an implicit net"
     );
+}
+
+/// `default_nettype` can be used only outside of design elements (IEEE
+/// 1800-2017 §22.8). The command reports one inside a module once, where
+/// it is written: in the file included there, or in the macro that holds
+/// it. The default before the module stays in effect.
+#[test]
+fn a_default_nettype_inside_a_module_is_reported_where_it_is_written() {
+    let sources = Sources::new("default-nettype-placement");
+    sources
+        .write(
+            "top.sv",
+            concat!(
+                "`default_nettype none\n",
+                "module top;\n",
+                "`include \"strict.svh\"\n",
+                "  assign x = 1;\n",
+                "endmodule\n",
+            ),
+        )
+        .write(
+            "strict.svh",
+            "// every net is declared\n`default_nettype wire\n",
+        )
+        .write(
+            "macro.sv",
+            concat!(
+                "`define LOOSE `default_nettype wire\n",
+                "module top;\n",
+                "  `LOOSE\n",
+                "  assign x = 1;\n",
+                "endmodule\n",
+            ),
+        )
+        .write(
+            "outside.sv",
+            "`include \"strict.svh\"\nmodule top; assign x = 1; endmodule `default_nettype none\n",
+        );
+    let run = sources.iapyx(&["top.sv"]);
+    assert_eq!(run.status, REJECTED);
+    assert_eq!(
+        run.lines(),
+        [
+            "strict.svh:2:1: error: `default_nettype` is not allowed inside the module `top`",
+            "top.sv:4:10: error: `x` is not declared, and `default_nettype none` forbids an implicit net",
+        ],
+        "{}",
+        run.stderr
+    );
+    for args in [&["macro.sv"][..], &["--verilog", "macro.sv"]] {
+        let run = sources.iapyx(args);
+        assert_eq!(run.status, REJECTED);
+        assert_eq!(
+            run.lines()[0],
+            "macro.sv:1:15: error: `default_nettype` is not allowed inside the module `top`",
+            "{}",
+            run.stderr
+        );
+        assert_eq!(run.lines().len(), 3, "{}", run.stderr);
+    }
+    let run = sources.iapyx(&["outside.sv"]);
+    assert_eq!(run.status, ACCEPTED, "{}", run.stderr);
+    assert!(run.lines().is_empty(), "{}", run.stderr);
 }
 
 #[test]

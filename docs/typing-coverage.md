@@ -452,6 +452,7 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - an index outside the declared range, or one with an `x` or a `z`, gives no element a value;
 - the rules of the body that need neither a type nor a scope, decided once for this reader and for elaboration: a `break` and a `continue` outside a loop and a `return` without a value are errors where they stand, in a statement that does not run and in a call that is not made;
 - a label before a statement names a block around it, and a `disable` of the name ends the statement, whatever its kind (IEEE 1800-2017 §9.3.5, §9.6.2);
+- the header of a `for` holds several declarations, each with a data type of its own, one named by a typedef as one that is a keyword (IEEE 1800-2017 §12.7.1, Annex A.6.8): every variable takes the type of its own declaration, a name alone after a comma the type before it, and the initializers run once, in the order written, a later one reading an earlier variable;
 - the name of a block is declared in the scope the block stands in, for the whole of that scope, before the block as after it (IEEE 1800-2017 §3.13 f), §23.9): a read of the name as a value is an error at the read wherever the statement stands, and so is a call through it; a `begin ... end` without a name opens one only where it declares something (§9.3.4), and a `for` only where its header declares its variable, as elaboration reads them; the names come from the one collection elaboration declares them from, a name the scope declares beside a block is reported once at the label of the block, the name of a type in a data declaration is still the type where a block of the scope is named the same, a `disable` of a block that does not enclose the statement is refused, and the header of the function reads the names as the body does: the default of an argument, the range of an argument the header writes or the body declares and the range of the type the function returns are errors at the name of a block of the body, and still name a type
 
 **Implemented by**
@@ -486,6 +487,7 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - `tests/typing.rs::a_block_name_is_declared_for_the_whole_of_its_scope_in_a_constant_function`
 - `tests/typing_sv.rs::a_header_of_a_constant_function_reads_the_name_of_a_block_of_its_body_as_the_body_does`
 - `tests/typing_differential.rs::a_disable_of_a_labelled_statement_matches_verilator_at_runtime`
+- `tests/typing_differential.rs::for_headers_that_declare_several_types_match_verilator_at_runtime`
 
 ### 1364-2005 §17.11, §4.8.2
 
@@ -1967,7 +1969,10 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - an operator, a conditional (its predicate too), a nested concatenation or a replication when each of its operands is, where the arm a known condition leaves is typed and not run (§11.4.11), so an unknown bit only its evaluation would produce is not seen;
 - a number literal standing as the operand never (§5.7), and inside an operator when its value holds no unknown bit;
 - and an operand whose value holds an unknown bit never, even when a later operator masks it.
-- The type of an operator's result has a two-state element when each operand's type has one
+- The type of an operator's result has a two-state element when each operand's type has one.
+- Empty braces `{}` give an unpacked array zero elements (§10.10, §10.10.2, footnote 35 of Annex A.8.1). Without an unpacked array target they are an error at the braces. A vector or string concatenation needs at least one operand (§11.4.12).
+- An assignment target reaches through parentheses, the three corners of a `min:typ:max` and the result arms of a conditional (§10.8). The predicate and items inside a concatenation have their own contexts.
+- A failed target type leaves its own diagnostic. A hierarchical target determines the meaning of its braces after resolution (§23.6).
 
 **Implemented by**
 
@@ -1978,6 +1983,8 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - `concatenated_two_state`
 - `result_vector`
 - `flag`
+- `empty_braces_of`
+- `type_before_target`
 
 **Tests**
 
@@ -1985,7 +1992,11 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - `tests/typing_sv.rs::concatenation_selects_preserve_the_state_type_of_the_operands`
 - `tests/typing_sv.rs::computed_and_cast_operands_of_a_concatenation_have_the_state_type_of_their_operands`
 - `tests/typing_sv.rs::computed_operands_without_a_value_take_their_state_from_their_types`
+- `tests/typing_sv.rs::empty_braces_are_an_error_where_no_unpacked_array_takes_them`
+- `tests/typing_sv.rs::empty_braces_an_unpacked_array_takes_are_not_reported_as_empty`
+- `tests/typing_sv.rs::the_target_of_one_assignment_does_not_excuse_the_empty_braces_of_another`
 - `tests/typing_differential.rs::known_expressions_match_both_references`
+- `tests/typing_differential.rs::empty_braces_no_unpacked_array_takes_are_refused_as_the_references_refuse_them`
 
 ### 1800-2017 §5.6.3, §20.6.1, §20.6.2, §20.9
 
@@ -2685,6 +2696,61 @@ legal under a concatenation`. Before #519 the evaluator refused
 `{3{ {0{u4}} }}` and `{2{ {0{u4}}, {0{u4}} }}` as a vector whose type
 and value had different widths. The regression is
 `tests/typing_sv.rs::a_replication_with_a_count_of_zero_is_ignored_beside_an_operand_of_a_positive_size`.
+
+### Empty braces that no unpacked array takes
+
+`{}` is the unpacked array concatenation of no elements (IEEE 1800-2017
+§10.10; footnote 35 of Annex A.8.1: it "shall not be used in any other
+form of concatenation"). An unpacked array concatenation stands only as
+the source of an assignment-like context (§10.8) whose target is an
+unpacked array, and has no self-determined type (§10.10.2); braces
+anywhere else are a vector or a string concatenation, which has at least
+one operand (§11.4.12, Annex A.8.1). So empty braces that no unpacked
+array takes are an error, which this crate reports at the braces. Before
+#1473 it read them as a vector of no operand with no diagnostic, and
+`$bits({})` as 1. Measured on 2027-01-01, each form in a module of its
+own, with `iverilog -g2012` and `verilator --lint-only -Wno-fatal`:
+
+| Form | Icarus Verilog 13.0 | Verilator 5.054 | This crate |
+|---|---|---|---|
+| `int z = {};` and `logic [7:0] z = {};` in a module | `Concatenation/replication may not have zero width in this context.` | `Unsupported/Illegal: empty queue ('{}') in this assign context` | the error, at the braces |
+| `int x; x = {};` in a constant function | the same error | the same error | the error, at the braces |
+| `return {1'b1, {}};` in a constant function | the same error | `empty queue ('{}') in this context` | the error, at the inner braces |
+| `string s = {};`, `real r = {};`, `return q == {};` for an `int q[$]` | the same error | `empty queue ('{}') in this context` | the error, at the braces |
+| `return $bits({});` in a constant function | reads it: `P = 0` | `empty queue ('{}') in this context` | the error, at the braces |
+| `localparam int P = {3{}};` | `syntax error` | `syntax error, unexpected '}'` | the error, at the inner braces |
+
+The references disagree on `$bits({})`. Icarus Verilog gives the braces
+no bits and prints 0; Verilator refuses them. The standard decides for
+the refusal: the argument of `$bits` is a data type or an expression
+(§20.6.2), the braces are no vector concatenation, which A.8.1 gives an
+operand, and as an unpacked array concatenation they have no
+self-determined type for the query to read and no array target. Neither 0
+nor 1 is a width of theirs. The last row is a syntax error in both
+references, since A.8.1 gives a replication a concatenation to repeat and
+`{}` is none; this crate parses the braces and reports them as the others.
+
+In a constant function, `q = {}` gives a queue or dynamic array zero
+elements. A fixed array parameter or formal checks that count against its
+declared size. A supplied argument takes the same context whether the
+function or any of the operands needs hierarchy resolution. The array
+rules above (§10.10) also cover defaults of formals, pattern entries and
+the initializer in `new[n](...)`. A `default` entry of a
+pattern is no assignment-like context (§10.8), so `'{default: {}}` is the
+error whatever the pattern is for, as Verilator refuses it for an
+`int q[2][$]`. What an array takes is decided for one assignment at a
+time, and the condition of a conditional and the operands beside the braces
+are read as anywhere else. A target named through a hierarchy, as the `u.a`
+of `u.a = {};`, decides once its path resolves. The regressions are
+`tests/typing_sv.rs::empty_braces_are_an_error_where_no_unpacked_array_takes_them`,
+`tests/typing_sv.rs::empty_braces_an_unpacked_array_takes_are_not_reported_as_empty`,
+`tests/typing_sv.rs::the_target_of_one_assignment_does_not_excuse_the_empty_braces_of_another`,
+`tests/elaboration.rs::empty_braces_that_no_unpacked_array_takes_are_one_error_at_the_braces`,
+`tests/elaboration.rs::what_stands_beside_the_empty_braces_of_an_array_parameter_is_still_read`,
+`tests/elaboration.rs::a_hierarchical_target_decides_what_its_empty_braces_are_once_it_resolves`
+and `tests/cli.rs::empty_braces_that_no_unpacked_array_takes_are_rejected_at_the_braces`,
+and `tests/typing_differential.rs::empty_braces_no_unpacked_array_takes_are_refused_as_the_references_refuse_them`
+runs five of the forms in both references.
 
 ### A part-select of a packed array of signed structs
 
