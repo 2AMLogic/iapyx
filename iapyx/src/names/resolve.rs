@@ -16,6 +16,7 @@
 //! is read with the object on a stack, as the predicate of an array method
 //! is with its array (§7.12).
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::rc::Rc;
@@ -1111,6 +1112,8 @@ struct ReadIn<'a> {
     /// selected, in the order of the path: the declarations after it are
     /// those of that iteration, not of the one the name is written in.
     iterations: &'a [Iteration],
+    /// Takes what each name of the path denotes, as far as it is read.
+    trace: Option<&'a RefCell<Vec<Cursor>>>,
 }
 
 /// A diagnostic that some of the instances reading a hierarchical name
@@ -5826,8 +5829,16 @@ impl Builder {
             Err(Miss::NotFound) => {}
             // Placement has already installed later bound instances. An
             // instance of a later directive clashes with this net. Report
-            // it once at the instance, even if several parents see it.
-            Ok((id, _)) if net.is_some() && self.is_bound_declaration(id) => {
+            // it once at the instance, even if several parents see it. A
+            // connection that names an interface declares no net (§25.3),
+            // as in an ordinary instantiation ([`Self::names_interface`]).
+            Ok((id, _))
+                if net.is_some()
+                    && self.is_bound_declaration(id)
+                    && !self
+                        .instance_element(&Cursor::Symbol(id))
+                        .is_some_and(|element| self.is_interface(element)) =>
+            {
                 let other = &self.symbols[id];
                 if other.scope != body
                     || other.kind == SymbolKind::Net
@@ -14392,16 +14403,14 @@ impl Builder {
     }
 
     /// What the names of `path` declare, from the first on, as far as the
-    /// scopes tell: up to the first value, whose members are of its type,
-    /// or up to a name they do not find. For a bound connection the tree
-    /// already stands. Follow the declarations in its particular instance.
+    /// scopes tell before any type is resolved: up to the first value, whose
+    /// members are of its type, or up to a name they do not find.
     fn named_by_scopes(
         &self,
         scope: ScopeId,
         file: FileId,
         path: &Path,
         rules: &ImplicitNetRules,
-        mut site: Option<InstanceId>,
     ) -> Vec<SymbolId> {
         let mut named = Vec::new();
         let mut segments = path.segments.iter().peekable();
@@ -14420,60 +14429,30 @@ impl Builder {
         let found = if rooted {
             definition()
         } else {
-            self.lookup_at(scope, &first.text, self.used(file, &first.node), site)
-                .ok()
-                .map(|(symbol, _)| symbol)
-                .or_else(|| match path.links.first() {
-                    Some(Link::Scope) => package(),
-                    Some(Link::Member) => {
-                        // An upward path in a bound connection can start
-                        // from a sibling as well as from a top-level name.
-                        let first_up = site.and_then(|reader| {
-                            self.search_upward(reader, &first.text, None)
-                                .into_iter()
-                                .next()
-                        });
-                        if let Some((Cursor::Instance(id), _)) = first_up {
-                            let instance = &self.instances[id];
-                            site = instance.parent;
-                            instance.symbol.or_else(definition)
-                        } else {
-                            definition()
-                        }
-                    }
-                    None => None,
-                })
+            lookup(
+                &self.tables(),
+                scope,
+                &first.text,
+                self.used(file, &first.node),
+            )
+            .ok()
+            .map(|(symbol, _)| symbol)
+            .or_else(|| match path.links.first() {
+                Some(Link::Scope) => package(),
+                Some(Link::Member) => definition(),
+                None => None,
+            })
         };
         let mut next = found;
         while let Some(symbol) = next {
             named.push(symbol);
             let inner = match self.symbols[symbol].kind {
                 SymbolKind::Scope => self.symbols[symbol].members,
-                SymbolKind::Element(element) => {
-                    if let Some(reader) = site {
-                        site = std::iter::successors(Some(reader), |&id| self.instances[id].parent)
-                            .find(|&id| self.instances[id].element == Some(element))
-                            .or_else(|| self.children_of_root(&self.elements[element].name));
-                    }
-                    self.element_scope(symbol)
-                }
-                // A child placed by a directive was not present when the
-                // ordinary instantiations in rules.bodies were indexed.
-                SymbolKind::Instance {
-                    target: Some(element),
-                    ..
-                } => {
-                    site = site.and_then(|reader| {
-                        let parent = self.declaring_instance(symbol, reader);
-                        self.instance_children.get(&(parent, symbol)).copied()
-                    });
-                    Some(self.elements[element].scope)
-                }
+                SymbolKind::Element(_) => self.element_scope(symbol),
                 _ => rules.bodies.get(&symbol).copied(),
             };
             next = inner.zip(segments.next()).and_then(|(inner, segment)| {
-                let &symbol = self.scopes[inner].symbols.get(&segment.text)?;
-                site.map_or(Some(symbol), |site| self.declaration_in(symbol, site))
+                self.scopes[inner].symbols.get(&segment.text).copied()
             });
         }
         named
@@ -14490,7 +14469,7 @@ impl Builder {
         path: &SyntaxNode,
         rules: &ImplicitNetRules,
     ) -> bool {
-        self.named_by_scopes(scope, file, &path::parse(path), rules, None)
+        self.named_by_scopes(scope, file, &path::parse(path), rules)
             .last()
             .and_then(|symbol| rules.bodies.get(symbol))
             .is_some_and(|&body| self.scopes[body].kind == ScopeKind::Interface)
@@ -14500,37 +14479,73 @@ impl Builder {
     /// may be. A select of an instance array, of a loop generate or of an
     /// array of interfaces is a constant (§23.6, §27.4), which no net is, and
     /// so is one of a name within a hierarchical name that the scopes do not
-    /// tell (A.9.3).
+    /// tell (A.9.3). The instance tree stands when the connections of a
+    /// `bind` directive are read: what their paths denote in the instance
+    /// `site` tells, and not the scopes alone.
     fn value_selects(
-        &self,
+        &mut self,
         scope: ScopeId,
         file: FileId,
-        path: &SyntaxNode,
+        node: &SyntaxNode,
+        usage: PathUse,
         rules: &ImplicitNetRules,
         site: Option<InstanceId>,
     ) -> Vec<SyntaxNode> {
-        let path = path::parse(path);
+        let path = path::parse(node);
         if path.segments.iter().all(|name| name.selects.is_empty()) {
             return Vec::new();
         }
         let rooted = usize::from(path.segments[0].system);
         let names = &path.segments[rooted..];
-        let named = self.named_by_scopes(scope, file, &path, rules, site);
-        let hierarchical = |symbol: SymbolId| {
-            rules.bodies.contains_key(&symbol)
-                || matches!(
-                    self.symbols[symbol].kind,
-                    SymbolKind::Instance { .. }
-                        | SymbolKind::CheckerInstance { .. }
-                        | SymbolKind::InterfacePort { .. }
-                        | SymbolKind::Scope
-                        | SymbolKind::ConditionalScope(_)
-                        | SymbolKind::Element(_)
-                )
+        let named: Vec<Cursor> = match site {
+            // One name is looked up in the scopes around it alone.
+            Some(_) if path.segments.len() == 1 => names
+                .first()
+                .and_then(|name| {
+                    let used = self.used(file, &name.node);
+                    self.lookup_at(scope, &name.text, used, site).ok()
+                })
+                .map(|(symbol, _)| Cursor::Symbol(symbol))
+                .into_iter()
+                .collect(),
+            Some(site) => self
+                .named_in_instance(scope, file, node, &path, usage, site)
+                .into_iter()
+                .skip(rooted)
+                .collect(),
+            None => self
+                .named_by_scopes(scope, file, &path, rules)
+                .into_iter()
+                .map(Cursor::Symbol)
+                .collect(),
+        };
+        let hierarchical = |cursor: &Cursor| match cursor {
+            Cursor::Scope(..)
+            | Cursor::Instance(_)
+            | Cursor::Interface { .. }
+            | Cursor::Modport(..)
+            | Cursor::Elements(_)
+            | Cursor::Package(_) => true,
+            Cursor::Symbol(symbol) => {
+                rules.bodies.contains_key(symbol)
+                    || matches!(
+                        self.symbols[*symbol].kind,
+                        SymbolKind::Instance { .. }
+                            | SymbolKind::CheckerInstance { .. }
+                            | SymbolKind::InterfacePort { .. }
+                            | SymbolKind::Scope
+                            | SymbolKind::ConditionalScope(_)
+                            | SymbolKind::Element(_)
+                    )
+            }
+            Cursor::Member(_)
+            | Cursor::TriggerState
+            | Cursor::Builtin
+            | Cursor::CoverageOption(..) => false,
         };
         let value = named
             .iter()
-            .position(|&symbol| !hierarchical(symbol))
+            .position(|cursor| !hierarchical(cursor))
             .or_else(|| {
                 names
                     .len()
@@ -14552,7 +14567,7 @@ impl Builder {
     /// of the scope (§18.12), which no net is, without one as well. A
     /// function the design declares by that name is called as any other.
     fn arguments_are_bound(
-        &self,
+        &mut self,
         scope: ScopeId,
         file: FileId,
         node: &SyntaxNode,
@@ -14573,8 +14588,23 @@ impl Builder {
             .last()
             .is_some_and(|name| name.text == builtin::RANDOMIZE)
             && {
-                let named = self.named_by_scopes(scope, file, &path, rules, site);
-                named.len() != path.segments.len() || !self.is_subprogram(named[named.len() - 1])
+                let named = match site {
+                    Some(site) => self
+                        .named_in_instance(scope, file, &callee, &path, PathUse::Call, site)
+                        .into_iter()
+                        .map(|cursor| match cursor {
+                            Cursor::Symbol(symbol) => Some(symbol),
+                            _ => None,
+                        })
+                        .collect(),
+                    None => self
+                        .named_by_scopes(scope, file, &path, rules)
+                        .into_iter()
+                        .map(Some)
+                        .collect::<Vec<_>>(),
+                };
+                named.len() != path.segments.len()
+                    || !named[named.len() - 1].is_some_and(|symbol| self.is_subprogram(symbol))
             }
     }
 
@@ -14609,7 +14639,8 @@ impl Builder {
             };
             let parts = match node.kind() {
                 PATH_EXPR => {
-                    let selects = self.value_selects(scope, file, &node, rules, site);
+                    let selects =
+                        self.value_selects(scope, file, &node, PathUse::Value, rules, site);
                     if node.child_node(SELECT).is_none() {
                         names.push((scope, node));
                     }
@@ -14630,9 +14661,14 @@ impl Builder {
                         node.children()
                             .filter(|child| child.kind() != ARG_LIST || !bound)
                             .flat_map(|child| match child.kind() {
-                                PATH_EXPR if node.kind() == CALL => {
-                                    self.value_selects(scope, file, &child, rules, site)
-                                }
+                                PATH_EXPR if node.kind() == CALL => self.value_selects(
+                                    scope,
+                                    file,
+                                    &child,
+                                    PathUse::Call,
+                                    rules,
+                                    site,
+                                ),
                                 _ => vec![child],
                             })
                             .collect(),
@@ -15688,6 +15724,7 @@ impl Builder {
                                         scope,
                                         sites,
                                         iterations: &[],
+                                        trace: None,
                                     };
                                     match this.outside_last(&cursor, first, text, usage, read_in) {
                                         Some(problem) => {
@@ -15763,9 +15800,9 @@ impl Builder {
         usage: PathUse,
         site: Option<InstanceId>,
     ) -> Resolved {
-        let Some(first) = parsed.segments.first() else {
+        if parsed.segments.is_empty() {
             return Resolved::single(None, None);
-        };
+        }
         let text = parsed.text();
         // An instance select is read where the name is written, in each
         // instance of its element that reads it (§23.6). The type arguments
@@ -15780,56 +15817,9 @@ impl Builder {
             scope,
             sites: &sites,
             iterations: &[],
+            trace: None,
         };
-        let mut head = match first.keyword {
-            // `local::` is allowed in an inline constraint only, where the
-            // name is read before this (IEEE 1800 Annex A, footnote 43).
-            Some("local") if parsed.links.first() == Some(&Link::Scope) => {
-                self.error(
-                    file,
-                    first.node.text_range(),
-                    format!(
-                        "`local::` is used outside an inline constraint of `randomize()` ({text})"
-                    ),
-                );
-                return Resolved::single(None, None);
-            }
-            Some("this") if parsed.links.first() == Some(&Link::Member) => {
-                Head::Lexical(self.class_context(scope, file, first, &text, false))
-            }
-            Some("super") if parsed.links.first() == Some(&Link::Member) => {
-                Head::Lexical(self.class_context(scope, file, first, &text, true))
-            }
-            _ if first.system
-                && first.text == "$unit"
-                && parsed.links.first() == Some(&Link::Scope) =>
-            {
-                Head::Lexical(Some(Cursor::Scope(self.unit, None)))
-            }
-            _ if first.system && first.text == "$root" => {
-                Head::Lexical(Some(Cursor::Instance(ROOT)))
-            }
-            _ if first.system => {
-                self.error(
-                    file,
-                    first.node.text_range(),
-                    format!(
-                        "`{}` is a system name and has no member ({text})",
-                        first.text
-                    ),
-                );
-                return Resolved::single(None, None);
-            }
-            _ if parsed.links.first() == Some(&Link::Scope) => {
-                Head::Lexical(self.scope_link(scope, file, node, parsed, usage, &text))
-            }
-            _ => {
-                // A name alone is looked up in the scopes around it, and only
-                // a target instance is searched in the enclosing instances.
-                let simple = parsed.segments.len() == 1 && self.in_bind != InBind::Instance;
-                self.head(scope, file, &text, first, site, simple)
-            }
-        };
+        let mut head = self.path_head(scope, file, node, parsed, usage, site);
         // Even readers that reach the same declaration can supply different
         // indices, or different type arguments. Keep their results separate
         // until the diagnostics are combined.
@@ -15869,6 +15859,115 @@ impl Builder {
                 .follow_each(found, &text, indexed, read)
                 .compact_sites(),
         }
+    }
+
+    /// Where the first name of a path of [`Self::resolve_hierarchical`] gets
+    /// to.
+    fn path_head(
+        &mut self,
+        scope: ScopeId,
+        file: FileId,
+        node: &SyntaxNode,
+        parsed: &Path,
+        usage: PathUse,
+        site: Option<InstanceId>,
+    ) -> Head {
+        let first = &parsed.segments[0];
+        let text = parsed.text();
+        match first.keyword {
+            // `local::` is allowed in an inline constraint only, where the
+            // name is read before this (IEEE 1800 Annex A, footnote 43).
+            Some("local") if parsed.links.first() == Some(&Link::Scope) => {
+                self.error(
+                    file,
+                    first.node.text_range(),
+                    format!(
+                        "`local::` is used outside an inline constraint of `randomize()` ({text})"
+                    ),
+                );
+                Head::Lexical(None)
+            }
+            Some("this") if parsed.links.first() == Some(&Link::Member) => {
+                Head::Lexical(self.class_context(scope, file, first, &text, false))
+            }
+            Some("super") if parsed.links.first() == Some(&Link::Member) => {
+                Head::Lexical(self.class_context(scope, file, first, &text, true))
+            }
+            _ if first.system
+                && first.text == "$unit"
+                && parsed.links.first() == Some(&Link::Scope) =>
+            {
+                Head::Lexical(Some(Cursor::Scope(self.unit, None)))
+            }
+            _ if first.system && first.text == "$root" => {
+                Head::Lexical(Some(Cursor::Instance(ROOT)))
+            }
+            _ if first.system => {
+                self.error(
+                    file,
+                    first.node.text_range(),
+                    format!(
+                        "`{}` is a system name and has no member ({text})",
+                        first.text
+                    ),
+                );
+                Head::Lexical(None)
+            }
+            _ if parsed.links.first() == Some(&Link::Scope) => {
+                Head::Lexical(self.scope_link(scope, file, node, parsed, usage, &text))
+            }
+            _ => {
+                // A name alone is looked up in the scopes around it, and only
+                // a target instance is searched in the enclosing instances.
+                let simple = parsed.segments.len() == 1 && self.in_bind != InBind::Instance;
+                self.head(scope, file, &text, first, site, simple)
+            }
+        }
+    }
+
+    /// What each name of `parsed` denotes in the instance `site`, as far as
+    /// the path is read there: from the start the walk of the references
+    /// reads it from, past the nearer ones that lack the rest of the path
+    /// (§23.8). That walk reports the path, so this reports nothing.
+    fn named_in_instance(
+        &mut self,
+        scope: ScopeId,
+        file: FileId,
+        node: &SyntaxNode,
+        parsed: &Path,
+        usage: PathUse,
+        site: InstanceId,
+    ) -> Vec<Cursor> {
+        let diagnostics = self.diagnostics.len();
+        let references = self.references.len();
+        let components = self.virtual_components.borrow().len();
+        let starts = match self.path_head(scope, file, node, parsed, usage, Some(site)) {
+            Head::Lexical(cursor) => cursor.map_or_else(Vec::new, one),
+            Head::Each(found) | Head::Downward(found) => found
+                .into_iter()
+                .next()
+                .map_or_else(Vec::new, |(_, starts)| starts),
+        };
+        let trace = RefCell::new(Vec::new());
+        if !starts.is_empty() {
+            let text = parsed.text();
+            let read = |this: &mut Self, start, text: &str, sites: &[InstanceId]| {
+                trace.borrow_mut().clear();
+                let read_in = ReadIn {
+                    scope,
+                    sites,
+                    iterations: &[],
+                    trace: Some(&trace),
+                };
+                this.follow(start, parsed, node, file, text, usage, read_in, Vec::new())
+            };
+            let (start, ..) = self.choose(site, &starts, &text, &read);
+            read(self, start, &text, &[site]);
+        }
+        self.diagnostics.truncate(diagnostics);
+        self.references.truncate(references);
+        self.virtual_components.borrow_mut().truncate(components);
+        trace.into_inner()
     }
 
     /// Whether a path is read once for all the instances that read it or
@@ -16001,6 +16100,9 @@ impl Builder {
             let Some(current) = cursor else {
                 break;
             };
+            if let Some(trace) = read_in.trace {
+                trace.borrow_mut().push(current.clone());
+            }
             let segment = &parsed.segments[index];
             let previous = &parsed.segments[index - 1];
             if through.is_none() {
@@ -16473,6 +16575,9 @@ impl Builder {
                 Vec::new()
             };
             cursor = stepped;
+        }
+        if let Some((trace, last)) = read_in.trace.zip(cursor.as_ref()) {
+            trace.borrow_mut().push(last.clone());
         }
         // The last name's own index selects an element too (§23.6).
         if let Some((current, last)) = cursor.as_ref().zip(parsed.segments.last()) {
@@ -17599,6 +17704,7 @@ impl Builder {
             Read::Each(read) => {
                 let mut found = Vec::new();
                 let mut missing = Vec::new();
+                let mut upward = false;
                 for (reader, read) in read {
                     let cursor = match read {
                         Ok(symbol) => self
@@ -17618,13 +17724,20 @@ impl Builder {
                             if starts.is_empty() {
                                 missing.push((reader, miss));
                             }
+                            upward |= !starts.is_empty();
                             starts
                         }
                     };
                     found.push((reader, starts));
                 }
                 self.miss_in(file, &first.node, &first.text, text, missing);
-                return Head::Downward(found);
+                // Readers that search upward can reach one declaration in
+                // different instances: each keeps what it found.
+                return if upward {
+                    Head::Each(found)
+                } else {
+                    Head::Downward(found)
+                };
             }
         };
         if let Ok(symbol) = found {

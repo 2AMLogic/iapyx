@@ -22489,6 +22489,174 @@ fn a_bind_target_is_not_hidden_by_a_bound_net() {
     }
 }
 
+/// The index of a connection is read on the path the connection takes: the
+/// upward search of the target instance passes over a scope that lacks the
+/// rest of the name (§23.8), and an unrelated definition is no part of it.
+#[test]
+fn a_bind_index_is_classified_on_the_path_the_connection_reads() {
+    let program = |modules: &str, top: &str, actual: &str| {
+        resolve(&format!(
+            "module sub(input wire x); endmodule\nmodule cpu; endmodule\n\
+             module leaf; wire f; endmodule\n{modules}\n\
+             module top; typedef struct packed {{logic f;}} item; {top} endmodule\n\
+             bind cpu sub s({actual});"
+        ))
+    };
+    let constant = |design: &Design| {
+        one_error(design, &["`i` is not declared"]);
+        assert!(!design.symbols_of(body(design, "cpu")).contains_key("i"));
+        assert_eq!(reference(design, "i").target, None);
+    };
+    let value = |design: &Design, actual: &str| {
+        clean(design);
+        let net = design.symbols_of(body(design, "cpu"))["i"];
+        assert_eq!(design.symbol(net).kind, SymbolKind::Net);
+        assert_eq!(target(design, "i"), Target::Symbol(net), "{actual}");
+        assert!(matches!(target(design, actual), Target::Member(_)));
+    };
+    // A definition with the name of a generate block.
+    let block = "cpu c(); g unused(); if (1) begin : g leaf data[1:0](); end";
+    for actual in ["g.data[i].f", "top.g.data[i].f", "$root.top.g.data[i].f"] {
+        let design = program("module g; wire [1:0] data; endmodule", block, actual);
+        constant(&design);
+        assert_eq!(
+            reference(&design, actual).instance,
+            Some(instance_at(&design, "top.data"))
+        );
+    }
+    let block = "cpu c(); g unused(); if (1) begin : g item [1:0] data; end";
+    for actual in ["g.data[i].f", "top.g.data[i].f"] {
+        let module = "module g; leaf data[1:0](); endmodule";
+        value(&program(module, block, actual), actual);
+    }
+    // A value an enclosing instance declares.
+    for actual in ["data[i].f", "top.data[i].f", "$root.top.data[i].f"] {
+        value(&program("", "cpu c(); item [1:0] data;", actual), actual);
+    }
+    // A system name has no members to follow.
+    one_error(
+        &program("", "cpu c();", "$foo.data[i]"),
+        &["`$foo` is a system name and has no member"],
+    );
+    // The nearer `data` has no `f`.
+    let wire = "module mid; wire [1:0] data; cpu c(); endmodule";
+    constant(&program(wire, "mid m(); leaf data[1:0]();", "data[i].f"));
+    let array = "module empty; endmodule module mid; empty data[1:0](); cpu c(); endmodule";
+    value(
+        &program(array, "mid m(); item [1:0] data;", "data[i].f"),
+        "data[i].f",
+    );
+    // The two readers of one connection take different paths.
+    let mid = "module mid; leaf data[1:0](); cpu c(); endmodule";
+    let design = program(mid, "mid m(); cpu c(); item [1:0] data;", "data[i].f");
+    one_error(&design, &["`i` is not declared in the instance `top.m.c`"]);
+    let net = design.symbols_of(body(&design, "cpu"))["i"];
+    for site in &reference(&design, "i").sites {
+        let declared = site.instance == instance_at(&design, "top.c");
+        assert_eq!(site.target, declared.then_some(Target::Symbol(net)));
+    }
+}
+
+/// A function of the name `randomize` is called as any other, where an
+/// upward path reaches it as well.
+#[test]
+fn the_arguments_of_an_upward_call_in_a_bind_declare_nets() {
+    for actual in ["g.randomize(q)", "top.g.randomize(q)"] {
+        let design = resolve(&format!(
+            "module sub(input wire x); endmodule\nmodule cpu; endmodule\n\
+             module top; cpu c(); if (1) begin : g\n\
+             function logic randomize(input logic a); return a; endfunction end endmodule\n\
+             bind cpu sub s({actual});"
+        ));
+        clean(&design);
+        let net = design.symbols_of(body(&design, "cpu"))["q"];
+        assert_eq!(target(&design, "q"), Target::Symbol(net), "{actual}");
+    }
+}
+
+/// An interface port connects to an interface instance and to no net
+/// (§25.3), though a later directive places the instance.
+#[test]
+fn a_bind_connects_an_interface_that_a_later_bind_places() {
+    let program = |sub: &str, binds: &[&str]| {
+        resolve(&format!(
+            "interface bus; wire y; endinterface\nmodule dst; endmodule\n{sub}\n\
+             module cpu; endmodule\nmodule top; cpu c(), d(); endmodule\n{}",
+            binds.join("\n")
+        ))
+    };
+    let sub = "module sub(bus q); wire r = q.y; endmodule";
+    let place = "bind cpu bus q();";
+    for connection in ["q", ".q(q)", ".q", ".*"] {
+        let connect = format!("bind cpu sub s({connection});");
+        for binds in [[&connect, place], [place, &connect]] {
+            let design = program(sub, &binds);
+            clean(&design);
+            let cpu = body(&design, "cpu");
+            let bus = design.symbols_of(cpu)["q"];
+            assert!(matches!(
+                design.symbol(bus).kind,
+                SymbolKind::Instance { .. }
+            ));
+            let text = if connection == ".*" { ".*" } else { "q" };
+            assert!(
+                read_in_scope(&design, cpu, text).contains(&Some(Target::Symbol(bus))),
+                "{connection}"
+            );
+            let y = design.symbols_of(body(&design, "bus"))["y"];
+            assert_eq!(target(&design, "q.y"), Target::Symbol(y));
+            assert!(has_instance(&design, "top.c.q"));
+            assert!(has_instance(&design, "top.d.q"));
+        }
+    }
+    // The instance of a module clashes, in the target that has it alone.
+    let sub = "module sub(input wire x); endmodule";
+    let module = "bind top.d dst q();";
+    one_error(
+        &program(
+            sub,
+            &["bind top.d sub s(q);", "bind top.c bus q();", module],
+        ),
+        &["t.sv:8:", "`q` clashes with a net"],
+    );
+}
+
+/// Each instance that reads a name upward keeps the instance it reached,
+/// though one of them has a later declaration of the name and the other has
+/// none (§23.8, §23.11).
+#[test]
+fn a_bind_into_one_instance_keeps_the_upward_reads_of_each() {
+    for directive in [
+        "bind top.a.c sub s(x);",
+        "bind top.b.c sub s(x);",
+        "bind cpu sub s(x);",
+        "bind top.a.c sub s(z);",
+    ] {
+        let design = resolve(&format!(
+            "module sub(input wire x); endmodule\nmodule dst; wire y; endmodule\n\
+             module cpu; wire v = x.y; endmodule\nmodule wrap; cpu c(); dst x(); endmodule\n\
+             module top; wrap a(), b(); endmodule\n{directive}"
+        ));
+        clean(&design);
+        let read = reference(&design, "x.y");
+        let y = Some(Target::Symbol(design.symbols_of(body(&design, "dst"))["y"]));
+        let at = |path: &str| instance_at(&design, path);
+        let sites: Vec<_> = read
+            .sites
+            .iter()
+            .map(|site| (site.instance, site.target, site.descended))
+            .collect();
+        assert_eq!(
+            sites,
+            [
+                (at("top.a.c"), y, Some(at("top.a.x"))),
+                (at("top.b.c"), y, Some(at("top.b.x"))),
+            ],
+            "{directive}"
+        );
+    }
+}
+
 /// An instance array needs a constant index even if another instance of
 /// the same module has a value of that name (§23.6).
 #[test]

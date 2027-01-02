@@ -12189,6 +12189,41 @@ fn bind_directives_agree_with_verilator() {
                 ours: &["`q` is not declared, and `default_nettype none` forbids an implicit net"],
             },
             Port {
+                name: "an_index_of_an_instance_array_in_a_generate_block",
+                program: concat!(
+                    "module g; wire [1:0] data; endmodule\n",
+                    "module sub(input wire x); endmodule\nmodule cpu; endmodule\n",
+                    "module leaf; wire f; endmodule\n",
+                    "module top; cpu c(); g unused();\n",
+                    "if (1) begin : g leaf data[1:0](); end endmodule\n",
+                    "bind cpu sub s(g.data[i].f);\n",
+                ),
+                verilator: "Can't find definition of variable: 'i'",
+                ours: &["`i` is not declared"],
+            },
+            Port {
+                name: "an_interface_that_a_later_bind_places",
+                program: concat!(
+                    "interface bus; wire y; endinterface\n",
+                    "module sub(bus q); wire r = q.y; endmodule\nmodule cpu; endmodule\n",
+                    "module top; cpu c(); endmodule\n",
+                    "bind cpu sub s(q);\nbind cpu bus q();\n",
+                ),
+                verilator: "",
+                ours: &[],
+            },
+            Port {
+                name: "an_interface_that_an_earlier_bind_places",
+                program: concat!(
+                    "interface bus; wire y; endinterface\n",
+                    "module sub(bus q); wire r = q.y; endmodule\nmodule cpu; endmodule\n",
+                    "module top; cpu c(); endmodule\n",
+                    "bind cpu bus q();\nbind cpu sub s(q);\n",
+                ),
+                verilator: "",
+                ours: &[],
+            },
+            Port {
                 name: "a_bind_target_with_no_instances",
                 program: concat!(
                     "module sub(input wire x); endmodule\nmodule cpu; endmodule\n",
@@ -12399,6 +12434,17 @@ fn bind_disagreements_with_verilator_follow_the_standard() {
                     "module dst; typedef struct packed {logic f;} item; item [1:0] data; endmodule\n",
                     "module top; cpu a(); endmodule\n",
                     "bind cpu dst d(); bind cpu sub s(d.data[i].f);\n",
+                ),
+                verilator: "Can't find definition of variable: 'i'",
+                ours: &[],
+            },
+            Port {
+                name: "an_index_of_a_value_an_enclosing_instance_declares",
+                program: concat!(
+                    "module sub(input wire x); endmodule\nmodule cpu; endmodule\n",
+                    "module top; typedef struct packed {logic f;} item; item [1:0] data;\n",
+                    "cpu c(); endmodule\n",
+                    "bind cpu sub s(data[i].f);\n",
                 ),
                 verilator: "Can't find definition of variable: 'i'",
                 ours: &[],
