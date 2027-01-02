@@ -24176,38 +24176,31 @@ fn a_hierarchical_name_in_a_constant_expression_is_rejected_where_it_stands() {
     ));
     assert!(found.diagnostics.is_empty(), "{}", found.render());
     assert_eq!(top_parameter(&found, "T"), Some(Const::int(4, 32, true)));
-    for (program, at, code, what) in [(
-        concat!(
-            "module top;\n",
-            "  parameter int A[2] = '{1, 2};\n",
-            "  parameter X = A.x;\n",
-            "endmodule\n",
-        ),
-        "top.sv:3:19",
-        Code::Parameter,
-        "`x` is not a method of a value of type `int $ [0:1]`",
-    )] {
-        let found = systemverilog(program);
-        let errors = problems(&found, Severity::Error);
-        assert!(
-            has(&errors, &format!("{at}: {what}")),
-            "{program}\n{}",
-            found.render()
-        );
-        assert!(
-            found
-                .diagnostics
-                .iter()
-                .any(|diagnostic| diagnostic.code == code && diagnostic.message.starts_with(what)),
-            "{program}\n{}",
-            found.render()
-        );
-        assert!(
-            !has(&errors, "is a hierarchical name"),
-            "{program}\n{}",
-            found.render()
-        );
-    }
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  parameter int A[2] = '{1, 2};\n",
+        "  parameter X = A.x;\n",
+        "endmodule\n",
+    ));
+    let what = "`x` is not a method of a value of type `int $ [0:1]`";
+    let errors = problems(&found, Severity::Error);
+    assert!(
+        has(&errors, &format!("top.sv:3:19: {what}")),
+        "{}",
+        found.render()
+    );
+    assert!(
+        found.diagnostics.iter().any(|diagnostic| {
+            diagnostic.code == Code::Parameter && diagnostic.message.starts_with(what)
+        }),
+        "{}",
+        found.render()
+    );
+    assert!(
+        !has(&errors, "is a hierarchical name"),
+        "{}",
+        found.render()
+    );
     // A method of a string the typing evaluator reads, `atoi` (IEEE 1800-2017
     // §6.16.9), is read where a constant is: the leading digits of `"abc"`
     // are none, so the value is 0, and nothing is reported.

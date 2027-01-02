@@ -1808,14 +1808,13 @@ table, under a heading that names the row: `What is not elaborated` and
 
 ### Packages and imports
 
+**What is not elaborated**
+
 - The parameters, the typedefs and the constant functions of a package are read by `pkg::name` and through an import, wherever a constant expression or a declaration reads one: a parameter, an override, a `defparam` value, a dimension, a generate construct, a port, an argument and the value of a type parameter. A process and a continuous assignment read a parameter of a package as its value; the design has no object for it. A parameter of a package is a localparam (IEEE 1800-2017 §6.20.4).
 - An import, explicit or wildcard, stands in a module header, in a module body, in a generate block, in a package or in the compilation unit, and supplies its names from there on (§26.3). A scope is searched for its own declarations, then its explicit imports, then its wildcard imports, then the scope around it. A package exports what it imports by `export p::x`, `export p::*` and `export *::*` (§26.6), the last two the names it uses alone.
 - A constant function of a package reads the names of its package and never those of the caller, and an error in its body is reported in the file of the package.
 - Errors of the design, each where it stands: a package nothing declares or declared after the use, a name the package does not declare or export, a name two wildcard imports supply, an explicit import of a name the scope declares or imports from elsewhere, a declaration of a name after a use of it imported it, an export of a name the package does not import, and a write to a parameter of a package.
-- The references disagree on eight of these. See [the comparison](elaboration-coverage/disagreements/178-packages.md).
-
-**What is not elaborated**
-
+- The references disagree on [a package declared after its use](elaboration-coverage/disagreements/178-package-declared-after-its-use.md), [an ambiguous name](elaboration-coverage/disagreements/178-ambiguous-wildcard-imports.md), [an explicit import beside a wildcard one](elaboration-coverage/disagreements/178-explicit-import-beside-a-wildcard.md), [an import of a name the scope declares](elaboration-coverage/disagreements/178-explicit-import-of-a-declared-name.md), [a declaration after the use](elaboration-coverage/disagreements/178-declaration-after-an-imported-use.md), [two imports of one name](elaboration-coverage/disagreements/178-two-explicit-imports-of-one-name.md), [a name that is not exported](elaboration-coverage/disagreements/178-imported-name-a-package-does-not-export.md) and [an exported name read as `pkg::name`](elaboration-coverage/disagreements/178-exported-name-by-its-package.md).
 - The variables, the nets, the events and the tasks of a package, and every other item that is no parameter, typedef or function: reported where the package declares one and where a name of one is used.
 - A call, as the design runs, of a function of a package.
 - A typedef of a `struct`, a `union` or an `enum` of a package, and the names of the `enum`.
