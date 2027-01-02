@@ -80,6 +80,8 @@ pub fn parse_in(source: &str, language: Language) -> Parse {
         offered_again: None,
         depth: 0,
         nest: 0,
+        cut_at: None,
+        body_ends: Vec::new(),
         assertion_context: None,
         in_return_or_call_args: false,
         production: 0,
@@ -163,6 +165,14 @@ struct Parser<'s> {
     depth: usize,
     /// Nesting depth of statements and generate items, bounded by `MAX_NEST`.
     nest: usize,
+    /// The token at which a construct that lacks its closer was cut short
+    /// because a description opens there. A module or an interface that
+    /// opens at that token is no item of the bodies around the construct:
+    /// see `description`.
+    cut_at: Option<usize>,
+    /// The keywords that close the module, interface and program bodies
+    /// being read, outermost first: see `description`.
+    body_ends: Vec<SyntaxKind>,
     /// The assertion grammar in use, if any. Both grammars allow sequence
     /// repetition, but they differ in the operators an operand can contain.
     assertion_context: Option<AssertionContext>,
@@ -437,6 +447,9 @@ impl<'s> Parser<'s> {
         } else {
             kind.name().to_string()
         };
+        if is_closer(kind) && self.at_end_of_description() {
+            self.cut_at = Some(self.raw());
+        }
         self.error(format!("expected {expected}, found {}", self.found()));
         false
     }
@@ -858,6 +871,23 @@ fn writes_call_result(events: &[Event]) -> bool {
     false
 }
 
+/// Whether a keyword closes a construct that holds items or statements.
+fn is_closer(kind: SyntaxKind) -> bool {
+    kind.is_block_end()
+        || kind.is_verification_end()
+        || matches!(
+            kind,
+            KW_endfunction
+                | KW_endtask
+                | KW_endgenerate
+                | KW_endspecify
+                | KW_endcase
+                | KW_endmodule
+                | KW_endinterface
+                | KW_endpackage
+        )
+}
+
 /// Whether a token is a compound assignment operator.
 fn is_compound_assignment(kind: SyntaxKind) -> bool {
     kind.compound_assignment_operator().is_some()
@@ -1013,9 +1043,23 @@ impl<'s> Parser<'s> {
         if self.is_sv() {
             self.opt_timeunit_decls();
         }
-        while !self.at_any(&[end, EOF]) && !self.at_description_outside(kind) {
+        // A construct of the body that lacks its closer ends at the next
+        // description. Its closer is missing, so the closer of the body
+        // is as likely read into it, and a module or an interface that
+        // opens there is read as the next description and not as an item
+        // of this body, which would take every description after it too.
+        // A body declared in another ends at the keyword that closes
+        // that one: it lacks its own, and is reported for it there.
+        let outer = self.body_ends.len();
+        self.body_ends.push(end);
+        while !self.at_any(&[end, EOF])
+            && !self.at_description_outside(kind)
+            && self.cut_at != Some(self.raw())
+            && !self.body_ends[..outer].contains(&self.kind())
+        {
             self.body_item(kind);
         }
+        self.body_ends.truncate(outer);
         self.expect(end);
         self.complete_definition(mark);
     }
@@ -1029,6 +1073,41 @@ impl<'s> Parser<'s> {
         }
         self.complete(mark);
         self.eat(SEMI);
+    }
+
+    /// The kind of the module or interface declaration that opens at the
+    /// current token as an item of a `body`: a module holds modules and
+    /// interfaces (§A.1.4 `non_port_module_item` of IEEE 1800, §23.4), an
+    /// interface holds interfaces and no module (§A.1.6
+    /// `non_port_interface_item`, §25.3). `interface class` opens a class
+    /// (§A.1.2). IEEE 1364-2005 nests neither (§A.1.4).
+    fn nested_declaration_at(&self, body: SyntaxKind) -> Option<SyntaxKind> {
+        if !self.is_sv() {
+            return None;
+        }
+        match (body, self.kind()) {
+            (MODULE_DECL, KW_module | KW_macromodule) => Some(MODULE_DECL),
+            (MODULE_DECL | INTERFACE_DECL, KW_interface) if self.nth(1) != KW_class => {
+                Some(INTERFACE_DECL)
+            }
+            _ => None,
+        }
+    }
+
+    /// A module or an interface declared as an item of a body, after the
+    /// attribute instances of the item. Declarations nest without a bound
+    /// in the grammar, so the depth is counted as it is for statements.
+    fn nested_declaration(&mut self, kind: SyntaxKind) {
+        if !self.enter_nest() {
+            return;
+        }
+        let end = if kind == INTERFACE_DECL {
+            KW_endinterface
+        } else {
+            KW_endmodule
+        };
+        self.description(kind, end);
+        self.leave_nest();
     }
 
     /// An external design-unit declaration (§A.1.2 of IEEE 1800). Its
@@ -1168,9 +1247,8 @@ impl<'s> Parser<'s> {
         }
         let mut type_param = false;
         while !self.at_any(&[RPAREN, EOF]) {
-            let before = self.raw();
             self.param_decl_or_assign(&mut type_param);
-            if !self.eat(COMMA) || self.raw() == before {
+            if !self.eat(COMMA) {
                 break;
             }
             if self.at(RPAREN) {
@@ -1340,7 +1418,6 @@ impl<'s> Parser<'s> {
             if self.at(RPAREN) && (!after_comma || !non_ansi) {
                 break;
             }
-            let before = self.raw();
             self.reset_suppress();
             if non_ansi && self.at_any(&[COMMA, RPAREN]) {
                 empty_slot.get_or_insert(self.range());
@@ -1351,7 +1428,7 @@ impl<'s> Parser<'s> {
             } else {
                 self.port_or_decl(&mut verilog_ports);
             }
-            if !self.eat(COMMA) || self.raw() == before {
+            if !self.eat(COMMA) {
                 break;
             }
             after_comma = true;
@@ -1531,7 +1608,10 @@ impl<'s> Parser<'s> {
             | (INTERFACE_DECL, Some((_, kind @ (INTERFACE_DECL | PROGRAM_DECL)))) => {
                 self.extern_declaration(kind);
             }
-            _ => self.item_content(),
+            _ => match self.nested_declaration_at(body) {
+                Some(kind) => self.nested_declaration(kind),
+                None => self.item_content(),
+            },
         }
         self.complete(mark);
     }
@@ -1814,9 +1894,8 @@ impl<'s> Parser<'s> {
     /// `name = expression {, name = expression}`.
     fn param_assigns(&mut self) {
         loop {
-            let before = self.raw();
             self.param_assign(false);
-            if !self.eat(COMMA) || self.raw() == before {
+            if !self.eat(COMMA) {
                 break;
             }
             if self.at_any(&[SEMI, EOF]) {
@@ -1954,7 +2033,6 @@ impl<'s> Parser<'s> {
         ends_list: fn(&mut Self) -> bool,
     ) {
         loop {
-            let before = self.raw();
             let item = self.start(DECL_ITEM);
             self.operand_attributes();
             if self.at_any(&[IDENT, ESCAPED_IDENT]) {
@@ -1972,7 +2050,7 @@ impl<'s> Parser<'s> {
                 // header of a `for` (§A.6.8).
                 break;
             }
-            if !self.eat(COMMA) || self.raw() == before {
+            if !self.eat(COMMA) {
                 break;
             }
             if self.at(SEMI) {
@@ -2511,13 +2589,12 @@ impl<'s> Parser<'s> {
     /// `instance {, instance}`, each `[name [range]] ( connections )`.
     fn instances(&mut self, mut primitive: bool) {
         loop {
-            let before = self.raw();
             // The first instance with too few terminals is the one report.
             primitive &= !self.instance(Self::expr, primitive);
             if !self.eat(COMMA) {
                 break;
             }
-            if self.raw() == before || self.at(SEMI) {
+            if self.at(SEMI) {
                 break;
             }
         }
@@ -2714,10 +2791,9 @@ impl<'s> Parser<'s> {
         let list = self.start(ARG_LIST);
         self.expect(LPAREN);
         while !self.at_any(&[RPAREN, EOF]) {
-            let before = self.raw();
             self.reset_suppress();
             self.tf_port(true);
-            if !self.eat(COMMA) || self.raw() == before {
+            if !self.eat(COMMA) {
                 break;
             }
         }
@@ -3435,10 +3511,9 @@ impl<'s> Parser<'s> {
             }
         } else {
             while !self.at_any(&[RPAREN, EOF]) {
-                let before = self.raw();
                 self.reset_suppress();
                 self.udp_port_decl();
-                if !self.eat(COMMA) || self.raw() == before {
+                if !self.eat(COMMA) {
                     break;
                 }
             }

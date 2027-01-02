@@ -972,7 +972,6 @@ impl<'s> Parser<'s> {
         let list = self.start(ARG_LIST);
         self.expect(LPAREN);
         while !self.at_any(&[RPAREN, EOF]) {
-            let before = self.raw();
             self.reset_suppress();
             let port = self.start(TF_PORT);
             self.attributes();
@@ -1003,7 +1002,7 @@ impl<'s> Parser<'s> {
             }
             self.complete(item);
             self.complete(port);
-            if !self.eat(COMMA) || self.raw() == before {
+            if !self.eat(COMMA) {
                 break;
             }
         }
@@ -1909,7 +1908,6 @@ impl<'s> Parser<'s> {
     /// read in its place and nothing lowers it.
     pub(super) fn for_assignment_list(&mut self, clause: ForClause) {
         loop {
-            let before = self.raw();
             if clause == ForClause::Initialization && self.at_for_variable_declaration() {
                 self.error(
                     "a declaration cannot follow an assignment in the initialization of a `for` header (IEEE 1800 Annex A.6.8)",
@@ -1924,7 +1922,7 @@ impl<'s> Parser<'s> {
             } else {
                 self.for_header_assignment(clause, Self::lvalue);
             }
-            if !self.eat(COMMA) || self.raw() == before {
+            if !self.eat(COMMA) {
                 break;
             }
             self.reset_suppress();
@@ -2260,7 +2258,7 @@ impl<'s> Parser<'s> {
                 self.retype(mark, ERROR);
             }
             self.complete(item);
-            if !self.eat(COMMA) || self.raw() == before {
+            if !self.eat(COMMA) {
                 break;
             }
         }

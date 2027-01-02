@@ -7,8 +7,8 @@ use iapyx_syntax::SyntaxKind::{DECL_ITEM, INSTANTIATION, PATH_EXPR};
 
 use super::build::{BindForm, Builder};
 use super::{
-    path, ElementId, Instance, InstanceId, ScopeId, ScopeKind, SymbolId, SymbolKind, TextRange,
-    ROOT,
+    path, ElementId, ElementKind, Instance, InstanceId, ScopeId, ScopeKind, SymbolId, SymbolKind,
+    TextRange, ROOT,
 };
 use crate::elab::{self, plan};
 
@@ -103,8 +103,15 @@ impl Builder {
             })
             .chain(self.elements_a_bind_instantiates())
             .collect();
+        self.instantiate_nested_modules(&instantiated);
+        // A module or an interface declared in a body is no top-level
+        // instance: its instances are in the instances of that body (§23.4).
         let roots: Vec<_> = (0..self.elements.len())
-            .filter(|id| self.elements[*id].kind.is_instantiated() && !instantiated.contains(id))
+            .filter(|id| {
+                self.elements[*id].kind.is_instantiated()
+                    && !instantiated.contains(id)
+                    && !self.is_nested(*id)
+            })
             .collect();
         // An interface written as a typed declarator (bus b;) has default
         // parameters. Its declaration becomes an instance during type lookup,
@@ -144,6 +151,32 @@ impl Builder {
         self.place_bound_instances(&bodies);
         self.order_instances();
         self.read_bound_instances();
+    }
+
+    /// A portless nested module with no explicit instantiation anywhere
+    /// always denotes its implicit instance (§23.4), even in bodies the
+    /// plan does not elaborate. If there is an instantiation, its generate
+    /// branch can be inactive. Keep the declaration in that case and
+    /// decide for each parent in `instantiate`.
+    fn instantiate_nested_modules(&mut self, instantiated: &BTreeSet<ElementId>) {
+        for symbol in &mut self.symbols {
+            let SymbolKind::Element(element) = symbol.kind else {
+                continue;
+            };
+            let declared = &self.elements[element];
+            if matches!(
+                declared.kind,
+                ElementKind::Module | ElementKind::Macromodule
+            ) && self.scopes[declared.scope].parent != Some(self.unit)
+                && declared.port_order.is_empty()
+                && !instantiated.contains(&element)
+            {
+                symbol.kind = SymbolKind::Instance {
+                    target: Some(element),
+                    gate: false,
+                };
+            }
+        }
     }
 
     /// The elements the `bind` directives that are read instantiate (IEEE
@@ -289,6 +322,17 @@ impl Builder {
         bodies
     }
 
+    /// The static tree shares one declaration across the iterations or
+    /// array elements that repeat it. Include an implicit child if any
+    /// corresponding scope in the plan has one (§23.4).
+    fn has_implicit_child(&self, parent: InstanceId, name: &str) -> bool {
+        self.plan.as_ref().is_some_and(|plan| {
+            self.instance_scopes[parent]
+                .iter()
+                .any(|&scope| plan.scopes[scope].implicit_nested_modules.contains(name))
+        })
+    }
+
     pub(super) fn instantiate(
         &mut self,
         element: ElementId,
@@ -364,12 +408,17 @@ impl Builder {
             let symbols: Vec<_> = self.scopes[scope].symbols.values().copied().collect();
             for symbol in symbols {
                 let decl = &self.symbols[symbol];
-                let SymbolKind::Instance {
-                    target: Some(child),
-                    gate: false,
-                } = decl.kind
-                else {
-                    continue;
+                let child = match decl.kind {
+                    SymbolKind::Instance {
+                        target: Some(child),
+                        gate: false,
+                    } => child,
+                    SymbolKind::Element(child)
+                        if self.is_nested(child) && self.has_implicit_child(id, &decl.name) =>
+                    {
+                        child
+                    }
+                    _ => continue,
                 };
                 // An instance a bind declares is placed by its directive
                 // under the instances it is bound into, not by the element
