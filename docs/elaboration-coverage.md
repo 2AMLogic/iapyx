@@ -135,6 +135,7 @@ table, under a heading that names the row: `What is not elaborated` and
 - The methods `len`, `getc`, `tolower`, `toupper`, `compare`, `icompare` and `substr` of a string parameter are read through the typing evaluator (IEEE 1800 §6.16.1, §6.16.3 to §6.16.8) in a parameter initializer, a range bound, a generate condition, an instance override and a `$display` probe.
 - A conditional expression is read by the typing layer's evaluator with the names of the scope, as a constant function is run: the arm a known condition selects is evaluated and the other is typed and not run (IEEE 1800 §11.4.11), and the arms are read in the width and the signedness of the expression around them, their context (§11.8.2);
 - an ambiguous condition with string arms returns the common string if they agree and the empty string if they differ (§11.4.11, Table 7-1), a bare integral arm beside a string is converted to a string as an iapyx extension, and a parameter with no written type takes the state of its type from the typing layer.
+- An ambiguous condition with two array arms of one length that differ returns them combined element by element, in a parameter initializer and in a constant function: each element that agrees, and what Table 7-1 gives the type of each that does not (§11.4.11).
 - The bit-vector queries and `$countbits` (IEEE 1800 §20.9), and `$bits`, `$clog2` and the array query functions (§20.6, §20.7, §20.8; #523), are read through the typing layer's evaluator, in a parameter initializer, a range bound, a generate condition, an instance override, a defparam value and a `$display` probe alike, as a constant function is: a specparam, a net or a variable by its declared type and none of its value (§11.2.1), an array and a type parameter by their own, a type parameter written with a packed dimension as a packed array of it, and a string value as the packed constant of its characters, one NUL byte for none.
 - A named argument, an omitted one, a `with` clause and a range after an integer atom type are errors at the call or at the argument, in a branch a known condition leaves too.
 - The elaborator no longer reads the family itself.
@@ -269,6 +270,7 @@ table, under a heading that names the row: `What is not elaborated` and
 - `tests/elaboration.rs::a_conditional_with_a_mathematical_function_or_conversion_checks_calls_and_selected_arguments`
 - `tests/elaboration.rs::a_conditional_of_two_array_arms_is_the_array`
 - `tests/elaboration.rs::an_ambiguous_string_conditional_returns_the_common_string_or_the_empty_string`
+- `tests/elaboration.rs::an_ambiguous_array_conditional_keeps_the_elements_that_agree`
 - `tests/elaboration.rs::a_conditional_only_needs_a_string_index_value_in_the_selected_arm`
 - `tests/elaboration.rs::a_string_index_requires_constant_values_only_in_selected_arms`
 - `tests/elaboration.rs::bit_query_requires_constant_values_only_in_selected_arms`
