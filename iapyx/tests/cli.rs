@@ -240,11 +240,9 @@ fn a_construct_that_is_not_read_yet_is_unsupported_under_its_section() {
     assert!(lines[0].ends_with(" [coverage]"), "{}", lines[0]);
 }
 
-/// A module and an interface declared in a module parse (IEEE 1800 §23.4,
-/// A.1.4), and the run reports each once as not elaborated yet: no error
-/// of the name, of a type or of a closing keyword follows from it.
+/// IEEE 1800 §23.4, §25.3. Only full interface semantics remain unsupported.
 #[test]
-fn a_nested_module_or_interface_parses_and_is_unsupported_once() {
+fn nested_declarations_parse_and_modules_elaborate() {
     let sources = Sources::new("nested-declarations");
     sources
         .write(
@@ -260,11 +258,7 @@ fn a_nested_module_or_interface_parses_and_is_unsupported_once() {
             "interface.sv",
             "module top;\n  interface inner; endinterface\nendmodule\n",
         );
-    for (file, what, section) in [
-        ("module.sv", "module", "hierarchy"),
-        ("instance.sv", "module", "hierarchy"),
-        ("interface.sv", "interface", "interfaces"),
-    ] {
+    for file in ["module.sv", "instance.sv", "interface.sv"] {
         let parsed = sources.iapyx(&["--stop-after", "parsing", file]);
         assert_eq!(
             (
@@ -276,19 +270,26 @@ fn a_nested_module_or_interface_parses_and_is_unsupported_once() {
             "{file}"
         );
         let run = sources.iapyx(&[file]);
-        assert_eq!(run.status, UNSUPPORTED, "{file}: {}", run.stderr);
-        let lines = run.lines();
-        assert_eq!(lines.len(), 1, "{file}: {}", run.stderr);
-        assert!(
-            lines[0].starts_with(&format!("{file}:2:3: error: the nested {what} `inner` (")),
-            "{}",
-            lines[0]
-        );
-        assert!(
-            lines[0].ends_with(&format!(") is not elaborated yet [{section}]")),
-            "{}",
-            lines[0]
-        );
+        if file == "interface.sv" {
+            assert_eq!(run.status, UNSUPPORTED, "{}", run.stderr);
+            let lines = run.lines();
+            assert_eq!(lines.len(), 1, "{}", run.stderr);
+            assert!(
+                lines[0].starts_with(
+                    "interface.sv:2:3: error: the full semantics of an interface declaration ("
+                ),
+                "{}",
+                lines[0]
+            );
+            assert!(
+                lines[0].ends_with(") is not elaborated yet [interfaces]"),
+                "{}",
+                lines[0]
+            );
+        } else {
+            assert_eq!(run.status, ACCEPTED, "{file}: {}", run.stderr);
+            assert!(run.stderr.is_empty(), "{}", run.stderr);
+        }
     }
     // IEEE 1364-2005 nests no module (A.1.4).
     let verilog = sources.iapyx(&["--verilog", "--stop-after", "parsing", "module.sv"]);
@@ -325,19 +326,17 @@ fn malformed_nested_declarations_keep_the_parser_error() {
         assert!(run.stderr.contains(error), "{}", run.stderr);
     }
 
-    // A complete body in the same file still gets its own report.
+    // A complete body in the same file still elaborates.
     let mixed = "module ok; module inner; endmodule endmodule : ok\n\
                  module bad; module last; endmodule\n";
     let run = sources.write("mixed.sv", mixed).iapyx(&["mixed.sv"]);
-    assert_eq!(run.status, UNSUPPORTED, "{}", run.stderr);
-    let lines = run.lines();
-    assert_eq!(lines.len(), 2, "{}", run.stderr);
+    assert_eq!(run.status, REJECTED, "{}", run.stderr);
+    assert_eq!(run.lines().len(), 1, "{}", run.stderr);
     assert!(
-        lines[0].contains("the nested module `inner`"),
+        run.stderr.contains("expected `endmodule`"),
         "{}",
         run.stderr
     );
-    assert!(lines[1].contains("expected `endmodule`"), "{}", run.stderr);
 }
 
 fn cast_module(declaration: &str, operand: &str) -> String {

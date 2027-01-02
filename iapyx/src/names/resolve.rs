@@ -12454,7 +12454,6 @@ impl Builder {
             .filter(|&site| self.under_bound(site))
             .collect();
         let body = self.elements[element].scope;
-        let type_name = self.elements[element].name.clone();
         // For positional overrides use the same declaration order as
         // elaboration (header parameters, or body parameters without a header).
         let positional: Vec<_> = self
@@ -12462,7 +12461,8 @@ impl Builder {
             .as_ref()
             .and_then(|plan| {
                 plan.definitions.iter().find(|definition| {
-                    definition.name == type_name && definition.file == self.elements[element].file
+                    definition.file == self.elements[element].file
+                        && definition.node == self.elements[element].node
                 })
             })
             .map(|definition| {

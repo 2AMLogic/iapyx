@@ -252,144 +252,277 @@ fn instance_paths(found: &Elaborated) -> Vec<String> {
 }
 
 #[test]
-fn a_nested_module_or_interface_is_reported_once_where_it_is_declared() {
-    // IEEE 1800 §23.4, §25.3: a module holds modules and interfaces.
-    // Neither is elaborated yet. Each is reported once, by its name and at
-    // its keyword, whatever instantiates it or the module around it, and
-    // nothing else is reported for it: no name of its body, no
-    // instantiation that names it and no definition of the same name.
-    for (keyword, end, section) in [
-        ("module", "endmodule", "hierarchy"),
-        ("macromodule", "endmodule", "hierarchy"),
-        ("interface", "endinterface", "interfaces"),
+fn a_portless_nested_module_has_one_implicit_instance_unless_instantiated() {
+    for (header, site, paths) in [
+        ("", "", &["top", "top.inner"][..]),
+        ("()", "", &["top", "top.inner"]),
+        ("", "inner i();", &["top", "top.i"]),
+        ("(input wire a)", "", &["top"]),
     ] {
-        let declaration =
-            format!("{keyword} inner;\n    logic mine;\n    assign mine = outer;\n  {end}");
-        let report = |at: &str| {
-            format!(
-                "top.sv:{at}: error: the nested {keyword} `inner` ({}) is not elaborated yet",
-                if keyword == "interface" {
-                    "IEEE 1800 clause 25"
-                } else {
-                    "IEEE 1364-2005 §12.1; IEEE 1800 clause 23"
-                }
-            )
-        };
-        for (rest, before) in [
-            ("", ""),
-            // An instantiation that names it builds no instance, and is no
-            // unknown module either.
-            ("inner i();", ""),
-            ("if (1) begin : g inner i(); end", ""),
-            // A definition of the same name is another module (§23.4): it
-            // is not what `inner i();` instantiates in `top`.
-            (
-                "inner i();",
-                "module inner; wire of_the_definition; endmodule\n",
-            ),
-        ] {
-            let text = format!(
-                "{before}module top;\n  wire outer;\n  {declaration}\n  {rest}\n  \
-                 wire after_inner;\nendmodule\nmodule following; wire x; endmodule\n"
-            );
-            let result = systemverilog(&text);
-            let line = 3 + before.lines().count();
-            assert_eq!(lines(&result), [report(&format!("{line}:3"))], "{text}");
-            assert_eq!(result.diagnostics[0].code, Code::Unsupported, "{text}");
-            assert_eq!(
-                result.unsupported().map(Section::id).collect::<Vec<_>>(),
-                [section],
-                "{text}"
-            );
-            // What follows the declaration is the module's own, and the
-            // module after it is a top of its own.
-            object(&result, "top.after_inner");
-            object(&result, "following.x");
-            let mut paths = instance_paths(&result);
-            paths.sort();
-            let tops: &[&str] = if before.is_empty() {
-                &["following", "top"]
-            } else {
-                &["following", "inner", "top"]
-            };
-            assert_eq!(paths, tops, "{text}");
+        for local in ["", "wire outer = 0;"] {
+            let found = systemverilog(&format!(
+                r#"module top;
+                     wire outer = 1;
+                     module inner{header};
+                       {local}
+                       initial #1 $display("%m %b", outer);
+                     endmodule
+                     {site}
+                   endmodule"#
+            ));
+            assert!(found.diagnostics.is_empty(), "{}", found.render());
+            assert_eq!(found.design.roots(), [instance(&found, "top")]);
+            assert_eq!(instance_paths(&found), paths);
+            if let Some(&child) = paths.get(1) {
+                let owner = if local.is_empty() { "top" } else { child };
+                let mut reads = Vec::new();
+                references(&found, initial_body(&found, child), &mut reads);
+                assert_eq!(reads, [object(&found, &format!("{owner}.outer"))]);
+            }
         }
-
-        // One report for every instance of the module that declares it,
-        // and one for a declaration that holds others.
-        let text = format!(
-            "module mid;\n  {declaration}\n  wire outer;\nendmodule\n\
-             module top; mid a(); mid b(); endmodule\n"
-        );
-        assert_eq!(lines(&systemverilog(&text)), [report("2:3")], "{text}");
-        let text = format!(
-            "module top;\n  {keyword} inner;\n    interface deep; endinterface\n  {end}\nendmodule\n"
-        );
-        assert_eq!(lines(&systemverilog(&text)), [report("2:3")], "{text}");
-        // The attribute instances of the item stand before the keyword.
-        let text = format!("module top;\n  (* keep *) {keyword} inner; {end}\nendmodule\n");
-        assert_eq!(lines(&systemverilog(&text)), [report("2:14")], "{text}");
     }
+}
 
-    // A path through an instance that is not built is a gap where it is
-    // written, and no name that nothing declares: a defparam and a
-    // hierarchical name, through an instance and through the instance a
-    // nested module without ports is.
-    let result = systemverilog(
-        "module top;\n  module inner #(parameter int W = 2); wire x; endmodule\n  inner a();\n  \
-         defparam a.W = 4;\n  wire w;\n  assign w = a.x;\n  \
-         module lone #(parameter int W = 2); wire x; endmodule\n  defparam lone.W = 4;\n  \
-         assign w = lone.x;\nendmodule\n",
+#[test]
+fn a_nested_body_reads_its_declaring_instance_after_generate_selection() {
+    let found = systemverilog(
+        r#"
+        module mid #(parameter N=1);
+          wire outer;
+          module inner;
+            wire [N-1:0] data;
+            initial $display(outer);
+          endmodule
+          if (N > 1) begin : g
+            wire outer;
+            inner i();
+          end
+        endmodule
+        module top; mid a(); mid #(3) b(); endmodule
+    "#,
     );
-    let found = lines(&result);
-    let expected = [
-        "top.sv:2:3: error: the nested module `inner` (",
-        "top.sv:4:12: error: a defparam through an instance of a nested module (",
-        "top.sv:6:14: error: a hierarchical reference (",
-        "top.sv:7:3: error: the nested module `lone` (",
-        "top.sv:8:12: error: a defparam through an instance of a nested module (",
-        "top.sv:9:14: error: a hierarchical reference (",
-    ];
-    assert_eq!(found.len(), expected.len(), "{}", result.render());
-    for (line, start) in found.iter().zip(expected) {
-        assert!(line.starts_with(start), "{line}");
-        assert!(line.ends_with(") is not elaborated yet"), "{line}");
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert_eq!(
+        instance_paths(&found),
+        ["top", "top.a", "top.a.inner", "top.b", "top.b.g.i"]
+    );
+    for (child, outer, width) in [
+        ("top.a.inner", "top.a.outer", 1),
+        ("top.b.g.i", "top.b.outer", 3),
+    ] {
+        let mut reads = Vec::new();
+        references(&found, initial_body(&found, child), &mut reads);
+        assert_eq!(reads, [object(&found, outer)]);
+        let data = found
+            .design
+            .object(object(&found, &format!("{child}.data")));
+        assert_eq!(found.design.r#type(data.ty).width(), Some(width));
     }
-    assert!(result
-        .diagnostics
-        .iter()
-        .all(|diagnostic| diagnostic.code == Code::Unsupported));
-    // A name nothing declares is still one.
-    let result = systemverilog(
-        "module top;\n  module inner #(parameter int W = 2); endmodule\n  \
-         defparam ghost.W = 4;\nendmodule\n",
-    );
+}
+
+#[test]
+fn a_nested_definition_is_local_to_its_enclosing_body() {
+    let found = systemverilog(concat!(
+        "module a; inner i(); (* keep *) module inner; wire of_a; endmodule wire after_inner; endmodule\n",
+        "module b; macromodule inner; wire of_b; endmodule inner i(); endmodule\n",
+        "module inner; wire global_wire; endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert_eq!(instance_paths(&found), ["a", "a.i", "b", "b.i", "inner"]);
+    for path in ["a.i.of_a", "a.after_inner", "b.i.of_b", "inner.global_wire"] {
+        object(&found, path);
+    }
+    let def = |path| found.design.instance(instance(&found, path)).def;
+    assert_ne!(def("a.i"), def("b.i"));
+    assert_eq!(found.design.def(def("b.i")).kind, DefKind::Macromodule);
+    let outside =
+        systemverilog("module a; module inner; endmodule endmodule module b; inner i(); endmodule");
     assert!(
-        lines(&result).contains(
-            &"top.sv:3:12: error: no instance named `ghost.W` in the scope `top`".to_owned()
-        ),
+        outside
+            .render()
+            .contains("the design defines no module `inner`"),
         "{}",
-        result.render()
+        outside.render()
     );
+}
 
-    // An interface holds interfaces (§A.1.6), reported as one in a module.
-    let result = systemverilog(
-        "interface outer_if;\n  interface inner; endinterface\nendinterface\n\
+#[test]
+fn a_nested_declaration_occupies_its_name_even_without_an_instance() {
+    for collision in [
+        "wire inner;",
+        "inner inner();",
+        "if (0) begin : inner wire x; end",
+        "module inner; endmodule",
+        "function int inner(); return 1; endfunction",
+    ] {
+        let found = systemverilog(&format!(
+            "module top; module inner(input wire a); endmodule {collision} endmodule"
+        ));
+        assert_eq!(
+            found.diagnostics.len(),
+            1,
+            "{collision}: {}",
+            found.render()
+        );
+        assert!(
+            found.render().contains("declared twice"),
+            "{collision}: {}",
+            found.render()
+        );
+    }
+    let found = systemverilog(concat!(
+        "module inner; wire x; endmodule\n",
+        "module top; module inner(input wire a); endmodule wire y = inner.x; endmodule\n",
+    ));
+    assert_eq!(found.diagnostics.len(), 1, "{}", found.render());
+    assert_eq!(found.diagnostics[0].code, Code::Undeclared);
+    assert!(
+        found.render().contains("local definition"),
+        "{}",
+        found.render()
+    );
+}
+
+#[test]
+fn an_implicit_nested_module_can_instantiate_an_earlier_sibling() {
+    let found = systemverilog(
+        r#"
+        module mid #(parameter ON=0);
+          wire outer;
+          module reader; initial $display(outer); endmodule
+          module user;
+            wire outer;
+            if (ON) begin : g reader r(); end
+          endmodule
+        endmodule
+        module top; mid a(); mid #(1) b(); endmodule
+    "#,
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert_eq!(
+        instance_paths(&found),
+        [
+            "top",
+            "top.a",
+            "top.a.reader",
+            "top.a.user",
+            "top.b",
+            "top.b.user",
+            "top.b.user.g.r",
+        ]
+    );
+    let mut reads = Vec::new();
+    references(&found, initial_body(&found, "top.b.user.g.r"), &mut reads);
+    assert_eq!(reads, [object(&found, "top.b.outer")]);
+}
+
+#[test]
+fn a_nested_instance_has_its_own_parameters_and_objects() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  module inner; parameter integer P = 1; wire [P-1:0] data; endmodule\n",
+        "  inner i(), j(); defparam i.P = 7; wire [6:0] copy = i.data;\n",
+        "  module lone #(parameter int W = 2); wire x; endmodule\n",
+        "  defparam lone.W = 4; wire w = lone.x;\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for (path, width) in [("top.i", 7), ("top.j", 1)] {
+        assert_eq!(
+            value_of(&found, &format!("{path}.P")),
+            Some(Const::int(width, 32, true))
+        );
+        let data = found.design.object(object(&found, &format!("{path}.data")));
+        assert_eq!(found.design.r#type(data.ty).width(), Some(width));
+    }
+    assert_eq!(
+        value_of(&found, "top.lone.W"),
+        Some(Const::int(4, 32, true))
+    );
+    let assignments = assigns(&found, "top");
+    assert_eq!(assignments.len(), 2);
+    for ((lhs, rhs), (copy, data)) in assignments
+        .into_iter()
+        .zip([("top.copy", "top.i.data"), ("top.w", "top.lone.x")])
+    {
+        assert_eq!(expr(&found, lhs).kind, Ref(object(&found, copy)));
+        assert_eq!(expr(&found, rhs).kind, Ref(object(&found, data)));
+    }
+
+    let unknown = systemverilog(
+        "module top;\n  module inner #(parameter int W = 2); endmodule\n  defparam ghost.W = 4;\nendmodule\n",
+    );
+    assert_eq!(
+        lines(&unknown),
+        ["top.sv:3:12: error: no instance named `ghost.W` in the scope `top`"]
+    );
+}
+
+#[test]
+fn a_nested_interface_has_only_explicit_instances() {
+    for site in ["", "inner i(); wire copy = i.flag;"] {
+        let found = systemverilog(&format!(
+            r#"module top;
+                 interface inner;
+                   wire flag;
+                   initial $display("%m");
+                 endinterface
+                 {site}
+               endmodule"#
+        ));
+        assert_eq!(found.design.roots(), [instance(&found, "top")]);
+        assert_eq!(found.diagnostics.len(), 1, "{}", found.render());
+        assert_eq!(found.diagnostics[0].section, Some(Section::Interfaces));
+        assert!(found.diagnostics[0]
+            .message
+            .contains("the full semantics of an interface declaration"));
+        if site.is_empty() {
+            assert_eq!(instance_paths(&found), ["top"]);
+        } else {
+            assert_eq!(instance_paths(&found), ["top", "top.i"]);
+            let child = found.design.instance(instance(&found, "top.i"));
+            assert_eq!(found.design.def(child.def).kind, DefKind::Interface);
+            assert!(child.scope.is_some());
+            initial_body(&found, "top.i");
+            assert_eq!(
+                expr(&found, assigns(&found, "top")[0].1).kind,
+                Ref(object(&found, "top.i.flag"))
+            );
+        }
+    }
+
+    // Interfaces may themselves declare interfaces (§A.1.6).
+    let found = systemverilog(
+        "interface outer_if; interface inner; endinterface inner i(); endinterface\n\
          module top; outer_if o(); endmodule\n",
     );
-    assert!(
-        lines(&result).contains(
-            &"top.sv:2:3: error: the nested interface `inner` (IEEE 1800 clause 25) is not \
-              elaborated yet"
-                .to_owned()
-        ),
-        "{}",
-        result.render()
-    );
-    assert!(result
+    assert_eq!(instance_paths(&found), ["top", "top.o", "top.o.i"]);
+    assert_eq!(found.diagnostics.len(), 2, "{}", found.render());
+    assert!(found
         .diagnostics
         .iter()
-        .all(|diagnostic| diagnostic.code == Code::Unsupported));
+        .all(|d| d.section == Some(Section::Interfaces)));
+}
+
+#[test]
+fn an_untaken_generate_in_a_nested_module_has_no_instance() {
+    for (site, child) in [("", "top.inner"), ("inner i();", "top.i")] {
+        let found = systemverilog(&format!(
+            "module leaf; endmodule
+             module top;
+               module inner;
+                 if (0) begin : g leaf dead(); end
+                 if (1) begin : h leaf live(); end
+               endmodule
+               {site}
+             endmodule"
+        ));
+        assert!(found.diagnostics.is_empty(), "{}", found.render());
+        assert_eq!(
+            instance_paths(&found),
+            ["top", child, &format!("{child}.h.live")]
+        );
+    }
 }
 
 #[test]
@@ -410,11 +543,19 @@ fn connections_to_nested_declarations_create_implicit_nets_in_the_parent() {
                  if ($bits(x) == 1) begin : live wire w; end\n  wire y = x;\nendmodule\n"
             );
             let found = systemverilog(&source);
-            let [report] = found.diagnostics.as_slice() else {
-                panic!("{source}\n{}", found.render());
-            };
-            assert_eq!(report.code, Code::Unsupported);
-            assert!(report.message.contains("the nested "), "{}", found.render());
+            if declaration.starts_with("interface") {
+                let [report] = found.diagnostics.as_slice() else {
+                    panic!("{source}\n{}", found.render());
+                };
+                assert_eq!(report.code, Code::Unsupported);
+                assert_eq!(report.section, Some(Section::Interfaces));
+                assert!(report
+                    .message
+                    .contains("the full semantics of an interface"));
+            } else {
+                assert!(found.diagnostics.is_empty(), "{}", found.render());
+            }
+            instance(&found, "top.i");
             let x = object(&found, "top.x");
             let net = found.design.object(x);
             assert!(net.implicit);
@@ -447,8 +588,9 @@ fn a_nested_connection_uses_the_local_direction_and_the_enclosing_nettype() {
         "  module inner(input wire a); endmodule\n",
         "endmodule\n",
     ));
-    assert_eq!(found.diagnostics.len(), 1, "{}", found.render());
-    assert_eq!(found.diagnostics[0].code, Code::Unsupported);
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    instance(&found, "top.g.i");
+    instance(&found, "top.g.j");
     let net = found.design.object(object(&found, "top.g.x"));
     assert!(net.implicit);
     assert_eq!(net.kind, ObjKind::Net(NetType::Tri));
@@ -474,7 +616,7 @@ fn a_nested_connection_uses_the_local_direction_and_the_enclosing_nettype() {
         "endmodule\n",
     ));
     assert!(found.design.find("top.x").is_none());
-    assert_eq!(found.diagnostics.len(), 2, "{}", found.render());
+    assert_eq!(found.diagnostics.len(), 1, "{}", found.render());
     assert!(
         found
             .render()
@@ -494,17 +636,11 @@ fn an_unnamed_generate_block_leaves_the_nested_instance_its_name() {
         "endmodule\n",
     ));
     object(&found, "top.genblk01.w");
-    // A path through the skipped instance remains unsupported until #1511.
-    assert_eq!(found.diagnostics.len(), 2, "{}", found.render());
-    assert!(
-        found
-            .diagnostics
-            .iter()
-            .all(|d| d.code == Code::Unsupported),
-        "{}",
-        found.render()
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert_eq!(
+        expr(&found, assigns(&found, "top")[0].1).kind,
+        Ref(object(&found, "top.genblk1.x"))
     );
-    assert!(found.render().contains("a hierarchical reference"));
 }
 
 #[test]
@@ -528,16 +664,12 @@ fn a_defparam_through_a_nested_instance_cannot_change_a_root_of_the_same_name() 
             Some(Const::int(expected, 32, true)),
             "{path}"
         );
-        // Only the explicitly rooted override bypasses the skipped child.
-        let reports = if path == "$root.inner" { 1 } else { 2 };
-        assert_eq!(found.diagnostics.len(), reports, "{}", found.render());
-        assert!(
-            found
-                .diagnostics
-                .iter()
-                .all(|d| d.code == Code::Unsupported),
-            "{}",
-            found.render()
+        assert!(found.diagnostics.is_empty(), "{}", found.render());
+        let local = if path == "$root.inner" { 1 } else { 7 };
+        assert_eq!(
+            value_of(&found, "top.inner.W"),
+            Some(Const::int(local, 32, true)),
+            "{path}"
         );
     }
 }
@@ -564,13 +696,12 @@ fn a_defparam_stops_at_a_nested_instance_after_matching_an_enclosing_name() {
             Some(Const::int(expected, 32, true)),
             "{path}"
         );
+        assert!(found.diagnostics.is_empty(), "{}", found.render());
+        let local = if path == "$root.h.inner" { 1 } else { 7 };
         assert_eq!(
-            found
-                .render()
-                .contains("a defparam through an instance of a nested module"),
-            expected == 2,
-            "{path}: {}",
-            found.render()
+            value_of(&found, "top.h.inner.W"),
+            Some(Const::int(local, 32, true)),
+            "{path}"
         );
     }
 }
@@ -586,19 +717,16 @@ fn an_inactive_generate_keeps_the_implicit_nested_instance_ahead_of_a_root() {
         "endmodule\n",
     ));
     assert_eq!(value_of(&found, "inner.W"), Some(Const::int(2, 32, true)));
-    assert!(
-        found
-            .render()
-            .contains("a defparam through an instance of a nested module"),
-        "{}",
-        found.render()
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert_eq!(
+        value_of(&found, "top.inner.W"),
+        Some(Const::int(7, 32, true))
     );
 }
 
 #[test]
 fn a_default_nettype_inside_a_nested_module_leaves_the_nesting_as_it_is() {
-    // The nested module is reported as it is without the directive. The
-    // directive is misplaced inside `inner`, and after its closer inside
+    // The directive is misplaced inside `inner`, and after its closer inside
     // `top` (IEEE 1800 §3.2, §22.8), so the net after the nested module
     // takes the default before it.
     let with = |inside: &str, after: &str| {
@@ -606,8 +734,6 @@ fn a_default_nettype_inside_a_nested_module_leaves_the_nesting_as_it_is() {
             "module top;\n  module inner;\n{inside}\n  endmodule\n{after}\n  assign x = 1;\nendmodule\n"
         )
     };
-    let nested = "top.sv:2:3: error: the nested module `inner` (IEEE 1364-2005 §12.1; IEEE 1800 \
-                  clause 23) is not elaborated yet";
     let none = "`default_nettype none";
     for (source, misplaced) in [
         (with("", ""), None),
@@ -621,11 +747,12 @@ fn a_default_nettype_inside_a_nested_module_leaves_the_nesting_as_it_is() {
         ),
     ] {
         let found = systemverilog(&source);
-        let mut expected = vec![nested];
-        expected.extend(misplaced);
-        let mut reported = lines(&found);
-        reported.sort_unstable();
-        assert_eq!(reported, expected, "{source}");
+        assert_eq!(
+            lines(&found),
+            misplaced.into_iter().collect::<Vec<_>>(),
+            "{source}"
+        );
+        instance(&found, "top.inner");
         object(&found, "top.x");
     }
 }

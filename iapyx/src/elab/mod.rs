@@ -184,6 +184,7 @@ enum NonValueName {
     GenerateBlock(Loc),
     /// An instance of a module, a gate or a primitive.
     Instance(Loc),
+    LocalDefinition(Loc),
     Genvar(Loc),
     /// Keep the location and type of the same declaration together (IEEE
     /// 1800-2017 §6.18). An unsupported typedef is known by name alone.
@@ -206,6 +207,7 @@ impl Elaborator<'_> {
                 NonValueName::Block(loc)
                 | NonValueName::GenerateBlock(loc)
                 | NonValueName::Instance(loc)
+                | NonValueName::LocalDefinition(loc)
                 | NonValueName::Genvar(loc)
                 | NonValueName::Clocking(loc) => Some(loc),
                 NonValueName::Typedef { read } => read.map(|(loc, _)| loc),
@@ -220,6 +222,7 @@ impl Elaborator<'_> {
             NonValueName::Block(_) => return block_value_error(name),
             NonValueName::GenerateBlock(_) => "a generate block".to_owned(),
             NonValueName::Instance(_) => "an instance".to_owned(),
+            NonValueName::LocalDefinition(_) => "a local definition".to_owned(),
             NonValueName::Genvar(_) => return genvar_value_error(name),
             NonValueName::Typedef { .. } => "a type".to_owned(),
             NonValueName::Clocking(_) => "a clocking block".to_owned(),
@@ -249,8 +252,10 @@ pub(crate) struct Elaborator<'a> {
     /// The unit every location of this text is in.
     unit: u32,
     diagnostics: Vec<Diagnostic>,
-    /// Every definition, by name.
+    /// Compilation-unit definitions and built-in gates, by name.
     defs: HashMap<String, DefId>,
+    /// Local declarations can share a spelling. Use the plan's identity.
+    nested_defs: HashMap<usize, DefId>,
     /// The module declaration of each definition, by definition index.
     modules: Vec<Option<ModuleDecl>>,
     /// What an `input`, `output` or `inout` declaration of a body says
@@ -426,6 +431,7 @@ fn lower(
         unit: 0,
         diagnostics: Vec::new(),
         defs: HashMap::new(),
+        nested_defs: HashMap::new(),
         modules: Vec::new(),
         port_views: HashMap::new(),
         port_data: HashMap::new(),
@@ -523,6 +529,12 @@ impl Elaborator<'_> {
             }
             self.check_design_declarations(&root);
             self.collect_definitions(&root);
+        }
+        for (id, definition) in hierarchy.definitions.iter().enumerate() {
+            if definition.enclosing.is_some() {
+                self.unit = definition.file as u32;
+                self.add_module_definition(id);
+            }
         }
         for diagnostic in &hierarchy.diagnostics {
             self.hierarchy_diagnostic(diagnostic);
@@ -817,15 +829,7 @@ impl Elaborator<'_> {
                     let loc = self.loc(&node);
                     self.unsupported(Section::Config, loc, "a configuration");
                 }
-                INTERFACE_DECL => {
-                    let loc = self.loc(&node);
-                    self.unsupported(
-                        Section::Interfaces,
-                        loc,
-                        "the full semantics of an interface declaration",
-                    );
-                    self.add_module(node);
-                }
+                INTERFACE_DECL => self.add_module(node),
                 PACKAGE_DECL => {
                     let loc = self.loc(&node);
                     self.unsupported(Section::Packages, loc, "a package declaration");
@@ -877,7 +881,20 @@ impl Elaborator<'_> {
         let Some(index) = self.hierarchy.definition(&name) else {
             return;
         };
+        self.add_module_definition(index);
+    }
+
+    fn add_module_definition(&mut self, index: usize) {
         let definition = &self.hierarchy.definitions[index];
+        let node = &definition.node;
+        let module = ModuleDecl::from_syntax(node.clone());
+        if node.kind() == INTERFACE_DECL {
+            self.unsupported(
+                Section::Interfaces,
+                self.loc(node),
+                "the full semantics of an interface declaration",
+            );
+        }
         let (ports, written) = definition.header_ports.clone();
         for diagnostic in &definition.port_diagnostics {
             self.report(diagnostic.clone());
@@ -890,13 +907,17 @@ impl Elaborator<'_> {
             _ => DefKind::Module,
         };
         let def = self.builder.add_def(Def {
-            name: name.to_owned(),
+            name: definition.name.clone(),
             kind,
-            loc: Some(self.loc(&node)),
+            loc: Some(self.loc(node)),
             ports,
             params,
         });
-        self.defs.insert(name.to_owned(), def);
+        if definition.enclosing.is_some() {
+            self.nested_defs.insert(index, def);
+        } else {
+            self.defs.insert(definition.name.clone(), def);
+        }
         self.modules.push(Some(module));
         self.port_selects.extend(
             written
@@ -924,18 +945,8 @@ impl Elaborator<'_> {
     /// explicit: it passes through expressions, which nest as deep as an
     /// operator chain is long.
     fn check_design_declarations(&mut self, root: &SyntaxNode) {
-        // A missing endmodule can make the rest of a file look nested.
-        // Check the body's own closing token once, only on a parse error.
-        let parsed = self.hierarchy.files[self.unit as usize].parse.is_ok();
-        let closed = |body: &SyntaxNode| {
-            parsed
-                || body.children_with_tokens().any(|part| {
-                    matches!(part.kind(), KW_endmodule | KW_endinterface | KW_endprogram)
-                })
-        };
-        let mut pending = vec![(root.clone(), None, true)];
-        while let Some((node, place, parent_closed)) = pending.pop() {
-            let mut body_closed = true;
+        let mut pending = vec![(root.clone(), None)];
+        while let Some((node, place)) = pending.pop() {
             let place = match node.kind() {
                 kind @ (MODULE_DECL | INTERFACE_DECL | PROGRAM_DECL) => {
                     if let Some(keyword) = ast::extern_header_keyword(&node) {
@@ -951,7 +962,6 @@ impl Elaborator<'_> {
                         );
                         continue;
                     }
-                    body_closed = closed(&node);
                     match kind {
                         INTERFACE_DECL => Some(Place::OutsideModule("an interface")),
                         PROGRAM_DECL => Some(Place::OutsideModule("a program")),
@@ -983,32 +993,6 @@ impl Elaborator<'_> {
                     self.refuse_verilog_2005_initializers(&node);
                     place
                 }
-                // A module or an interface declared in a body (IEEE 1800
-                // §23.4, §25.3) is not elaborated yet. It is reported whole,
-                // once and at its keyword, in a definition no instance
-                // reaches too: nothing it holds is lowered, so none of the
-                // checks of this walk has anything to read in it.
-                MODULE_ITEM => match Item::from_node(node.clone()) {
-                    item @ (Item::Module(_) | Item::Interface(_))
-                        if !parent_closed || !closed(item.syntax()) =>
-                    {
-                        continue
-                    }
-                    Item::Module(nested) => {
-                        let Some(name) = nested.name() else { continue };
-                        let keyword = nested.keyword().unwrap_or("module");
-                        let what = format!("the nested {keyword} `{name}`");
-                        self.unsupported(Section::Hierarchy, self.loc(nested.syntax()), &what);
-                        continue;
-                    }
-                    Item::Interface(nested) => {
-                        let Some(name) = nested.name() else { continue };
-                        let what = format!("the nested interface `{name}`");
-                        self.unsupported(Section::Interfaces, self.loc(nested.syntax()), &what);
-                        continue;
-                    }
-                    _ => place,
-                },
                 GENERATE_IF | GENERATE_CASE | GENERATE_FOR | GENERATE_BLOCK => {
                     Some(Place::GenerateBlock)
                 }
@@ -1045,7 +1029,7 @@ impl Elaborator<'_> {
             // The stack visits the last child pushed first, so the children
             // are pushed in reverse.
             let before = pending.len();
-            pending.extend(node.children().map(|child| (child, place, body_closed)));
+            pending.extend(node.children().map(|child| (child, place)));
             pending[before..].reverse();
         }
     }
@@ -1481,15 +1465,20 @@ impl Elaborator<'_> {
                 return;
             }
             kind => {
-                let definition = match kind {
+                let index = match kind {
                     plan::ScopeKind::Top => {
-                        &hierarchy.definitions
-                            [hierarchy.definition(&scope.name).expect("root definition")]
+                        hierarchy.definition(&scope.name).expect("root definition")
                     }
-                    plan::ScopeKind::Instance { definition } => &hierarchy.definitions[*definition],
+                    plan::ScopeKind::Instance { definition } => *definition,
                     _ => unreachable!(),
                 };
-                let Some(def) = self.defs.get(&definition.name).copied() else {
+                let definition = &hierarchy.definitions[index];
+                let def = if definition.enclosing.is_some() {
+                    self.nested_defs.get(&index)
+                } else {
+                    self.defs.get(&definition.name)
+                };
+                let Some(&def) = def else {
                     return;
                 };
                 let module = self.modules[def.index()].clone();
@@ -1684,7 +1673,7 @@ impl Elaborator<'_> {
         } else {
             self.builder.sort_scope(ctx.scope);
         }
-        self.generate_labels_of_objects(ctx, scope);
+        self.hierarchy_names_of_objects(ctx, scope);
         // The tasks and functions are declared before the processes, which
         // call them wherever they stand; the bodies the calls reach are
         // lowered after.
@@ -1697,7 +1686,6 @@ impl Elaborator<'_> {
         // Connections can declare implicit nets. Lower children in source order
         // with the enclosing items so later expressions can see those nets.
         let mut children = scope.children.iter().copied().peekable();
-        let mut nested_nets = scope.nested_net_uses.iter().peekable();
         for item in &scope.items {
             if let ast::GenerateKind::Item(item) = item {
                 let start = item.syntax().text_range().start;
@@ -1709,14 +1697,6 @@ impl Elaborator<'_> {
                 }) {
                     self.lower_scope(hierarchy, child, Some(ctx));
                     self.unit = unit;
-                }
-                // A skipped nested instance still declares nets at its
-                // connections in this scope (§6.10).
-                if matches!(item, Item::Instantiation(_)) {
-                    let site = self.loc(item.syntax());
-                    while let Some((name, at)) = nested_nets.next_if(|(_, at)| site.contains(*at)) {
-                        self.expression_object(ctx.connection(false), name, *at, true);
-                    }
                 }
                 // An initializer of a subroutine names what a statement
                 // here would, so it is lowered in its place among the items.
@@ -1761,8 +1741,8 @@ impl Elaborator<'_> {
         }
     }
 
-    /// The label of a generate block is a name of the scope its construct
-    /// stands in (IEEE 1800-2017 §27.5, §23.9), the name space of the objects
+    /// Local definitions and generate labels are names of their enclosing
+    /// scope (IEEE 1800-2017 §27.5, §23.9), the name space of the objects
     /// and of the genvars of that scope (§3.13). A label that spells a net,
     /// a variable, an event, a parameter, a port or a genvar of the scope is
     /// declared twice, at the later of the two with a note at the earlier,
@@ -1772,8 +1752,8 @@ impl Elaborator<'_> {
     /// that spells another generate block, an instance or a specparam the
     /// plan reports, and a block of a process or a subroutine reports the
     /// shared name where it is declared.
-    fn generate_labels_of_objects(&mut self, ctx: Ctx, scope: &plan::Scope) {
-        let labels = scope.generate_labels();
+    fn hierarchy_names_of_objects(&mut self, ctx: Ctx, scope: &plan::Scope) {
+        let labels = scope.hierarchy_labels();
         if labels.is_empty() {
             return;
         }
@@ -1915,6 +1895,26 @@ impl Elaborator<'_> {
 
     // ---- names ----------------------------------------------------------
 
+    /// A local body sees the instance that declares it (§23.4). Skip
+    /// intervening instantiation sites, whose names are not in scope.
+    fn lexical_parent(&self, scope: ScopeId) -> Option<ScopeId> {
+        let design = self.design();
+        let here = design.scope(scope);
+        if let Some(parent) = here.parent {
+            return Some(parent);
+        }
+        let planned = *self.plan_scopes.get(&scope)?;
+        let owner = self.hierarchy.scopes[planned].declaring_instance?;
+        let mut instance = here.instance;
+        loop {
+            instance = design.instance(instance).parent?;
+            let scope = design.instance(instance).scope?;
+            if self.plan_scopes.get(&scope) == Some(&owner) {
+                return Some(scope);
+            }
+        }
+    }
+
     /// Objects, block labels and hierarchy names share a namespace. Resolve
     /// the nearest declaration before checking its use.
     fn declarations_named<'s>(
@@ -1924,7 +1924,7 @@ impl Elaborator<'_> {
     ) -> impl Iterator<Item = (ScopeId, LexicalDeclaration)> + 's {
         let design = self.design();
         let key = identifier_key(name);
-        std::iter::successors(Some(ctx.scope), |&scope| design.scope(scope).parent).filter_map(
+        std::iter::successors(Some(ctx.scope), |&scope| self.lexical_parent(scope)).filter_map(
             move |scope| {
                 design
                     .lookup(scope, name)
@@ -2484,8 +2484,7 @@ impl Elaborator<'_> {
                 self.unsupported(Section::Macros, loc, "a text macro left unexpanded")
             }
             Item::ExternHeader(_) | Item::Error(_) => {}
-            // Reported where it is declared, once for every instance
-            // ([`Self::check_design_declarations`]).
+            // Their instances are among the children of the plan.
             Item::Module(_) | Item::Interface(_) => {}
             // The plan read the type a typedef names, in each instance.
             Item::Typedef(decl) if plan::param::reads_typedef(&decl) => {}

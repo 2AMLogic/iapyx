@@ -871,6 +871,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - An instantiation names the module or the interface that a body around it declares, before a definition of the same name (§23.4), before or after the declaration, from a generate block and from another module of the same body. Its parameters and ports are those of the nested declaration. Outside the body that declares it the name is the definition's, or an unknown module type.
 - A nested body sees the nets, variables, parameters, types, functions, imports and instances of the enclosing body unless a local name hides them (§23.4). For a path such as `u.flag`, each reader follows `u` from the enclosing instance that declares it. An enclosing interface port uses that instance's connection both when read directly and when passed on to another instance.
 - A portless nested module has one implicit instance under its own name in each enclosing instance without an explicit instantiation (§23.4). A generate branch in the enclosing module suppresses that implicit instance only where the branch is active. A hierarchical name goes through the implicit instance by the name of the module. An empty port list and parameter declarations add no ports. Nested modules with ports and nested interfaces require an explicit instance.
+- The resolver uses the [elaboration plan](elaboration-coverage.md#modules-instances-and-the-top-level-modules) for generate selection inside both implicit and explicit nested instances. In `if (0) begin : g leaf dead(); end`, neither the block nor its child appears in the active hierarchy.
 - A visible nested interface takes precedence over a file-level interface of the same name in an instance, a port header and a virtual interface declaration (§25.3). A `bind` directive can name a nested module or interface as its target scope (§23.11). The reference records the declaration selected for placement.
 - `nested_modules_follow_the_standard_as_icarus_reads_them` in `tests/name_resolution_differential.rs` holds the references to these rules. Icarus Verilog 13.0 builds `top.inner` for a nested module without ports, builds nothing for one with ports, reads a name of the body around it and a hierarchical name through the instance, as the resolver does. It finds no nested module that an instantiation names, `inner i();`, which §23.4 has. Verilator 5.054 reports every nested module as unsupported.
 
@@ -878,8 +879,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 
 - A program declared in a module or in an interface (§24.3, §A.1.4, §A.1.6) is parsed and not read: its names are not resolved, and it has no instance (#1512).
 - §23.4 gives the names around a nested module to it "provided the module is declared and instantiated in the same scope". The resolver reads them in every instance of the module, one that a generate block or another nested module of the body writes included, which the clause does not speak of.
-- The instantiation of a `bind` directive names a definition alone (§23.11): one that names a nested module or interface, `bind target inner b();`, is reported as an unknown module type.
-- Elaboration reads no nested declaration: it reports each once where it is declared, and builds no instance of it (#1511, [`elaboration-coverage.md`](elaboration-coverage.md#modules-instances-and-the-top-level-modules)). The plan of the design therefore holds no instance of one, and every branch of a generate construct in a nested module is read as taken: `if (0) begin : g leaf dead(); end` in a nested module builds `dead`, which the same construct in a definition does not.
+- A `bind` target can select a local declaration, but the type being bound must be a file-level definition (§23.11). For example, `bind target inner b();` reports an unknown module type if only a nested declaration supplies `inner`. The resolver places bound instances in its own tree. Elaboration still reports `bind` directives as unsupported and supplies no plan scopes for those bound instances.
 
 **Read by**
 
@@ -900,6 +900,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `tests/name_resolution.rs::deeply_nested_module_and_interface_bodies_resolve_on_the_test_stack`
 - `tests/name_resolution.rs::a_nested_module_without_ports_is_instantiated_once_where_it_is_declared`
 - `tests/name_resolution.rs::only_an_active_generate_suppresses_the_implicit_nested_instance`
+- `tests/name_resolution.rs::a_nested_module_uses_its_own_active_generate_branches`
 - `tests/name_resolution.rs::a_nested_declaration_is_named_wherever_its_body_reaches`
 - `tests/name_resolution.rs::default_nettype_inside_a_nested_module_is_read_as_inside_any_module`
 

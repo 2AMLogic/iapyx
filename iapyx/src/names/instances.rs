@@ -235,6 +235,7 @@ impl Builder {
             .definitions
             .iter()
             .enumerate()
+            .filter(|(_, definition)| definition.enclosing.is_none())
             .filter_map(|(id, definition)| self.root_named(roots, &definition.name).map(|_| id))
             .collect();
         Some(plan.resolve_roots(&definitions))
@@ -322,17 +323,6 @@ impl Builder {
         bodies
     }
 
-    /// The static tree shares one declaration across the iterations or
-    /// array elements that repeat it. Include an implicit child if any
-    /// corresponding scope in the plan has one (§23.4).
-    fn has_implicit_child(&self, parent: InstanceId, name: &str) -> bool {
-        self.plan.as_ref().is_some_and(|plan| {
-            self.instance_scopes[parent]
-                .iter()
-                .any(|&scope| plan.scopes[scope].implicit_nested_modules.contains(name))
-        })
-    }
-
     pub(super) fn instantiate(
         &mut self,
         element: ElementId,
@@ -414,7 +404,10 @@ impl Builder {
                         gate: false,
                     } => child,
                     SymbolKind::Element(child)
-                        if self.is_nested(child) && self.has_implicit_child(id, &decl.name) =>
+                        if self.is_nested(child)
+                            && body.is_some_and(|body| {
+                                body.children.contains_key(&decl.node.text_range())
+                            }) =>
                     {
                         child
                     }

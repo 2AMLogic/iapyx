@@ -1348,7 +1348,23 @@ fn nested_names_hide_definitions_only_in_their_body_and_its_descendants() {
         "{}",
         design.render_diagnostics()
     );
-    assert_eq!(paths(&design), ["outer_name", "inner_name", "top", "top.g"]);
+    assert_eq!(
+        paths(&design),
+        [
+            "outer_name",
+            "inner_name",
+            "top",
+            "top.g",
+            "top.g.early",
+            "top.a",
+            "top.a.deep",
+            "top.a.deep.u",
+            "top.a.deep.v",
+            "top.b",
+            "top.b.i",
+            "top.b.sibling_name",
+        ]
+    );
 }
 
 #[test]
@@ -1571,7 +1587,7 @@ module writer; defparam receiver.u.N=7; endmodule",
 }
 
 #[test]
-fn a_defparam_distinguishes_skipped_instances_from_nested_declarations() {
+fn a_defparam_distinguishes_instances_from_nested_declarations() {
     let plan = design(concat!(
         "module top;\n",
         "  local_leaf u(), v();\n",
@@ -1584,26 +1600,22 @@ fn a_defparam_distinguishes_skipped_instances_from_nested_declarations() {
         "endmodule\n",
     ));
     let rendered = plan.render_diagnostics();
-    assert_eq!(
-        rendered
-            .matches("a defparam through an instance of a nested module")
-            .count(),
-        3,
-        "{rendered}"
-    );
+    for path in ["top.u", "top.v", "top.g.b"] {
+        assert_eq!(decimal(&plan, path, "P"), "2");
+    }
     for name in ["local_leaf", "with_ports", "bus"] {
         assert!(
             rendered.contains(&format!("no instance named `{name}.P`")),
             "{rendered}"
         );
     }
-    assert_eq!(plan.diagnostics.len(), 6, "{rendered}");
+    assert_eq!(plan.diagnostics.len(), 3, "{rendered}");
 }
 
 #[test]
 fn only_an_instantiation_of_the_same_declaration_suppresses_an_implicit_instance() {
     // Sibling bodies can instantiate an enclosing declaration or hide it
-    // with a declaration of their own. Neither body is elaborated yet.
+    // with a declaration of their own.
     let plan = design(concat!(
         "module top;\n",
         "  module a; explicit_leaf u(); endmodule\n",
@@ -1614,16 +1626,14 @@ fn only_an_instantiation_of_the_same_declaration_suppresses_an_implicit_instance
         "endmodule\n",
     ));
     let rendered = plan.render_diagnostics();
-    assert_eq!(plan.diagnostics.len(), 2, "{rendered}");
+    assert_eq!(plan.diagnostics.len(), 1, "{rendered}");
     assert!(
         rendered.contains("no instance named `explicit_leaf.P`"),
         "{rendered}"
     );
-    assert_eq!(
-        plan.diagnostics[1].code,
-        super::Code::Unsupported,
-        "{rendered}"
-    );
+    assert_eq!(decimal(&plan, "top.a.u", "P"), "1");
+    assert_eq!(decimal(&plan, "top.implicit_leaf", "P"), "3");
+    assert!(plan.find("top.b.v").is_some());
 }
 
 #[test]
@@ -1638,14 +1648,9 @@ fn only_active_instances_suppress_an_implicit_nested_module_in_their_parent() {
         "endmodule\n",
     ));
     let rendered = plan.render_diagnostics();
-    assert_eq!(plan.diagnostics.len(), 3, "{rendered}");
-    assert_eq!(
-        rendered
-            .matches("a defparam through an instance of a nested module")
-            .count(),
-        2,
-        "{rendered}"
-    );
+    assert_eq!(plan.diagnostics.len(), 1, "{rendered}");
+    assert_eq!(decimal(&plan, "top.a.inner", "W"), "7");
+    assert_eq!(decimal(&plan, "top.b.g.i", "W"), "9");
     assert!(
         rendered.contains("no instance named `b.inner.W`"),
         "{rendered}"
@@ -1653,7 +1658,7 @@ fn only_active_instances_suppress_an_implicit_nested_module_in_their_parent() {
 }
 
 #[test]
-fn many_defparams_through_skipped_instances_are_all_reported() {
+fn many_defparams_through_nested_instances_are_all_applied() {
     let mut source = String::from("module top; module local_leaf #(parameter P = 1); endmodule\n");
     for i in 0..1024 {
         source.push_str(&format!("local_leaf u{i}();\n"));
@@ -1663,11 +1668,10 @@ fn many_defparams_through_skipped_instances_are_all_reported() {
     }
     source.push_str("endmodule\n");
     let plan = design(&source);
-    assert_eq!(plan.diagnostics.len(), 1024);
-    assert!(plan
-        .diagnostics
-        .iter()
-        .all(|d| d.code == super::Code::Unsupported));
+    assert!(plan.diagnostics.is_empty(), "{}", plan.render_diagnostics());
+    for i in 0..1024 {
+        assert_eq!(decimal(&plan, &format!("top.u{i}"), "P"), "7");
+    }
 }
 
 #[test]

@@ -544,10 +544,11 @@ table, under a heading that names the row: `What is not elaborated` and
 
 **What is not elaborated**
 
-- Elaboration reports a nested module once at its keyword and names it in the diagnostic (IEEE 1800 §23.4). It skips the body and all its instances, including the implicit instance of a portless module (#1511). A nested interface (§25.3) gets the same treatment under `interfaces`. An instantiation selects the local declaration and leaves a file-level definition of the same name available as a root. Icarus Verilog 13.0 builds the implicit instance but fails to find a nested module named by an explicit instantiation. Verilator 5.054 reports each nested declaration as unsupported ([`grammar-coverage.md`](grammar-coverage.md#nested-modules-and-interfaces-against-the-pinned-simulators)).
-- The enclosing scope reserves the nested name when numbering unnamed generate blocks (§27.6). Connections to a skipped instance can still declare scalar nets there (§6.10). The local header gives the port names and directions, even when a file-level definition has the same name.
-- If a nested declaration lacks a name or either body lacks its closing keyword, the parser reports the syntax error. Elaboration skips the nested declaration's unsupported report so that one missing `endmodule` does not produce a report for every later module in the file.
-- A `defparam` through a skipped nested instance is reported as unsupported. Once a relative path reaches that instance, lookup stops, even after matching several segments (§23.8). An explicit `$root` path still reaches the root. Each enclosing instance selects its own generate branches. An inactive branch leaves the implicit instance of a portless module in place (§23.4).
+- A module or macromodule declared inside a module belongs to that body (IEEE 1800-2017 §3.13, §23.4). An instantiation there selects the local declaration even before it appears. A file-level module of the same name remains a separate root if nothing else instantiates it.
+- In each enclosing instance, a portless local module gets one child under its own name unless an active instantiation names it. An empty port list and parameter declarations add no ports. A module with ports needs an explicit instance. An untaken generate branch creates no child and suppresses no implicit instance.
+- A nested body reads objects and parameters of the instance that declares it unless a local name hides them (§23.4). Each child has its own parameters, objects and processes. Hierarchical references and `defparam` paths reach both implicit and explicit children. A relative path selects the local instance before a same-named root, which `$root` can still select (§23.8, §23.10).
+- A nested name reserves its spelling when numbering unnamed generate blocks (§27.6). The local port directions determine which connections can declare implicit nets at the instantiation site (§6.10).
+- The [nested module comparison](elaboration-coverage/disagreements/1511-nested-modules.md) records which cases the pinned simulators accept.
 - An `extern module` header (§23.5) is reported where it stands, and the definition it declares is elaborated from its own declaration.
 
 **Tests**
@@ -555,7 +556,15 @@ table, under a heading that names the row: `What is not elaborated` and
 - `tests/elaboration_coverage.rs::hierarchy`
 - `tests/elaboration.rs::the_top_modules_are_the_modules_nothing_instantiates`
 - `tests/elaboration.rs::an_instance_tree_that_loops_a_module_that_is_missing_or_a_design_without_modules_is_reported`
-- `tests/elaboration.rs::a_nested_module_or_interface_is_reported_once_where_it_is_declared`
+- `tests/elaboration.rs::a_portless_nested_module_has_one_implicit_instance_unless_instantiated`
+- `tests/elaboration.rs::a_nested_body_reads_its_declaring_instance_after_generate_selection`
+- `tests/elaboration.rs::a_nested_definition_is_local_to_its_enclosing_body`
+- `tests/elaboration.rs::a_nested_declaration_occupies_its_name_even_without_an_instance`
+- `tests/elaboration.rs::an_implicit_nested_module_can_instantiate_an_earlier_sibling`
+- `tests/elaboration.rs::a_nested_instance_has_its_own_parameters_and_objects`
+- `tests/elaboration.rs::an_untaken_generate_in_a_nested_module_has_no_instance`
+- `tests/elaboration_differential/nested_declarations.rs::nested_modules_and_interfaces_select_the_local_body`
+- `tests/cli.rs::nested_declarations_parse_and_modules_elaborate`
 - `tests/elaboration.rs::an_unnamed_generate_block_leaves_the_nested_instance_its_name`
 - `tests/elaboration.rs::a_defparam_through_a_nested_instance_cannot_change_a_root_of_the_same_name`
 - `tests/elaboration.rs::a_defparam_stops_at_a_nested_instance_after_matching_an_enclosing_name`
@@ -1669,12 +1678,14 @@ table, under a heading that names the row: `What is not elaborated` and
 
 **What is not elaborated**
 
-- An interface definition and its instance scopes are retained.
+- Elaboration retains interface definitions and the scopes of explicit instances. An interface declared inside a module or another interface belongs to that body and has no implicit instance, even without ports (IEEE 1800-2017 §3.13, §25.3). See the [nested interface comparison](elaboration-coverage/disagreements/1511-nested-interfaces.md).
 - Full interface semantics, modports and interface ports are reported.
 
 **Tests**
 
 - `tests/elaboration_coverage.rs::interfaces`
+- `tests/elaboration.rs::a_nested_interface_has_only_explicit_instances`
+- `tests/elaboration_differential/nested_declarations.rs::nested_modules_and_interfaces_select_the_local_body`
 
 ### Program blocks
 

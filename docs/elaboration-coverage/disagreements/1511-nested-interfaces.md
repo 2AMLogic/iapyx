@@ -1,0 +1,3 @@
+| Construct | Icarus Verilog 13.0 | Verilator 5.054 | iapyx | Clause |
+|---|---|---|---|---|
+| Interface `inner` inside `top`, with and without `inner i();` | Prints `top.inner` once without an instance and rejects the explicit instance as an unknown module type. | Reports nested interfaces as unsupported | Retains only the explicit child `top.i` and its interface scope. Full interface semantics remain unsupported. | IEEE 1800-2017 §3.13 and §25.3 allow a local interface declaration and explicit instances. The implicit instance rule of §23.4 applies to modules. See `tests/elaboration_differential/nested_declarations.rs::nested_modules_and_interfaces_select_the_local_body`. |

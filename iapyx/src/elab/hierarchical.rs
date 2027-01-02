@@ -1974,6 +1974,14 @@ impl Elaborator<'_> {
                 message,
             ))))
         };
+        if matches!(
+            self.non_value(scope, name),
+            Some(NonValueName::LocalDefinition(_))
+        ) {
+            return fault(format!(
+                "`{name}` names a local definition with no instance of that name"
+            ));
+        }
         let elements = tree
             .children
             .get(&(scope, identifier_key(name).to_owned()))?;
@@ -2618,6 +2626,8 @@ fn is_unread_item(item: &Item) -> bool {
             | Item::Specparam(_)
             | Item::Assign(_)
             | Item::Instantiation(_)
+            | Item::Module(_)
+            | Item::Interface(_)
             | Item::Defparam(_)
             | Item::Process(_)
             | Item::Function(_)
