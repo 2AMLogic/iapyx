@@ -1803,9 +1803,19 @@ impl Elaborator<'_> {
         // and the evaluator stops at its depth limit. The operands of a
         // net's value are then typed one by one, so that the limit alone
         // rejects nothing and an error in an operand is still found.
+        // A hierarchical name hides what stands beside it from either read,
+        // so both leave the value to be read again once the name resolves.
+        let by_operand = kind == AssignmentKind::Net && is_operation(value);
         let mut retype = None;
-        if depth_limited && kind == AssignmentKind::Net && is_operation(value) {
-            self.check_operands(ctx, value, loc);
+        if depth_limited && by_operand {
+            if !self.reported_in_apart_from_selects(loc) {
+                retype = self.retype_assignment(ctx, rhs, value, by_operand);
+            }
+            let (found, aggregates) = self.type_operands(ctx, value, loc, lowered);
+            self.report_in_value(loc, &found);
+            for aggregate in aggregates {
+                self.report(aggregate);
+            }
         } else if let Err(found) = &queried {
             // Lowering reports an unknown name or an unread construct
             // itself. The evaluator types fixed slices and checks the
@@ -1815,7 +1825,7 @@ impl Elaborator<'_> {
                 // A fallback type, such as a function's return type, says
                 // nothing about operands the query could not reach.
                 if !depth_limited {
-                    retype = self.retype_assignment(ctx, rhs, value);
+                    retype = self.retype_assignment(ctx, rhs, value, by_operand);
                 }
             }
         }
@@ -1888,9 +1898,17 @@ impl Elaborator<'_> {
     }
 
     /// Types each operand of a chain of operators on its own, without a
-    /// frame per operator. An unpacked aggregate is no operand of an
-    /// operator other than an equality (§11.2.2).
-    fn check_operands(&mut self, ctx: Ctx, value: &SyntaxNode, loc: Loc) {
+    /// frame per operator. Gives what the evaluator finds in them, and the
+    /// errors of the unpacked aggregates among them: one is no operand of an
+    /// operator other than an equality (§11.2.2). The resolved names of
+    /// `lowered` are in the order of the source.
+    pub(super) fn type_operands(
+        &self,
+        ctx: Ctx,
+        value: &SyntaxNode,
+        loc: Loc,
+        lowered: plan::Lowered<'_>,
+    ) -> (Vec<Diagnostic>, Vec<Diagnostic>) {
         let mut operands = Vec::new();
         let mut pending = vec![(value.clone(), false)];
         while let Some((node, numeric)) = pending.pop() {
@@ -1920,34 +1938,44 @@ impl Elaborator<'_> {
             // Diagnostics come in the order of the source.
             pending[from..].reverse();
         }
-        let locs: Vec<Loc> = operands.iter().map(|(node, _)| self.loc(node)).collect();
         let mut types = Vec::new();
         let queried = self.with_expression_site(ctx, loc, |site| {
             plan::query_expression_resolved(
                 self.hierarchy,
                 ctx.plan_scope,
                 site,
-                self.lowered(),
+                lowered,
                 |evaluator| {
-                    types.extend(operands.iter().map(|(node, _)| evaluator.type_of(node)));
+                    // An operand reads the names inside it alone, so a long
+                    // chain of names does not search all of them for each.
+                    let hierarchical = evaluator.hierarchical;
+                    let before =
+                        |at| hierarchical.partition_point(|(name, _)| name.text_range().start < at);
+                    for (node, _) in &operands {
+                        let range = node.text_range();
+                        evaluator.hierarchical =
+                            &hierarchical[before(range.start)..before(range.end)];
+                        types.push(evaluator.type_of(node));
+                    }
                 },
             )
         });
-        if let Err(found) = &queried {
-            self.report_in_value(loc, found);
-        }
-        for (((node, numeric), ty), at) in operands.iter().zip(types).zip(locs) {
-            if *numeric && ty.is_aggregate() {
-                self.error(
+        let aggregates = operands
+            .iter()
+            .zip(types)
+            .filter(|((_, numeric), ty)| *numeric && ty.is_aggregate())
+            .map(|((node, _), ty)| {
+                Diagnostic::error(
                     Code::Assignment,
-                    at,
+                    self.loc(node),
                     format!(
                         "`{}` is a value of type `{ty}`, which no numeric operator takes",
                         node.text()
                     ),
-                );
-            }
-        }
+                )
+            })
+            .collect();
+        (queried.err().unwrap_or_default(), aggregates)
     }
 
     /// Whether the value is what an operator gives, or a branch of it is:

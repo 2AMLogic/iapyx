@@ -829,7 +829,7 @@ impl Elaborator<'_> {
             Err(found) => {
                 if quiet {
                     if !depth_limited {
-                        retype = self.retype_assignment(ctx, value, node);
+                        retype = self.retype_assignment(ctx, value, node, false);
                     }
                     for diagnostic in found {
                         if diagnostic.code != Code::Unsupported

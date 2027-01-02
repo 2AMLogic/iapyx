@@ -474,6 +474,9 @@ pub(super) fn part_select_operator(select: &SyntaxNode) -> Option<SyntaxKind> {
         .find(|kind| matches!(kind, SyntaxKind::PLUS_COLON | SyntaxKind::DASH_COLON))
 }
 
+/// How the error at the evaluator's depth limit starts.
+const TOO_DEEP: &str = "the expression nests deeper than";
+
 /// What reports a `$` that counted from a length the queue no longer has.
 pub(super) const COUNT_CHANGED: &str = "a `$` as an operand in an index of a queue whose length \
      changes before the element is used, in a constant function,";
@@ -705,6 +708,12 @@ impl Evaluator<'_> {
         result
     }
 
+    /// Whether `message` is the one [`Self::depth_error`] reports, which
+    /// says nothing about the expression itself.
+    pub(crate) fn is_depth_error(message: &str) -> bool {
+        message.starts_with(TOO_DEEP)
+    }
+
     pub(super) fn depth_error(&mut self, range: TextRange) -> Evaluated {
         self.diags.evaluation_limited = true;
         if self.spendings.depth_reported.replace(true) {
@@ -712,10 +721,7 @@ impl Evaluator<'_> {
         }
         self.error(
             range,
-            format!(
-                "the expression nests deeper than {} levels",
-                self.options.max_depth
-            ),
+            format!("{TOO_DEEP} {} levels", self.options.max_depth),
         )
     }
 

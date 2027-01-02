@@ -50218,6 +50218,68 @@ fn a_long_binary_chain_reports_empty_braces_on_a_small_stack() {
     });
 }
 
+/// A hierarchical name in a net's value is typed once it resolves, and that
+/// read can reach the depth limit too, alone or after the first one. The
+/// length of a chain decides neither whether a legal call is accepted
+/// (§13.5) nor whether the empty braces beside a name are found (§10.10).
+#[test]
+fn a_long_binary_chain_checks_hierarchical_operands_on_a_small_stack() {
+    on_small_stack(|| {
+        let head = concat!(
+            "module leaf;\n",
+            "  logic x; real r; logic a [2];\n",
+            "  function automatic logic f(input logic b); return b; endfunction\n",
+            "endmodule\n",
+            "module top(input d, output wire q);\n",
+            "  leaf u();\n",
+        );
+        let start = "  assign q = ";
+        // The operand, and where in it its one error stands.
+        let operands = [
+            ("u.f(d)", None),
+            ("u.f(u.x)", None),
+            ("{u.x, {}}", Some(("{}", EMPTY_BRACES))),
+            ("{{}, u.x}", Some(("{}", EMPTY_BRACES))),
+            ("u.f({})", Some(("{}", EMPTY_BRACES))),
+            ("u.f({u.x, {}})", Some(("{}", EMPTY_BRACES))),
+        ];
+        for (operand, error) in operands {
+            // The evaluator reads 200 levels.
+            for operators in [0, 198, 199, 200, 256] {
+                for before in [0, operators / 2, operators] {
+                    let (left, right) = ("d^".repeat(before), "^d".repeat(operators - before));
+                    let found = systemverilog(&format!(
+                        "{head}{start}{left}{operand}{right};\nendmodule\n"
+                    ));
+                    let expected = error.map_or_else(String::new, |(at, message)| {
+                        let column = start.len() + left.len() + operand.find(at).unwrap() + 1;
+                        format!("top.sv:7:{column}: error: {message}\n")
+                    });
+                    assert_eq!(
+                        found.render(),
+                        expected,
+                        "`{operand}` after {before} of {operators} operators"
+                    );
+                }
+            }
+        }
+        // The read that stops inside the call still refuses an operator
+        // above it, and an array is no operand at any length (§11.2.2).
+        for (operand, operators) in [("u.r", 199), ("u.a", 199), ("u.a", 256)] {
+            let right = "^d".repeat(operators - 1);
+            let found = systemverilog(&format!(
+                "{head}{start}u.f(d)^{operand}{right};\nendmodule\n"
+            ));
+            assert_eq!(
+                problems(&found, Severity::Error).len(),
+                1,
+                "`{operand}` among {operators} operators: {}",
+                found.render()
+            );
+        }
+    });
+}
+
 /// A chain keeps the grouping it is written with, and what elaboration does
 /// not read in it is reported in the order it is written.
 #[test]

@@ -32,7 +32,7 @@ use crate::design::{
 };
 use crate::typing::data_type::DataType;
 use crate::typing::scope::{hierarchical_name_error, identifier_key};
-use crate::typing::EMPTY_BRACES;
+use crate::typing::{Evaluator, EMPTY_BRACES};
 
 /// What lowering makes of a hierarchical name where an expression stands.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -265,6 +265,9 @@ pub(super) struct Retype {
     expr: ExprId,
     /// The references inside the value, by their indices in `met`.
     references: Vec<usize>,
+    /// At the evaluator's depth limit, the operands of the value are typed
+    /// one by one, so that the limit alone rejects nothing.
+    by_operand: bool,
 }
 
 /// What a value written in braces leaves to report until its target is
@@ -573,11 +576,16 @@ impl Elaborator<'_> {
         ctx: Ctx,
         expr: ExprId,
         value: &SyntaxNode,
+        by_operand: bool,
     ) -> Option<Retype> {
         if self.is_name_reference(expr) {
             return None;
         }
-        self.retype_later(ctx, expr, value)
+        let retype = self.retype_later(ctx, expr, value)?;
+        Some(Retype {
+            by_operand,
+            ..retype
+        })
     }
 
     /// What it takes to type `value`, lowered as `expr`, once the names
@@ -613,6 +621,7 @@ impl Elaborator<'_> {
             expr: root,
             value: value.clone(),
             references,
+            by_operand: false,
         })
     }
 
@@ -2372,7 +2381,7 @@ impl Elaborator<'_> {
         ctx: Ctx,
         node: &SyntaxNode,
         hierarchical: &[(SyntaxNode, DataType)],
-        read: impl FnOnce(&mut crate::typing::Evaluator<'_>) -> T,
+        read: impl FnOnce(&mut Evaluator<'_>) -> T,
     ) -> T {
         let lowered = plan::Lowered {
             hierarchical,
@@ -2400,6 +2409,7 @@ impl Elaborator<'_> {
             formals,
             untaken,
             references,
+            by_operand,
             ref value,
             ..
         } = retype;
@@ -2411,38 +2421,75 @@ impl Elaborator<'_> {
                 self.resolved_inputs(reference.expr, held, &mut hierarchical);
             }
         }
+        hierarchical.sort_by_key(|(node, _)| node.text_range().start);
         let lowered = plan::Lowered {
             hierarchical: &hierarchical,
             fixed_slices: &fixed_slices,
             formals: &formals,
             untaken,
         };
-        self.with_expression_site(ctx, loc, |site| {
+        let mut depth_limited = false;
+        let queried = self.with_expression_site(ctx, loc, |site| {
             plan::query_expression_resolved(
                 self.hierarchy,
                 ctx.plan_scope,
                 site,
                 lowered,
-                |evaluator| evaluator.type_of(value),
+                |evaluator| {
+                    let ty = evaluator.type_of(value);
+                    depth_limited = evaluator.depth_limited();
+                    ty
+                },
             )
-        })
-        .inspect_err(|found| {
-            // Resolution checks casts and clockvar selects itself. Keep
-            // their diagnostics, but still report a different operand.
-            for diagnostic in found {
-                if let Some(at) = diagnostic.loc {
-                    if self.diagnostics.iter().any(|prior| {
-                        prior.severity == crate::design::Severity::Error
-                            && prior.loc.is_some_and(|reported| reported.contains(at))
-                    }) {
-                        continue;
-                    }
-                }
+        });
+        let found = match queried {
+            Ok(ty) => return (ty != DataType::Error).then_some(ty),
+            Err(found) => found,
+        };
+        if !(depth_limited && by_operand) {
+            self.report_resolved(loc, &found);
+            return None;
+        }
+        let (in_operands, aggregates) = self.type_operands(ctx, value, loc, lowered);
+        self.report_resolved(loc, &in_operands);
+        for aggregate in aggregates {
+            if !self.reported_around(aggregate.loc) {
+                self.report(aggregate);
+            }
+        }
+        // The walk can also refuse an operator above the one it stopped at.
+        // It says nothing new about one whose operand is in error.
+        for diagnostic in &found {
+            if !Evaluator::is_depth_error(&diagnostic.message)
+                && !diagnostic
+                    .loc
+                    .is_some_and(|at| self.reported_in_apart_from_selects(at))
+            {
+                self.report_resolved(loc, std::slice::from_ref(diagnostic));
+            }
+        }
+        None
+    }
+
+    /// Reports what a read with resolved names finds in the value at `loc`.
+    /// Resolution checks casts and clockvar selects itself: their
+    /// diagnostics stand, and a different operand is still reported.
+    fn report_resolved(&mut self, loc: Loc, found: &[Diagnostic]) {
+        for diagnostic in found {
+            if !self.reported_around(diagnostic.loc) {
                 self.report_in_value(loc, std::slice::from_ref(diagnostic));
             }
+        }
+    }
+
+    /// Whether an error was reported at a place that holds `at`.
+    fn reported_around(&self, at: Option<Loc>) -> bool {
+        at.is_some_and(|at| {
+            self.diagnostics.iter().any(|prior| {
+                prior.severity == crate::design::Severity::Error
+                    && prior.loc.is_some_and(|reported| reported.contains(at))
+            })
         })
-        .ok()
-        .filter(|ty| *ty != DataType::Error)
     }
 
     /// Binding has put the actuals in formal order. Match them back to
