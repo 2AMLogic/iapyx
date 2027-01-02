@@ -1288,6 +1288,91 @@ fn a_nested_module_reads_the_names_around_it_unless_it_hides_them() {
 }
 
 #[test]
+fn a_nested_module_reads_instances_of_its_own_enclosing_module() {
+    // The lookup of u is lexical (§23.4), but descent must start from the
+    // particular instance of mid that contains the reader. The two port
+    // connections make a descent from the wrong parent observable.
+    for (instance, reader) in [("", "inner"), ("inner i();", "i")] {
+        let design = resolve(&format!(
+            "interface bus_a; logic x; endinterface\n\
+             interface bus_b; logic x; endinterface\n\
+             module leaf(interface p); wire flag = 1; endmodule\n\
+             module mid(interface bus);\n\
+               leaf u(bus);\n\
+               module inner; initial $display(u.flag, u.p.x, bus.x); endmodule\n\
+               {instance}\n\
+             endmodule\n\
+             module top; bus_a a(); bus_b b(); mid m1(a); mid m2(b); endmodule\n"
+        ));
+        clean(&design);
+        assert_eq!(
+            reference(&design, "u.flag").instance,
+            Some(instance_at(&design, "top.m1.u"))
+        );
+        for path in ["u.p.x", "bus.x"] {
+            assert_eq!(
+                resolved_in(&design, path),
+                [
+                    (
+                        format!("top.m1.{reader}"),
+                        Some(interface_member(&design, "bus_a", "x"))
+                    ),
+                    (
+                        format!("top.m2.{reader}"),
+                        Some(interface_member(&design, "bus_b", "x"))
+                    ),
+                ],
+                "{path}"
+            );
+        }
+    }
+
+    let design = resolve(concat!(
+        "module leaf; wire flag; endmodule\n",
+        "module other; wire flag; endmodule\n",
+        "module top; leaf u();\n",
+        "  module inner; other u(); wire z = u.flag;\n",
+        "    module deep; wire z = u.flag; endmodule\n",
+        "  endmodule\n",
+        "endmodule\n",
+    ));
+    clean(&design);
+    let reads: Vec<_> = design
+        .references()
+        .iter()
+        .filter(|r| r.node.text() == "u.flag")
+        .collect();
+    assert_eq!(reads.len(), 2);
+    for read in reads {
+        assert_eq!(
+            read.target,
+            Some(Target::Symbol(symbol_of(&design, "other", "flag")))
+        );
+        assert_eq!(read.instance, Some(instance_at(&design, "top.inner.u")));
+    }
+}
+
+#[test]
+fn deeply_nested_module_and_interface_bodies_resolve_on_the_test_stack() {
+    for kind in ["module", "interface"] {
+        let mut source = String::from("module top;\n");
+        for i in 0..400 {
+            source.push_str(&format!("{kind} n{i};\n"));
+        }
+        source.push_str(&format!("end{kind}\n").repeat(400));
+        source.push_str("endmodule\n");
+        assert!(iapyx_syntax::parse_systemverilog(&source).is_ok());
+        let design = resolve(&source);
+        clean(&design);
+        assert_eq!(design.elements().len(), 401);
+        assert_eq!(
+            design.instances().len(),
+            if kind == "module" { 402 } else { 2 }
+        );
+    }
+}
+
+#[test]
 fn a_nested_module_without_ports_is_instantiated_once_where_it_is_declared() {
     // IEEE 1800 §23.4: a nested module with no ports that is not
     // explicitly instantiated is instantiated once, with an instance name

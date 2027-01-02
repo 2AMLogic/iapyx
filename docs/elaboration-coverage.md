@@ -518,6 +518,7 @@ table, under a heading that names the row: `What is not elaborated` and
 
 - A module declared in a module (IEEE 1800 §23.4) is reported once, by its name and at its keyword, whatever instantiates the module around it: neither it nor an instance of it is built, the instance §23.4 gives a nested module without ports included (#1511). An instantiation that names it builds nothing and is no unknown module, and a definition of the same name stays a module that nothing instantiates. An interface declared in a module or in an interface (§25.3) is reported the same way under `interfaces`. Icarus Verilog 13.0 builds the instance of a nested module without ports and finds no nested module that an instantiation names; Verilator 5.054 reports each nested declaration as unsupported ([`grammar-coverage.md`](grammar-coverage.md#nested-modules-and-interfaces-against-the-pinned-simulators)).
 - If a nested declaration lacks a name or either body lacks its closing keyword, the parser reports the syntax error. Elaboration skips the nested declaration's unsupported report so that one missing `endmodule` does not produce a report for every later module in the file.
+- A `defparam` through a skipped nested instance is reported as unsupported. An implicit instance of a portless module hides a root of the same name in a relative path (§23.4, §23.8). An explicit `$root` path still reaches the root.
 - An `extern module` header (§23.5) is reported where it stands, and the definition it declares is elaborated from its own declaration.
 
 **Tests**
@@ -526,6 +527,7 @@ table, under a heading that names the row: `What is not elaborated` and
 - `tests/elaboration.rs::the_top_modules_are_the_modules_nothing_instantiates`
 - `tests/elaboration.rs::an_instance_tree_that_loops_a_module_that_is_missing_or_a_design_without_modules_is_reported`
 - `tests/elaboration.rs::a_nested_module_or_interface_is_reported_once_where_it_is_declared`
+- `tests/elaboration.rs::a_defparam_through_a_nested_instance_cannot_change_a_root_of_the_same_name`
 - `tests/cli.rs::malformed_nested_declarations_keep_the_parser_error`
 - `tests/elaboration.rs::a_default_nettype_inside_a_nested_module_leaves_the_nesting_as_it_is`
 - `tests/elaboration.rs::extern_headers_leave_the_definition_and_its_body_to_elaboration`

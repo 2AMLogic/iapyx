@@ -846,8 +846,6 @@ impl Builder {
         builder.declare_std();
         builder.declare_unit();
         // A package is built before what imports it.
-        // Elements appended while building (nested classes) are built where
-        // they are declared; only the collected ones get a pass here.
         let collected = builder.elements.len();
         for element in 0..collected {
             if builder.elements[element].kind == ElementKind::Package {
@@ -858,6 +856,16 @@ impl Builder {
             if builder.elements[element].kind != ElementKind::Package {
                 builder.build_element(element);
             }
+        }
+        // Use the growing element table as a work list. Each body declares
+        // its nested modules and interfaces without recursing into them.
+        // Nested classes and checkers are built at their declarations.
+        let mut next = collected;
+        while next < builder.elements.len() {
+            if builder.is_nested(next) {
+                builder.build_element(next);
+            }
+            next += 1;
         }
         for (element, owner, item) in std::mem::take(&mut builder.modport_items) {
             builder.define_modport(element, owner, &item);
@@ -1925,8 +1933,7 @@ impl Builder {
         let Some(name) = name else {
             return;
         };
-        let element = self.new_element(kind, &name, scope, node, file);
-        self.build_element(element);
+        self.new_element(kind, &name, scope, node, file);
     }
 
     /// Whether a module, an interface or a program is declared in the body

@@ -393,6 +393,41 @@ fn a_nested_module_or_interface_is_reported_once_where_it_is_declared() {
 }
 
 #[test]
+fn a_defparam_through_a_nested_instance_cannot_change_a_root_of_the_same_name() {
+    for (path, expected) in [
+        ("inner", 2),
+        (r"\inner ", 2),
+        ("top.inner", 2),
+        ("$root.top.inner", 2),
+        ("$root.inner", 7),
+    ] {
+        let found = systemverilog(&format!(
+            "module inner #(parameter W = 2); endmodule\n\
+             module top;\n\
+               module inner #(parameter W = 1)(); endmodule\n\
+               defparam {path}.W = 7;\n\
+             endmodule\n"
+        ));
+        assert_eq!(
+            value_of(&found, "inner.W"),
+            Some(Const::int(expected, 32, true)),
+            "{path}"
+        );
+        // Only the explicitly rooted override bypasses the skipped child.
+        let reports = if path == "$root.inner" { 1 } else { 2 };
+        assert_eq!(found.diagnostics.len(), reports, "{}", found.render());
+        assert!(
+            found
+                .diagnostics
+                .iter()
+                .all(|d| d.code == Code::Unsupported),
+            "{}",
+            found.render()
+        );
+    }
+}
+
+#[test]
 fn a_default_nettype_inside_a_nested_module_leaves_the_nesting_as_it_is() {
     // The nested module is reported as it is without the directive. The
     // directive is as misplaced there as in any module (IEEE 1800 §22.8),

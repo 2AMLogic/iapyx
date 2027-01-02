@@ -17303,7 +17303,8 @@ impl Builder {
         let mut found = Vec::with_capacity(sites.len());
         let mut open = Vec::new();
         for site in sites {
-            let cursor = match self.connection(port, site) {
+            let owner = self.declaring_instance(port, site);
+            let cursor = match self.connection(port, owner) {
                 Connection::Interface(binding) => Some(Cursor::Interface {
                     port,
                     site: None,
@@ -21746,8 +21747,28 @@ impl Builder {
         cursor
     }
 
+    /// A nested body can find a symbol in an enclosing module (§23.4).
+    /// Follow the reader's own parent chain to the instance that owns that
+    /// declaration. A local declaration, including one hiding an outer
+    /// name, stays in the reader.
+    fn declaring_instance(&self, symbol: SymbolId, reader: InstanceId) -> InstanceId {
+        if !self.instances[reader]
+            .element
+            .is_some_and(|id| self.is_nested(id))
+        {
+            return reader;
+        }
+        let Some(owner) = self.element_of(self.symbols[symbol].scope) else {
+            return reader;
+        };
+        std::iter::successors(Some(reader), |&id| self.instances[id].parent)
+            .find(|&id| self.instances[id].element == Some(owner))
+            .unwrap_or(reader)
+    }
+
     /// Where a symbol lets a hierarchical name go.
     fn cursor_of(&self, symbol: SymbolId, instance: Option<InstanceId>) -> Option<Cursor> {
+        let instance = instance.map(|reader| self.declaring_instance(symbol, reader));
         let symbol = match (self.bound.get(&symbol), instance) {
             (Some(name), Some(parent)) => *name.at.get(&parent)?,
             _ => symbol,

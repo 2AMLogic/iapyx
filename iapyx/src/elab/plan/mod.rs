@@ -141,6 +141,8 @@ pub struct Definition {
     pub(super) port_diagnostics: Vec<Diagnostic>,
     /// The items of the body, in order.
     pub items: Vec<Item>,
+    /// Names of implicit instances shared by all instances of this definition.
+    implicit_nested_modules: std::collections::HashSet<String>,
     pub(super) time_scale: Option<TimeScale>,
     pub(super) time_diagnostics: Vec<Diagnostic>,
 }
@@ -544,6 +546,7 @@ impl Plan {
                 header_ports: Default::default(),
                 port_diagnostics: Vec::new(),
                 items: Vec::new(),
+                implicit_nested_modules: Default::default(),
                 time_scale: None,
                 time_diagnostics: Vec::new(),
             };
@@ -680,6 +683,7 @@ impl Plan {
                         _ => {}
                     }
                 }
+                definition.implicit_nested_modules = hierarchy::implicit_nested_modules(&items);
                 definition.items = items;
             }
             design.definitions.push(definition);

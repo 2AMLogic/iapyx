@@ -1571,6 +1571,80 @@ module writer; defparam receiver.u.N=7; endmodule",
 }
 
 #[test]
+fn a_defparam_distinguishes_skipped_instances_from_nested_declarations() {
+    let plan = design(concat!(
+        "module top;\n",
+        "  local_leaf u(), v();\n",
+        "  module local_leaf #(parameter P = 1); endmodule\n",
+        "  module with_ports(input a); parameter P = 1; endmodule\n",
+        "  interface bus; parameter P = 1; endinterface\n",
+        "  if (1) begin : g bus b(); end\n",
+        "  defparam u.P = 2, top.v.P = 2, g.b.P = 2;\n",
+        "  defparam local_leaf.P = 2, with_ports.P = 2, bus.P = 2;\n",
+        "endmodule\n",
+    ));
+    let rendered = plan.render_diagnostics();
+    assert_eq!(
+        rendered
+            .matches("a defparam through an instance of a nested module")
+            .count(),
+        3,
+        "{rendered}"
+    );
+    for name in ["local_leaf", "with_ports", "bus"] {
+        assert!(
+            rendered.contains(&format!("no instance named `{name}.P`")),
+            "{rendered}"
+        );
+    }
+    assert_eq!(plan.diagnostics.len(), 6, "{rendered}");
+}
+
+#[test]
+fn only_an_instantiation_of_the_same_declaration_suppresses_an_implicit_instance() {
+    // Sibling bodies can instantiate an enclosing declaration or hide it
+    // with a declaration of their own. Neither body is elaborated yet.
+    let plan = design(concat!(
+        "module top;\n",
+        "  module a; explicit_leaf u(); endmodule\n",
+        "  module b; implicit_leaf v(); module implicit_leaf; endmodule endmodule\n",
+        "  module explicit_leaf #(parameter P = 1); endmodule\n",
+        "  module implicit_leaf #(parameter P = 1); endmodule\n",
+        "  defparam explicit_leaf.P = 2, implicit_leaf.P = 3;\n",
+        "endmodule\n",
+    ));
+    let rendered = plan.render_diagnostics();
+    assert_eq!(plan.diagnostics.len(), 2, "{rendered}");
+    assert!(
+        rendered.contains("no instance named `explicit_leaf.P`"),
+        "{rendered}"
+    );
+    assert_eq!(
+        plan.diagnostics[1].code,
+        super::Code::Unsupported,
+        "{rendered}"
+    );
+}
+
+#[test]
+fn many_defparams_through_skipped_instances_are_all_reported() {
+    let mut source = String::from("module top; module local_leaf #(parameter P = 1); endmodule\n");
+    for i in 0..1024 {
+        source.push_str(&format!("local_leaf u{i}();\n"));
+    }
+    for i in 0..1024 {
+        source.push_str(&format!("defparam u{i}.P = 7;\n"));
+    }
+    source.push_str("endmodule\n");
+    let plan = design(&source);
+    assert_eq!(plan.diagnostics.len(), 1024);
+    assert!(plan
+        .diagnostics
+        .iter()
+        .all(|d| d.code == super::Code::Unsupported));
+}
+
+#[test]
 fn an_empty_named_override_leaves_the_default_or_defparam_as_the_value_source() {
     let design = design(concat!(
         "module leaf #(parameter N = 3); endmodule\n",

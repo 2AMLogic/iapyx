@@ -858,7 +858,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 
 - A module declared in a module, and an interface declared in a module or in an interface (§A.1.4, §A.1.6), is a name of the body that declares it and no definition (§3.13 a, e). Two bodies each declare their own, a definition of the same name stands beside them, and the name is taken in its body as any other is: a net, an instance or another declaration of that name there is reported.
 - An instantiation names the module or the interface that a body around it declares, before a definition of the same name (§23.4), before or after the declaration, from a generate block and from another module of the same body. Its parameters and ports are those of the nested declaration. Outside the body that declares it the name is the definition's, or an unknown module type.
-- The body of a nested declaration is a scope inside the body that declares it: a net, a variable, a parameter, a type, a function or an import of that body is visible in it unless one of its own names hides it (§23.4), and in a module it declares in turn.
+- A nested body sees the nets, variables, parameters, types, functions, imports and instances of the enclosing body unless a local name hides them (§23.4). For a path such as `u.flag`, each reader follows `u` from the enclosing instance that declares it. The same rule selects the connection of an enclosing interface port.
 - A nested module with no ports that nothing instantiates is instantiated once where it is declared, under its own name, in each instance of the module that declares it (§23.4). A hierarchical name goes through that instance by the name of the module. An empty list of ports is no port, and a parameter is none. A nested module with ports that nothing instantiates has no instance, so a path through its name is reported as a name that is not declared. An interface is no nested module, and an instantiation alone instantiates it.
 - A nested interface is the type of an instance, of an interface port and of a virtual interface in the body that declares it (§25.3), and a `bind` directive names a nested module or interface as its target scope (§23.11).
 - `nested_modules_follow_the_standard_as_icarus_reads_them` in `tests/name_resolution_differential.rs` holds the references to these rules. Icarus Verilog 13.0 builds `top.inner` for a nested module without ports, builds nothing for one with ports, reads a name of the body around it and a hierarchical name through the instance, as the resolver does. It finds no nested module that an instantiation names, `inner i();`, which §23.4 has. Verilator 5.054 reports every nested module as unsupported.
@@ -876,12 +876,15 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `is_nested`
 - `nested_definition`
 - `instantiate_nested_modules`
+- `declaring_instance`
 - `target_scope`
 
 **Tests**
 
 - `tests/name_resolution.rs::a_module_declared_in_a_module_is_a_name_of_that_module`
 - `tests/name_resolution.rs::a_nested_module_reads_the_names_around_it_unless_it_hides_them`
+- `tests/name_resolution.rs::a_nested_module_reads_instances_of_its_own_enclosing_module`
+- `tests/name_resolution.rs::deeply_nested_module_and_interface_bodies_resolve_on_the_test_stack`
 - `tests/name_resolution.rs::a_nested_module_without_ports_is_instantiated_once_where_it_is_declared`
 - `tests/name_resolution.rs::a_nested_declaration_is_named_wherever_its_body_reaches`
 - `tests/name_resolution.rs::default_nettype_inside_a_nested_module_is_read_as_inside_any_module`
