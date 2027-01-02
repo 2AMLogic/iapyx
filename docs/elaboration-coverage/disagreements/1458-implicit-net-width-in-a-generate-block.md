@@ -1,0 +1,3 @@
+| Construct | Icarus Verilog 13.0 | Verilator 5.054 | iapyx | Clause |
+|---|---|---|---|---|
+| In SystemVerilog, put `leaf u(.p(~x)); localparam N = $bits(x); wire [$bits(x)-1:0] w;` in generate block `g` above the module's `wire [3:0] x;`. Print `$bits(x)`, `N` and `$bits(w)`. | Prints `1 1 1`. | Prints `4 4 4`. | The connection uses the implicit scalar in `g`. The parameter and wire width are both 1, and `if (N == 1)` selects its first branch. | IEEE 1800-2017 §6.10, §20.6.2 and §27.5. The type query reads the net declared at the connection. Tested on 2027-01-01 in `tests/elaboration_differential/implicit_nets_of_operands.rs::type_queries_use_the_implicit_net_in_the_generate_block` and `tests/elaboration.rs::planning_and_lowering_see_the_same_implicit_net`. |

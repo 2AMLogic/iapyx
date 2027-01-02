@@ -171,28 +171,34 @@ impl Plan {
     ) -> HashMap<String, super::super::NonValueName> {
         use super::super::NonValueName;
         let scope = &self.scopes[id];
-        let mut names: HashMap<_, _> = scope
-            .genvars
-            .iter()
-            .map(|name| (simple_name(name), NonValueName::Genvar))
-            .collect();
+        let at = |node: &SyntaxNode| super::loc(scope.file, node.text_range());
+        let mut names = HashMap::new();
         for item in &scope.items {
             if let Some(node) = super::hierarchy::generate_construct(item) {
-                super::hierarchy::visit_generate_names(node, &mut |name, _| {
-                    names.insert(simple_name(name), NonValueName::GenerateBlock);
+                super::hierarchy::visit_generate_names(node, &mut |name, block| {
+                    names
+                        .entry(simple_name(name))
+                        .or_insert_with(|| NonValueName::GenerateBlock(at(block)));
                 });
+            } else if let GenerateKind::Item(Item::Genvar(decl)) = item {
+                for decl in decl.child_nodes(DECL_ITEM) {
+                    if let Some(name) = decl.first_token_text() {
+                        names.insert(simple_name(name), NonValueName::Genvar(at(&decl)));
+                    }
+                }
             }
         }
         for &child in &scope.children {
             let child = &self.scopes[child];
+            let Some(node) = &child.node else { continue };
             let kind = match child.kind {
-                super::ScopeKind::Generate { .. } => NonValueName::GenerateBlock,
+                super::ScopeKind::Generate { .. } => NonValueName::GenerateBlock(at(node)),
                 super::ScopeKind::Instance { .. } | super::ScopeKind::Gate { .. } => {
-                    NonValueName::Instance
+                    NonValueName::Instance(at(node))
                 }
                 super::ScopeKind::Top => continue,
             };
-            names.insert(simple_name(child.identifier()), kind);
+            names.entry(simple_name(child.identifier())).or_insert(kind);
         }
         names
     }

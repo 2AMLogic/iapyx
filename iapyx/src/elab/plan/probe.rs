@@ -393,7 +393,7 @@ fn probe_expression(
     read(Site {
         reference: Some(probe.reference),
         in_specparam: true,
-        declaration: &|name| probe.site_declaration(name),
+        declaration: &|name, _| probe.site_declaration(name),
     })
 }
 
@@ -409,7 +409,7 @@ impl Plan {
             Site {
                 reference: None,
                 in_specparam: false,
-                declaration: &|_| None,
+                declaration: &|_, _| None,
             },
         )
         .value;

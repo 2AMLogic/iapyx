@@ -503,7 +503,10 @@ impl Elaborator<'_> {
             );
             return None;
         };
-        let object = self.resolve(ctx, name, loc)?;
+        // The notifier can be declared after the specify block (§31.6).
+        let object = self
+            .lookup(ctx, name)
+            .or_else(|| self.resolve(ctx, name, loc))?;
         let found = self.design().object(object);
         let ty = self.design().r#type(found.ty);
         let wrong = match &found.kind {
