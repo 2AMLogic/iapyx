@@ -22474,7 +22474,7 @@ fn the_names_of_a_bind_are_read_from_the_viewpoint_of_its_target() {
         "module sub(input x); endmodule\n",
         "module cpu; logic a; endmodule\n",
         "module top; logic a; logic q; cpu c(); endmodule\n",
-        "bind cpu sub s(q);\n",
+        "bind cpu sub s(q[0]);\n",
     ));
     one_error(
         &design,
@@ -22502,6 +22502,845 @@ fn the_names_of_a_bind_are_read_from_the_viewpoint_of_its_target() {
         "module top; cpu c(); endmodule\n",
     ));
     clean(&design);
+}
+
+/// Target lookup precedes the connections at the end of the target. The
+/// upward instance wins over the definition in either module order (§23.11).
+#[test]
+fn a_bind_target_is_not_hidden_by_a_bound_net() {
+    let holder = "module holder; bind dst sub s(1'b0); endmodule";
+    let top = "module top; dst dst(), other(); holder h(); bind h sub p(dst); endmodule";
+    for modules in [[holder, top], [top, holder]] {
+        let design = resolve(&format!(
+            "module sub(input wire x); endmodule\nmodule dst; endmodule\n{}",
+            modules.join("\n")
+        ));
+        clean(&design);
+        assert!(has_instance(&design, "top.dst.s"));
+        assert!(!has_instance(&design, "top.other.s"));
+        let scope = body(&design, "holder");
+        let net = design.symbols_of(scope)["dst"];
+        assert_eq!(design.symbol(net).kind, SymbolKind::Net);
+        let reads = read_in_scope(&design, scope, "dst");
+        let actual = Some(Target::Symbol(net));
+        let instance = Some(Target::Instance(instance_at(&design, "top.dst")));
+        assert_eq!(reads.len(), 2);
+        assert!(reads.contains(&actual));
+        assert!(reads.contains(&instance));
+    }
+}
+
+/// The index of a connection is read on the path the connection takes: the
+/// upward search of the target instance passes over a scope that lacks the
+/// rest of the name (§23.8), and an unrelated definition is no part of it.
+#[test]
+fn a_bind_index_is_classified_on_the_path_the_connection_reads() {
+    let program = |modules: &str, top: &str, actual: &str| {
+        resolve(&format!(
+            "module sub(input wire x); endmodule\nmodule cpu; endmodule\n\
+             module leaf; wire f; endmodule\n{modules}\n\
+             module top; typedef struct packed {{logic f;}} item; {top} endmodule\n\
+             bind cpu sub s({actual});"
+        ))
+    };
+    let constant = |design: &Design| {
+        one_error(design, &["`i` is not declared"]);
+        assert!(!design.symbols_of(body(design, "cpu")).contains_key("i"));
+        assert_eq!(reference(design, "i").target, None);
+    };
+    let value = |design: &Design, actual: &str| {
+        clean(design);
+        let net = design.symbols_of(body(design, "cpu"))["i"];
+        assert_eq!(design.symbol(net).kind, SymbolKind::Net);
+        assert_eq!(target(design, "i"), Target::Symbol(net), "{actual}");
+        assert!(matches!(target(design, actual), Target::Member(_)));
+    };
+    // A definition with the name of a generate block.
+    let block = "cpu c(); g unused(); if (1) begin : g leaf data[1:0](); end";
+    for actual in ["g.data[i].f", "top.g.data[i].f", "$root.top.g.data[i].f"] {
+        let design = program("module g; wire [1:0] data; endmodule", block, actual);
+        constant(&design);
+        assert_eq!(
+            reference(&design, actual).instance,
+            Some(instance_at(&design, "top.data"))
+        );
+    }
+    let block = "cpu c(); g unused(); if (1) begin : g item [1:0] data; end";
+    for actual in ["g.data[i].f", "top.g.data[i].f"] {
+        let module = "module g; leaf data[1:0](); endmodule";
+        value(&program(module, block, actual), actual);
+    }
+    // A value an enclosing instance declares.
+    for actual in ["data[i].f", "top.data[i].f", "$root.top.data[i].f"] {
+        value(&program("", "cpu c(); item [1:0] data;", actual), actual);
+    }
+    // A system name has no members to follow.
+    one_error(
+        &program("", "cpu c();", "$foo.data[i]"),
+        &["`$foo` is a system name and has no member"],
+    );
+    // The nearer `data` has no `f`.
+    let wire = "module mid; wire [1:0] data; cpu c(); endmodule";
+    constant(&program(wire, "mid m(); leaf data[1:0]();", "data[i].f"));
+    let array = "module empty; endmodule module mid; empty data[1:0](); cpu c(); endmodule";
+    value(
+        &program(array, "mid m(); item [1:0] data;", "data[i].f"),
+        "data[i].f",
+    );
+    // The two readers of one connection take different paths.
+    let mid = "module mid; leaf data[1:0](); cpu c(); endmodule";
+    let design = program(mid, "mid m(); cpu c(); item [1:0] data;", "data[i].f");
+    one_error(&design, &["`i` is not declared in the instance `top.m.c`"]);
+    let net = design.symbols_of(body(&design, "cpu"))["i"];
+    for site in &reference(&design, "i").sites {
+        let declared = site.instance == instance_at(&design, "top.c");
+        assert_eq!(site.target, declared.then_some(Target::Symbol(net)));
+    }
+}
+
+/// A function of the name `randomize` is called as any other, where an
+/// upward path reaches it as well.
+#[test]
+fn the_arguments_of_an_upward_call_in_a_bind_declare_nets() {
+    for actual in ["g.randomize(q)", "top.g.randomize(q)"] {
+        let design = resolve(&format!(
+            "module sub(input wire x); endmodule\nmodule cpu; endmodule\n\
+             module top; cpu c(); if (1) begin : g\n\
+             function logic randomize(input logic a); return a; endfunction end endmodule\n\
+             bind cpu sub s({actual});"
+        ));
+        clean(&design);
+        let net = design.symbols_of(body(&design, "cpu"))["q"];
+        assert_eq!(target(&design, "q"), Target::Symbol(net), "{actual}");
+    }
+}
+
+/// An interface port connects to an interface instance and to no net
+/// (§25.3), though a later directive places the instance.
+#[test]
+fn a_bind_connects_an_interface_that_a_later_bind_places() {
+    let program = |sub: &str, binds: &[&str]| {
+        resolve(&format!(
+            "interface bus; wire y; endinterface\nmodule dst; endmodule\n{sub}\n\
+             module cpu; endmodule\nmodule top; cpu c(), d(); endmodule\n{}",
+            binds.join("\n")
+        ))
+    };
+    let sub = "module sub(bus q); wire r = q.y; endmodule";
+    let place = "bind cpu bus q();";
+    for connection in ["q", ".q(q)", ".q", ".*"] {
+        let connect = format!("bind cpu sub s({connection});");
+        for binds in [[&connect, place], [place, &connect]] {
+            let design = program(sub, &binds);
+            clean(&design);
+            let cpu = body(&design, "cpu");
+            let bus = design.symbols_of(cpu)["q"];
+            assert!(matches!(
+                design.symbol(bus).kind,
+                SymbolKind::Instance { .. }
+            ));
+            let text = if connection == ".*" { ".*" } else { "q" };
+            assert!(
+                read_in_scope(&design, cpu, text).contains(&Some(Target::Symbol(bus))),
+                "{connection}"
+            );
+            let y = design.symbols_of(body(&design, "bus"))["y"];
+            assert_eq!(target(&design, "q.y"), Target::Symbol(y));
+            assert!(has_instance(&design, "top.c.q"));
+            assert!(has_instance(&design, "top.d.q"));
+        }
+    }
+    // The instance of a module clashes, in the target that has it alone.
+    let sub = "module sub(input wire x); endmodule";
+    let module = "bind top.d dst q();";
+    one_error(
+        &program(
+            sub,
+            &["bind top.d sub s(q);", "bind top.c bus q();", module],
+        ),
+        &["t.sv:8:", "`q` clashes with a net"],
+    );
+}
+
+/// Each instance that reads a name upward keeps the instance it reached,
+/// though one of them has a later declaration of the name and the other has
+/// none (§23.8, §23.11).
+#[test]
+fn a_bind_into_one_instance_keeps_the_upward_reads_of_each() {
+    for directive in [
+        "bind top.a.c sub s(x);",
+        "bind top.b.c sub s(x);",
+        "bind cpu sub s(x);",
+        "bind top.a.c sub s(z);",
+    ] {
+        let design = resolve(&format!(
+            "module sub(input wire x); endmodule\nmodule dst; wire y; endmodule\n\
+             module cpu; wire v = x.y; endmodule\nmodule wrap; cpu c(); dst x(); endmodule\n\
+             module top; wrap a(), b(); endmodule\n{directive}"
+        ));
+        clean(&design);
+        let read = reference(&design, "x.y");
+        let y = Some(Target::Symbol(design.symbols_of(body(&design, "dst"))["y"]));
+        let at = |path: &str| instance_at(&design, path);
+        let sites: Vec<_> = read
+            .sites
+            .iter()
+            .map(|site| (site.instance, site.target, site.descended))
+            .collect();
+        assert_eq!(
+            sites,
+            [
+                (at("top.a.c"), y, Some(at("top.a.x"))),
+                (at("top.b.c"), y, Some(at("top.b.x"))),
+            ],
+            "{directive}"
+        );
+    }
+}
+
+/// An instance array needs a constant index even if another instance of
+/// the same module has a value of that name (§23.6).
+#[test]
+fn a_bind_instance_index_declares_no_net_in_either_order() {
+    let net = "bind a sub p(x);";
+    let array = "bind b dst x[1:0]();";
+    for binds in [[net, array], [array, net]] {
+        let design = resolve(&format!(
+            "module sub(input wire x); endmodule\nmodule cpu; endmodule\n\
+             module dst; wire y; endmodule\nmodule top; cpu a(), b(); {}\n\
+             bind b sub t(x[i].y); endmodule",
+            binds.join(" ")
+        ));
+        one_error(&design, &["`i` is not declared"]);
+        assert!(!design.symbols_of(body(&design, "cpu")).contains_key("i"));
+        assert_eq!(reference(&design, "i").target, None);
+        assert_eq!(
+            reference(&design, "x[i].y").instance,
+            Some(instance_at(&design, "top.b.x"))
+        );
+    }
+}
+
+/// A select of a value in a child can declare a net in a connection,
+/// including when a directive supplied the child (§6.10).
+#[test]
+fn a_bind_value_index_in_a_bound_child_declares_a_net() {
+    let child = "bind cpu dst d();";
+    let read = "bind cpu sub s(d.data[i].f);";
+    for (ordinary, binds) in [
+        ("dst d();", [read, ""]),
+        ("", [child, read]),
+        ("", [read, child]),
+    ] {
+        let design = resolve(&format!(
+            "module sub(input wire x); endmodule\n\
+             module dst; typedef struct packed {{logic f;}} item; item [1:0] data; endmodule\n\
+             module cpu; {ordinary} endmodule\nmodule top; cpu a(); endmodule\n\
+             {}",
+            binds.join(" ")
+        ));
+        clean(&design);
+        let net = design.symbols_of(body(&design, "cpu"))["i"];
+        assert_eq!(design.symbol(net).kind, SymbolKind::Net);
+        assert_eq!(target(&design, "i"), Target::Symbol(net));
+        assert!(has_instance(&design, "top.a.d"));
+    }
+    // An upward path reaches the instance in its parent, including a
+    // sibling whose child was placed by another directive.
+    for child in ["d", "b.d", "top.b.d", "$root.top.b.d"] {
+        let design = resolve(&format!(
+            "module sub(input wire x); endmodule\n\
+             module dst; typedef struct packed {{logic f;}} item; item [1:0] data; endmodule\n\
+             module cpu; endmodule\nmodule top; cpu a(), b(); dst d(); bind b dst d();\n\
+             bind a sub s({child}.data[i].f); endmodule"
+        ));
+        clean(&design);
+        let net = design.symbols_of(body(&design, "cpu"))["i"];
+        assert_eq!(target(&design, "i"), Target::Symbol(net), "{child}");
+    }
+}
+
+#[test]
+fn a_bind_index_can_select_a_value_in_only_one_target() {
+    let value = "bind a values d();";
+    let array = "bind b children d();";
+    for binds in [[value, array], [array, value]] {
+        let design = resolve(&format!(
+            "module sub(input wire x); endmodule\nmodule cpu; endmodule\n\
+             module values; typedef struct packed {{logic f;}} item; item [1:0] data; endmodule\n\
+             module leaf; wire f; endmodule\nmodule children; leaf data[1:0](); endmodule\n\
+             module top; cpu a(), b(); {} bind cpu sub s(d.data[i].f); endmodule",
+            binds.join(" ")
+        ));
+        one_error(&design, &["`i` is not declared in the instance `top.b`"]);
+        let net = design.symbols_of(body(&design, "cpu"))["i"];
+        let read = reference(&design, "i");
+        assert_eq!(read_in_instances(&design, "i"), ["top.a", "top.b"]);
+        assert_eq!(read.sites[0].target, Some(Target::Symbol(net)));
+        assert_eq!(read.sites[1].target, None);
+    }
+}
+
+/// The name before `::` is a package where the scope rules do not find it
+/// (§23.7.1): the net a directive declares in one instance hides none in
+/// another, nor from a connection before it (§23.11).
+#[test]
+fn an_implicit_net_of_a_bind_hides_a_package_in_its_own_instance_alone() {
+    let program = |body: &str| {
+        format!(
+            "package p; logic sig; typedef logic t; localparam W = 1; endpackage\n\
+             module sub #(parameter W = 1, parameter type T = logic)(input wire x); endmodule\n\
+             module cpu; endmodule\nmodule top; cpu a(), b(); endmodule\n{body}"
+        )
+    };
+    let sig = |design: &Design| Target::Symbol(design.symbols_of(body(design, "p"))["sig"]);
+    let net = "bind top.a sub s(p);";
+    for read in [
+        "bind top.b sub u(p::sig);",
+        "bind top.b sub #(.W(p::W), .T(p::t)) u(p::sig);",
+        "bind top.b sub u(p::t'(p::sig));",
+    ] {
+        for binds in [[net, read], [read, net]] {
+            let design = resolve(&program(&binds.join("\n")));
+            clean(&design);
+            assert_eq!(target(&design, "p::sig"), sig(&design), "{binds:?}");
+        }
+    }
+    // The body of the target reads the package before such a net (§6.5). A
+    // bound instance is seen from the whole body, of its own instance alone.
+    let body_reads = |bound: &str| {
+        let read = program(bound).replace("module cpu;", "module cpu; wire w = p::sig;");
+        resolve(&format!("module empty; endmodule\n{read}"))
+    };
+    let design = body_reads(net);
+    clean(&design);
+    assert_eq!(target(&design, "p::sig"), sig(&design));
+    let design = body_reads("bind top.a empty p();");
+    one_error(
+        &design,
+        &["hides package `p`", "(p::sig in the instance `top.a`)"],
+    );
+    let sites = &reference(&design, "p::sig").sites;
+    assert_eq!(sites[0].target, None);
+    assert_eq!(sites[1].target, Some(sig(&design)));
+    let design = resolve(&format!(
+        "module empty; endmodule\n{}",
+        program("bind top.a empty p(); bind top.b sub u(p::sig);")
+    ));
+    clean(&design);
+    assert_eq!(target(&design, "p::sig"), sig(&design));
+    // A later net of the same instance does not hide it either.
+    for binds in [
+        "bind cpu sub u(p::sig), s(p);",
+        "bind cpu sub u(p::sig); bind cpu sub s(p);",
+    ] {
+        let design = resolve(&program(binds));
+        clean(&design);
+        assert_eq!(target(&design, "p::sig"), sig(&design), "{binds}");
+    }
+    // An earlier one does, in the instance that has it.
+    for binds in [
+        "bind cpu sub s(p), u(p::sig);",
+        "bind cpu sub s(p); bind cpu sub u(p::sig);",
+    ] {
+        let design = resolve(&program(binds));
+        one_error(&design, &["`p` is a net", "hides package `p`", "(p::sig)"]);
+        assert_eq!(reference(&design, "p::sig").target, None, "{binds}");
+    }
+    let design = resolve(&program("bind top.a sub s(p); bind cpu sub u(p::sig);"));
+    one_error(
+        &design,
+        &["hides package `p`", "(p::sig in the instance `top.a`)"],
+    );
+    assert_eq!(read_in_instances(&design, "p::sig"), ["top.a", "top.b"]);
+    let sites = &reference(&design, "p::sig").sites;
+    assert_eq!(sites[0].target, None);
+    assert_eq!(sites[1].target, Some(sig(&design)));
+}
+
+/// `randomize` alone is looked up in the scopes around it and is else the
+/// scope randomize function (§18.12), whose arguments are no nets. A
+/// function of an enclosing instance is called by a hierarchical name.
+#[test]
+fn a_randomize_function_of_a_parent_leaves_a_bind_the_builtin_one() {
+    let program = |local: &str, call: &str| {
+        let function = "function logic randomize(input logic x); return x; endfunction";
+        format!(
+            "module sub(input wire x); endmodule\n\
+             module cpu; {} endmodule\nmodule top; cpu a(); {function} endmodule\n\
+             bind cpu sub s({call}(q));",
+            if local.is_empty() { "" } else { function }
+        )
+    };
+    let design = resolve(&program("", "randomize"));
+    one_error(&design, &["`q` is not declared"]);
+    assert_eq!(target(&design, "randomize"), Target::Builtin);
+    assert!(!design.symbols_of(body(&design, "cpu")).contains_key("q"));
+    for (local, call) in [("", "top.randomize"), ("local", "randomize")] {
+        let design = resolve(&program(local, call));
+        clean(&design);
+        let net = design.symbols_of(body(&design, "cpu"))["q"];
+        assert_eq!(target(&design, "q"), Target::Symbol(net), "{call}");
+    }
+    // A function the target imports is one the scopes around it have.
+    let design = resolve(
+        "package pr; function logic randomize(input logic x); return x; endfunction endpackage\n\
+         module sub(input wire x); endmodule\n\
+         module cpu; import pr::*; endmodule\nmodule top; cpu a(); endmodule\n\
+         bind cpu sub s(randomize(q));",
+    );
+    clean(&design);
+    let net = design.symbols_of(body(&design, "cpu"))["q"];
+    assert_eq!(target(&design, "q"), Target::Symbol(net));
+}
+
+/// A name two wildcard imports supply is ambiguous (§26.3) and ends the
+/// search, though another instance has a bound instance of the name.
+#[test]
+fn a_bound_name_of_one_instance_leaves_an_import_ambiguous_in_another() {
+    for (target, index) in [("b", "0"), ("cpu", "0"), ("cpu", "i")] {
+        let design = resolve(&format!(
+            "package p1; logic q; endpackage\npackage p2; logic q; endpackage\n\
+             module child; wire [1:0] y; endmodule\n\
+             module sub(input wire x); endmodule\n\
+             module cpu; import p1::*; import p2::*; endmodule\n\
+             module top; cpu a(), b(); child q(); bind a child q();\n\
+             bind {target} sub s(q.y[{index}]); endmodule"
+        ));
+        let errors: Vec<_> = design.diagnostics().iter().map(|d| &d.message).collect();
+        assert!(
+            errors.iter().any(|m| m.contains("`q` is ambiguous")
+                && m.contains("`p1`")
+                && m.contains("`p2`")),
+            "{errors:?}"
+        );
+        if target == "cpu" {
+            let read = reference(&design, &format!("q.y[{index}]"));
+            assert_eq!(read.sites.len(), 2);
+            assert_eq!(
+                read.sites[0].descended,
+                Some(instance_at(&design, "top.a.q"))
+            );
+            assert!(read.sites[0].target.is_some());
+            assert_eq!(read.sites[1].target, None);
+        }
+        assert_eq!(errors.len(), 1, "{errors:?}");
+    }
+}
+
+#[test]
+fn a_bind_connection_forbidden_by_default_nettype_stays_unresolved() {
+    let design = resolve(concat!(
+        "module sub(input wire x); endmodule\nmodule cpu; endmodule\n",
+        "module top; cpu a(); endmodule\n",
+        "`default_nettype none\nbind cpu sub a1(q),\n",
+        "`default_nettype wire\nb1(q);\n",
+    ));
+    one_error(&design, &["t.sv:5:", "`default_nettype none` forbids"]);
+    let cpu = body(&design, "cpu");
+    let net = design.symbols_of(cpu)["q"];
+    assert_eq!(
+        read_in_scope(&design, cpu, "q"),
+        [None, Some(Target::Symbol(net))]
+    );
+    // The use is forbidden only where no earlier directive supplied a net.
+    let design = resolve(concat!(
+        "module sub(input wire x); endmodule\nmodule cpu; endmodule\n",
+        "module top; cpu a(), b(); bind a sub seed(q); endmodule\n",
+        "`default_nettype none\nbind cpu sub a1(q),\n",
+        "`default_nettype wire\nb1(q);\n",
+    ));
+    one_error(
+        &design,
+        &[
+            "t.sv:5:",
+            "in the instance `top.b`",
+            "`default_nettype none` forbids",
+        ],
+    );
+    let reads: Vec<_> = design
+        .references()
+        .iter()
+        .filter(|read| read.node.text() == "q" && !read.sites.is_empty())
+        .collect();
+    assert_eq!(reads.len(), 2);
+    let net = design.symbols_of(body(&design, "cpu"))["q"];
+    for read in &reads {
+        assert_eq!(read.sites[0].instance, instance_at(&design, "top.a"));
+        assert_eq!(read.sites[0].target, Some(Target::Symbol(net)));
+        assert_eq!(read.sites[1].instance, instance_at(&design, "top.b"));
+    }
+    assert_eq!(reads[0].sites[1].target, None);
+    assert!(matches!(reads[1].sites[1].target, Some(Target::Symbol(other)) if other != net));
+}
+
+#[test]
+fn a_bind_shorthand_cannot_read_a_later_net() {
+    for (connection, name) in [(".x", "x"), (".*", ".*")] {
+        let program = |instances: &str| {
+            resolve(&format!(
+                "module sub(input wire x); endmodule\nmodule cpu; endmodule\n\
+                 module top; cpu a(); endmodule\nbind cpu sub {instances};"
+            ))
+        };
+        let design = program(&format!("s({connection}), t(x)"));
+        one_error(&design, &["`x` is used before its declaration"]);
+        let cpu = body(&design, "cpu");
+        let net = design.symbols_of(cpu)["x"];
+        let formal = design.symbols_of(body(&design, "sub"))["x"];
+        // A .x also records the formal, separately from its actual.
+        let reads: Vec<_> = read_in_scope(&design, cpu, name)
+            .into_iter()
+            .filter(|target| *target != Some(Target::Symbol(formal)))
+            .collect();
+        assert_eq!(reads[0], None);
+        assert_eq!(
+            read_in_scope(&design, cpu, "x").last(),
+            Some(&Some(Target::Symbol(net)))
+        );
+        clean(&program(&format!("t(x), s({connection})")));
+        // A separate interface check must not classify the later net as
+        // the actual of the earlier interface port.
+        let design = resolve(&format!(
+            "interface bus; endinterface\nmodule link(bus x); endmodule\n\
+             module sub(input wire x); endmodule\nmodule cpu; endmodule\n\
+             module top; cpu a(); endmodule\n\
+             bind cpu link s({connection}); bind cpu sub t(x);"
+        ));
+        one_error(&design, &["`x` is used before its declaration"]);
+    }
+}
+
+#[test]
+fn a_bind_to_a_scope_with_no_instances_reads_no_actuals() {
+    for enabled in [0, 1] {
+        let design = resolve(&format!(
+            "module sub(input wire x); endmodule\nmodule cpu; endmodule\n\
+             module top; if ({enabled}) begin : g cpu a(); end endmodule\nbind cpu sub s(q);"
+        ));
+        clean(&design);
+        let cpu = body(&design, "cpu");
+        assert_eq!(has_instance(&design, "top.a.s"), enabled == 1);
+        if enabled == 0 {
+            assert!(!design.symbols_of(cpu).contains_key("q"));
+            assert!(read_in_scope(&design, cpu, "q").is_empty());
+        } else {
+            let net = design.symbols_of(cpu)["q"];
+            assert_eq!(read_in(&design, cpu, "q"), Some(Target::Symbol(net)));
+        }
+    }
+}
+
+/// A bound instance is as at the very end of its target scope (IEEE 1800
+/// §23.11), so a name of its connections that the target does not declare
+/// is an implicit net there (§6.10), and never the name of that spelling in
+/// the scope the directive is written in.
+#[test]
+fn the_connections_of_a_bind_declare_implicit_nets_in_its_target() {
+    for directive in [
+        "bind cpu sub s(q);",
+        "bind cpu sub s(.x(q)), t(~q);",
+        "bind cpu: c1, c2 sub s({1'b0, q});",
+        "bind cpu chk k(q);",
+    ] {
+        let design = resolve(&format!(
+            "module sub(input x); endmodule\nchecker chk(input x); endchecker\n\
+             module cpu; endmodule\n\
+             module top; logic q; cpu c1(), c2(); {directive} initial $display(c1.q, c2.q, q); endmodule\n"
+        ));
+        clean(&design);
+        let net = design.symbols_of(body(&design, "cpu"))["q"];
+        assert_eq!(design.symbol(net).kind, SymbolKind::Net, "{directive}");
+        assert_eq!(design.symbol(net).net_type, Some(NetType::Wire));
+        for read in read_in_scope(&design, body(&design, "cpu"), "q") {
+            assert_eq!(read, Some(Target::Symbol(net)), "{directive}");
+        }
+        for path in ["c1.q", "c2.q"] {
+            assert_eq!(target(&design, path), Target::Symbol(net), "{directive}");
+        }
+        let outer = design.symbols_of(body(&design, "top"))["q"];
+        assert_eq!(
+            read_in(&design, body(&design, "top"), "q"),
+            Some(Target::Symbol(outer))
+        );
+    }
+}
+
+/// A directive that names target instances declares the net in those alone,
+/// and each directive that reaches another instance declares one there.
+#[test]
+fn an_implicit_net_of_a_bind_is_in_the_instances_it_binds_into() {
+    let header = "module sub(input x); endmodule\nmodule cpu; endmodule\n";
+    let design = resolve(&format!(
+        "{header}module top; cpu c1(), c2(), c3(); bind c1 sub s(q); bind c2 sub t(q);\n\
+         initial $display(c1.q, c2.q); endmodule\n"
+    ));
+    clean(&design);
+    assert_ne!(target(&design, "c1.q"), target(&design, "c2.q"));
+    let design = resolve(&format!(
+        "{header}module top; cpu c1(), c2(); bind c1 sub s(q); initial $display(c2.q); endmodule\n"
+    ));
+    one_error(
+        &design,
+        &["`q` is not declared in `c2`: it is an implicit net of the instances a `bind` directive names (c2.q)"],
+    );
+    // A `.name` and a `.*` declare none, and find the net of an earlier
+    // directive in the instance that has it alone.
+    for connection in [".x", ".*"] {
+        let bound = |target: &str| {
+            resolve(&format!(
+                "{header}module top; cpu c1(), c2(); bind c1 sub s(x); bind {target} sub t({connection}); endmodule\n"
+            ))
+        };
+        clean(&bound("c1"));
+        one_error(&bound("c2"), &["`x`"]);
+    }
+}
+
+/// What a directive declares in one instance of its target says nothing of
+/// another instance: a connection there that finds no name is an error, and
+/// does not read a name of that spelling in the instance above (§23.11).
+#[test]
+fn an_implicit_net_of_a_bind_leaves_the_connections_of_another_instance_undeclared() {
+    let program = |first: &str, second: &str, after: &str| {
+        resolve(&format!(
+            "module sub(input wire x); endmodule\nmodule cpu; endmodule\n\
+             module top; logic [1:0] q; cpu c1(), c2(); {first} {second} endmodule\n{after}"
+        ))
+    };
+    for first in ["", "bind c1 sub s(q);", "bind c1 sub q(1'b0);"] {
+        let design = program(first, "bind c2 sub t(q[0]);", "");
+        one_error(&design, &["`q` is not declared: a `bind` directive reads"]);
+        let read = reference(&design, "q[0]");
+        assert_eq!((read.target, read.sites.as_slice()), (None, &[][..]));
+        let design = program(first, "", "`default_nettype none\nbind top.c2 sub t(q);\n");
+        one_error(
+            &design,
+            &["`q` is not declared, and `default_nettype none` forbids an implicit net"],
+        );
+        // The connection of the last directive in the file.
+        let read = design
+            .references()
+            .iter()
+            .filter(|name| name.node.text() == "q")
+            .max_by_key(|name| name.node.text_range().start);
+        assert_eq!(read.unwrap().target, None, "{first}");
+    }
+    // One directive that reads the name in both instances misses it in one.
+    for (after, missing) in [
+        (
+            "bind cpu sub t(q[0]);\n",
+            "`q` is not declared in the instance `top.c2` (q[0])",
+        ),
+        (
+            "`default_nettype none\nbind cpu sub t(~q);\n",
+            "`q` is not declared in the instance `top.c2`, and `default_nettype none` forbids",
+        ),
+    ] {
+        one_error(&program("bind c1 sub s(q);", "", after), &[missing]);
+    }
+    // The import of the target is seen where no directive hides it.
+    let design = resolve(
+        "package p; wire q; endpackage\nmodule sub(input x); endmodule\n\
+         module cpu; import p::*; endmodule\n\
+         module top; wire q; cpu c1(), c2(); bind c1 sub q(1'b0); bind c2 sub t(q); endmodule\n",
+    );
+    clean(&design);
+    let imported = design.symbols_of(body(&design, "p"))["q"];
+    assert_eq!(
+        read_in(&design, body(&design, "cpu"), "q"),
+        Some(Target::Symbol(imported))
+    );
+}
+
+/// A `.name` and a `.*` connect in each instance what the name written in
+/// an expression does, and a default is taken only where there is no name
+/// (§23.3.2.4).
+#[test]
+fn a_shorthand_connection_of_a_bind_keeps_what_each_instance_connects() {
+    let program = |input: &str, binds: &str| {
+        resolve(&format!(
+            "module sub({input}); endmodule\nmodule cpu; endmodule\n\
+             module top; cpu a(), b(); {binds} endmodule\n"
+        ))
+    };
+    let read = |design: &Design, text: &str| {
+        let name = design
+            .references()
+            .iter()
+            .rfind(|name| name.scope == body(design, "cpu") && name.node.text() == text);
+        let name = name.unwrap_or_else(|| panic!("no name {text:?}"));
+        (name.target, name.instance, name.sites.clone())
+    };
+    for (first, second) in [
+        ("bind a sub p(x);", "bind b sub q(x);"),
+        ("bind a sub p(x);", "bind b sub x(1'b0);"),
+    ] {
+        let bound = |connection: &str| {
+            let design = program(
+                "input x",
+                &format!("{first} {second} bind cpu sub d({connection});"),
+            );
+            clean(&design);
+            design
+        };
+        let design = bound(".x(x)");
+        let explicit = read(&design, "x");
+        assert_eq!(explicit.2.len(), 2);
+        assert_ne!(explicit.2[0].target, explicit.2[1].target);
+        assert_eq!(explicit.2[0].instance, instance_at(&design, "top.a"));
+        assert_eq!(read(&bound(".x"), "x"), explicit, "{second}");
+        assert_eq!(read(&bound(".*"), ".*"), explicit, "{second}");
+    }
+    for (bound, other) in [("a", "b"), ("b", "a")] {
+        let binds = format!("bind {bound} sub p(x); bind cpu sub d(.*);");
+        let design = program("input x = 1'b0", &binds);
+        clean(&design);
+        let net = design.symbols_of(body(&design, "cpu"))["x"];
+        let (target, _, sites) = read(&design, ".*");
+        assert_eq!(target, sites[0].target);
+        assert_eq!(sites.len(), 2);
+        for site in sites {
+            let connected = site.instance == instance_at(&design, &format!("top.{bound}"));
+            assert_eq!(site.target, connected.then_some(Target::Symbol(net)));
+        }
+        let missing = format!("`x` is not declared in the instance `top.{other}` (.*)");
+        one_error(&program("input x", &binds), &[&missing]);
+    }
+}
+
+/// The interface a shorthand connects is the one the instance above the port
+/// has (§25.3), which a directive can bind into each of them.
+#[test]
+fn a_shorthand_connection_of_a_bind_reads_the_interface_of_each_instance() {
+    for connection in [".x(x)", ".x", ".*"] {
+        let program = |other: &str| {
+            resolve(&format!(
+                "interface bus; wire w; endinterface\ninterface other; wire w; endinterface\n\
+                 module sub(bus x); wire v = x.w; endmodule\nmodule cpu; endmodule\n\
+                 module top; cpu a(), b(); bind a bus x(); bind b {other} x(); \
+                 bind cpu sub d({connection}); endmodule\n"
+            ))
+        };
+        clean(&program("bus"));
+        let design = program("other");
+        assert!(design.has_errors(), "{connection}");
+        assert!(design.render().contains("top.b"), "{}", design.render());
+        assert!(!design.render().contains("top.a"), "{}", design.render());
+    }
+}
+
+/// A name is ordered against the declaration the instance that reads it
+/// has, whichever directive is written first (§6.5, §23.11).
+#[test]
+fn the_order_of_binds_into_different_instances_does_not_matter() {
+    let (net, instance) = ("bind a sub p(x);", "bind b dst x();");
+    for binds in [[net, instance], [instance, net]] {
+        let design = resolve(&format!(
+            "module sub(input x); endmodule\nmodule dst; wire y; endmodule\n\
+             module cpu #(parameter W = 1)(); if (W == 2) begin : g wire out = x.y; end endmodule\n\
+             module top; cpu a(); cpu #(.W(2)) b(); {} endmodule\n",
+            binds.concat()
+        ));
+        clean(&design);
+        let y = design.symbols_of(body(&design, "dst"))["y"];
+        let read = reference(&design, "x.y");
+        assert_eq!(read.target, Some(Target::Symbol(y)), "{binds:?}");
+        assert_eq!(read.instance, Some(instance_at(&design, "top.b.x")));
+    }
+}
+
+/// The branch a pattern guards is in the instances of the target too
+/// (§12.6), so a net the connection declares there is found in them.
+#[test]
+fn an_implicit_net_in_a_pattern_branch_of_a_bind_is_read_in_its_target() {
+    for (instances, target) in [("a()", "cpu"), ("a()", "top.a"), ("a(), b()", "cpu")] {
+        let design = resolve(&format!(
+            "module sub(input wire x); endmodule\nmodule cpu; logic y; endmodule\n\
+             module top; cpu {instances}; endmodule\n\
+             bind {target} sub u(y matches .n ? n & x : 1'b0);\n"
+        ));
+        clean(&design);
+        let net = design.symbols_of(body(&design, "cpu"))["x"];
+        assert_eq!(design.symbol(net).kind, SymbolKind::Net);
+        let read = design
+            .references()
+            .iter()
+            .rfind(|name| name.node.text() == "x");
+        assert_eq!(read.unwrap().target, Some(Target::Symbol(net)), "{target}");
+    }
+}
+
+/// The net is at the very end of the target scope, wherever the directive
+/// is written: a name the target writes does not refer to it (§6.5).
+#[test]
+fn an_implicit_net_of_a_bind_is_declared_after_the_names_of_its_target() {
+    let directive = "bind cpu sub s(q);\n";
+    let sub = "module sub(input x); endmodule\n";
+    let top = "module top; cpu c(); endmodule\n";
+    let reads = "module cpu; wire y; assign y = q; endmodule\n";
+    for source in [
+        format!("{sub}{directive}{reads}{top}"),
+        format!("{sub}{reads}{top}{directive}"),
+    ] {
+        one_error(
+            &resolve(&source),
+            &["`q` is used before its declaration: the net is declared at"],
+        );
+    }
+    // A net the target declares implicitly itself is the one both name.
+    let design = resolve(&format!(
+        "{sub}{directive}module cpu; assign q = 1; endmodule\n{top}"
+    ));
+    clean(&design);
+    let net = design.symbols_of(body(&design, "cpu"))["q"];
+    assert_eq!(
+        read_in_scope(&design, body(&design, "cpu"), "q"),
+        vec![Some(Target::Symbol(net)); 2]
+    );
+    // A bound instance of the name clashes with the net (§23.11).
+    one_error(
+        &resolve(&format!(
+            "{sub}module cpu; endmodule\n{top}{directive}bind cpu sub q(1'b0);\n"
+        )),
+        &["`q` clashes with a net in the module name space of `cpu`"],
+    );
+}
+
+/// The default net type is the one in effect where the directive writes the
+/// name (§22.8), not where its target is.
+#[test]
+fn default_nettype_applies_to_the_connections_of_a_bind_where_they_are_written() {
+    let program = |target: &str, directive: &str| {
+        resolve(&format!(
+            "module sub(input wire x); endmodule\n`default_nettype {target}\n\
+             module cpu; endmodule\nmodule top; cpu c(); endmodule\n\
+             `default_nettype {directive}\nbind cpu sub s(q);\n"
+        ))
+    };
+    let design = program("none", "tri1");
+    clean(&design);
+    let net = design.symbols_of(body(&design, "cpu"))["q"];
+    assert_eq!(design.symbol(net).net_type, Some(NetType::Tri1));
+    one_error(
+        &program("wire", "none"),
+        &["`q` is not declared, and `default_nettype none` forbids an implicit net"],
+    );
+}
+
+/// What the target imports by wildcard is visible to a directive (§23.11)
+/// and declares no net.
+#[test]
+fn a_wildcard_import_of_its_target_leaves_a_bind_no_implicit_net() {
+    let design = resolve(concat!(
+        "package p; wire q; endpackage\n",
+        "module sub(input x); endmodule\n",
+        "module cpu; import p::*; endmodule\n",
+        "module top; cpu c(); endmodule\n",
+        "bind cpu sub s(q);\n",
+    ));
+    clean(&design);
+    assert!(!design.symbols_of(body(&design, "cpu")).contains_key("q"));
 }
 
 #[test]
@@ -23191,7 +24030,7 @@ fn the_names_of_a_bind_that_names_target_instances_are_read_in_those_instances()
     let design = resolve(concat!(
         "module sub(input x); endmodule\n",
         "module cpu; logic a; endmodule\n",
-        "module top; logic q; cpu c1(), c2(); bind c1 sub s(q); endmodule\n",
+        "module top; logic q; cpu c1(), c2(); bind c1 sub s(q[0]); endmodule\n",
     ));
     one_error(
         &design,
@@ -39261,6 +40100,68 @@ fn a_name_held_at_a_type_parameter_is_read_in_the_instances_a_bind_names() {
         "P));",
         &["`P` is not declared in class `D` (T::P)"],
     );
+}
+
+/// Deciding whether an index of a connection declares a net (§6.10) leaves
+/// the read of the path to the instances the directive names (§23.11).
+#[test]
+fn an_indexed_name_held_at_a_type_parameter_is_read_in_the_instances_a_bind_names() {
+    let program = |other: &str, target: &str, index: &str| {
+        format!(
+            "class C; static int P; endclass\n\
+             class D; {other} endclass\n\
+             module child(input int p); endmodule\n\
+             module m #(type T = C); endmodule\n\
+             module top; m a(); m #(D) b(); bind {target} child u(.p(T::P[{index}])); endmodule\n"
+        )
+    };
+    let property = |design: &Design, class: &str| {
+        Some(Target::Symbol(design.symbols_of(body(design, class))["P"]))
+    };
+    for index in ["0", "i"] {
+        let name = format!("T::P[{index}]");
+        let both = "static int P;";
+        for (other, bound, class) in [("", "a", "C"), (both, "a", "C"), (both, "b", "D")] {
+            let design = resolve(&program(other, bound, index));
+            clean(&design);
+            let read = reference(&design, &name);
+            assert_eq!(read.target, property(&design, class), "{bound} {name}");
+            assert!(read.sites.is_empty(), "{bound} {name}");
+            if index == "i" {
+                let net = design.symbols_of(body(&design, "m"))["i"];
+                assert_eq!(design.symbol(net).kind, SymbolKind::Net);
+                assert_eq!(target(&design, "i"), Target::Symbol(net));
+            }
+        }
+        let design = resolve(&program("", "b", index));
+        one_error(&design, &["`P` is not declared in class `D`"]);
+        // Both instances bound: each reads the class it is given.
+        let design = resolve(&program(both, "m", index));
+        clean(&design);
+        assert_eq!(read_in_instances(&design, &name), ["top.a", "top.b"]);
+        let sites = &reference(&design, &name).sites;
+        assert_eq!(sites[0].target, property(&design, "C"));
+        assert_eq!(sites[1].target, property(&design, "D"));
+    }
+    // A value selected before a field, through the parameter, a typedef of
+    // it and a class that declares one.
+    for (prefix, inner) in [
+        ("T", ""),
+        ("A", "typedef T A;"),
+        ("Box#(T)::U", "class Box #(type U = int); endclass"),
+    ] {
+        let design = resolve(&format!(
+            "typedef struct packed {{logic f;}} item;\n\
+             class C; static item [1:0] P; endclass\n\
+             module child(input logic p); endmodule\n\
+             module m #(type T = C); {inner} endmodule\n\
+             module top; m a(); endmodule\n\
+             bind m child u(.p({prefix}::P[i].f));"
+        ));
+        clean(&design);
+        let net = design.symbols_of(body(&design, "m"))["i"];
+        assert_eq!(target(&design, "i"), Target::Symbol(net), "{prefix}");
+    }
 }
 
 /// The reference to the name `text` read in the body of the element
