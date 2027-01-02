@@ -107,6 +107,8 @@ struct Formal {
 /// The arguments of a subroutine declared so far, in order.
 #[derive(Default)]
 struct Formals {
+    /// Whether the subroutine is `automatic`, and each argument with it.
+    automatic: bool,
     arguments: Vec<Argument>,
     /// The default values the header writes, each with the position of its
     /// argument. They are lowered once the body's variables are declared.
@@ -583,7 +585,11 @@ impl Elaborator<'_> {
             in_process: true,
             ..ctx
         };
-        let mut formals = Formals::default();
+        let automatic = automatic_lifetime(node).unwrap_or_else(|| self.automatic_scope(ctx));
+        let mut formals = Formals {
+            automatic,
+            ..Formals::default()
+        };
         let unread = match &header.ports {
             Some(list) => {
                 self.header_arguments(inner, list, &mut formals);
@@ -602,14 +608,13 @@ impl Elaborator<'_> {
                     ty: view.ty,
                     port: None,
                     implicit: false,
-                    automatic: false,
+                    automatic,
                     net: None,
                     loc,
                 })
             });
             SubroutineKind::Function { returns }
         };
-        let automatic = automatic_lifetime(node).unwrap_or_else(|| self.automatic_scope(ctx));
         let signature_diagnostics = self.held_diagnostics();
         let returns = match kind {
             SubroutineKind::Function { returns } => returns,
@@ -1072,7 +1077,7 @@ impl Elaborator<'_> {
             ty: completed.unwrap_or(view.ty),
             port: Some(direction),
             implicit: false,
-            automatic: false,
+            automatic: formals.automatic,
             net: None,
             loc,
         });
@@ -1509,7 +1514,7 @@ impl Elaborator<'_> {
                         declarations.extend(diagnostics);
                     }
                 }
-                EVENT_DECL => self.declare_event(ctx, None, &decl, false),
+                EVENT_DECL => self.declare_event(ctx, None, &decl, automatic),
                 PARAM_DECL => {
                     self.declare_block_parameters(ctx, &decl);
                     declarations.extend(self.take_diagnostics_from(held));

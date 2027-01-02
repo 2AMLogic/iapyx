@@ -6955,21 +6955,84 @@ fn a_runtime_count_in_a_connection_can_repeat_strings_but_not_bits() {
     }
 }
 
+/// A constant function that assigns a concatenation (IEEE 1364-2005 §9.2,
+/// Annex A.8.5; IEEE 1800-2017 §10.4.1, §11.4.12) gives elaboration its
+/// value wherever a constant is needed: a parameter, the condition of a
+/// generate construct, the range of a net, the range of an array of
+/// instances and the bounds of a part select of a connection. `split(13)`
+/// gives `r` the bits `2'b11` and `q` the bits `2'b01`, and returns `q`.
+#[test]
+fn a_constant_function_that_assigns_a_concatenation_gives_elaboration_its_value() {
+    let text = "module leaf(input wire p); endmodule
+         module quad(input wire [3:0] p); endmodule
+         module top;
+           function integer split(input integer a);
+             reg [1:0] r, q;
+             begin {r, q} = a; split = q; end
+           endfunction
+           function integer carry(input [3:0] a, input [3:0] b);
+             reg c; reg [3:0] s;
+             begin {c, s} = a + b; carry = {c, s}; end
+           endfunction
+           localparam integer Q = split(13);
+           localparam integer C = carry(4'd9, 4'd8);
+           wire [C:0] w;
+           if (split(13) == 1) begin : taken wire ok; end
+           else begin : untaken wire ok; end
+           leaf u[split(7):0](.p(w[split(7):0]));
+           quad v(.p(w[split(7) +: 4]));
+         endmodule";
+    for (language, found) in both_languages(text) {
+        assert!(
+            found.diagnostics.is_empty(),
+            "{language}: {}",
+            found.render()
+        );
+        assert!(found.design.is_complete(), "{language}");
+        let value = |path: &str| match &found.design.object(object(&found, path)).kind {
+            ObjKind::Param { value, .. } => value.clone().unwrap_or_else(|| panic!("`{path}`")),
+            other => panic!("`{path}` is {other:?}"),
+        };
+        assert_eq!(displayed(&value("top.Q")), "1", "{language}");
+        // 9 + 8 is read in the five bits of `{c, s}`, so the carry is kept.
+        assert_eq!(displayed(&value("top.C")), "17", "{language}");
+        assert!(found.design.find("top.taken.ok").is_some(), "{language}");
+        assert!(found.design.find("top.untaken.ok").is_none(), "{language}");
+        // `split(7)` is 3: four instances, each given one bit of `w[3:0]`.
+        assert!(found.design.find("top.u[3]").is_some(), "{language}");
+        assert!(found.design.find("top.u[4]").is_none(), "{language}");
+    }
+}
+
 /// An optional fold of a port expression can fail even when its operand
 /// is constant. An array needs the actual width, so its evaluator reports
 /// the unsupported construct. A failed parameter has its own diagnostic.
+///
+/// The function the fold does not read assigns a streaming concatenation
+/// (IEEE 1800-2017 §11.4.14.3). The concatenation that stood here is read
+/// now
+/// (`a_constant_function_that_assigns_a_concatenation_gives_elaboration_its_value`),
+/// and nothing a constant function does not read is left that elaboration
+/// lowers without a word. So where the call is lowered to run, elaboration
+/// reports the stream once in its own words, and the fold adds nothing to
+/// that; where the value is needed, the report of the constant evaluator
+/// stands beside it or alone.
 #[test]
 fn a_connection_distinguishes_an_unread_constant_function_from_a_runtime_value() {
-    for (body, expected) in [
-        ("quad u(.p(w[f(3):0]));", None),
-        ("outl u(.p(w[f(3):0]));", None),
-        ("quad u(.p({f(3){1'b1}}));", None),
-        ("quad u(.p(w[0 +: f(3)]));", None),
-        ("quad u(.p(w[h(3):0]));", None),
-        ("leaf u[3:0](.p(w[f(3):0]));", Some(Code::Assignment)),
+    let unread = "a streaming concatenation as the target of an assignment in a constant function";
+    // The body, the code of what the constant evaluator reports, and
+    // whether elaboration lowers the call of `f` to run.
+    for (body, expected, lowered) in [
+        ("quad u(.p(w[f(3):0]));", None, true),
+        ("outl u(.p(w[f(3):0]));", None, true),
+        ("quad u(.p({f(3){1'b1}}));", None, true),
+        ("quad u(.p(w[0 +: f(3)]));", None, true),
+        ("quad u(.p(w[h(3):0]));", None, false),
+        ("leaf u[3:0](.p(w[f(3):0]));", Some(Code::Assignment), true),
         (
             "localparam integer Q = f(3); quad u(.p(w[Q:0]));",
             Some(Code::Unsupported),
+            false,
         ),
     ] {
         let text = format!(
@@ -6979,7 +7042,7 @@ fn a_connection_distinguishes_an_unread_constant_function_from_a_runtime_value()
              module top;
                function integer f(input integer a);
                  reg [1:0] r, q;
-                 begin {{r, q}} = a; f = q; end
+                 begin {{>>{{r, q}}}} = a; f = q; end
                endfunction
                function integer h(input integer a);
                  begin $display(a); h = a; end
@@ -6988,22 +7051,33 @@ fn a_connection_distinguishes_an_unread_constant_function_from_a_runtime_value()
                {body}
              endmodule"
         );
-        for (language, found) in both_languages(&text) {
-            if let Some(code) = expected {
-                let [error] = &found.diagnostics[..] else {
-                    panic!("{language}: {body}: {}", found.render());
-                };
-                assert_eq!(error.code, code, "{}", found.render());
-                assert!(error
-                    .message
-                    .contains("an assignment to a concatenation in a constant function"));
-            } else {
-                assert!(
-                    found.diagnostics.is_empty(),
-                    "{language}: {body}: {}",
-                    found.render()
-                );
-            }
+        let found = systemverilog(&text);
+        let (evaluated, lowering): (Vec<_>, Vec<_>) = found
+            .diagnostics
+            .iter()
+            .partition(|diagnostic| diagnostic.message.contains(unread));
+        // What elaboration says of the stream it does not lower.
+        assert_eq!(
+            lowering.len(),
+            usize::from(lowered),
+            "{body}: {}",
+            found.render()
+        );
+        for diagnostic in lowering {
+            assert_eq!(diagnostic.code, Code::Unsupported, "{}", found.render());
+            assert!(
+                diagnostic.message.contains("a streaming concatenation"),
+                "{}",
+                found.render()
+            );
+        }
+        if let Some(code) = expected {
+            let [error] = &evaluated[..] else {
+                panic!("{body}: {}", found.render());
+            };
+            assert_eq!(error.code, code, "{}", found.render());
+        } else {
+            assert!(evaluated.is_empty(), "{body}: {}", found.render());
         }
     }
 
@@ -38695,6 +38769,174 @@ fn an_automatic_block_variable_is_refused_where_its_lifetime_forbids() {
             "{statement}: {}",
             found.render()
         );
+    }
+}
+
+/// An argument, a body variable and the return variable of an `automatic`
+/// task or function are automatic as a block's variable is (IEEE 1800
+/// §6.21), whether the subroutine writes the lifetime or takes it from its
+/// module, and whether the header or the body declares the argument: no
+/// nonblocking assignment writes one, and no procedural continuous
+/// assignment and no monitor task names one. Each is one error at the name.
+/// A `static` subroutine, written in an `automatic` module too, has static
+/// ones, which each of the statements can name.
+#[test]
+fn the_variables_of_an_automatic_subroutine_are_refused_where_their_lifetime_forbids() {
+    let statements = [
+        ("k <= 1;", "k"),
+        ("k[0] <= 1'b1;", "k"),
+        ("k[s[1:0]] <= #2 1'b1;", "k"),
+        ("{s, k} <= 0;", "k"),
+        ("i <= 1;", "i"),
+        ("i[1:0] <= 1;", "i"),
+        ("o <= 1;", "o"),
+        ("io <= 1;", "io"),
+        ("{s[0], io[3:0]} <= 1;", "io"),
+        ("assign k = s;", "k"),
+        ("assign o = s;", "o"),
+        ("assign s = k;", "k"),
+        ("assign s = i + 1;", "i"),
+        ("force io = s;", "io"),
+        ("force s = i;", "i"),
+        ("force w[k] = 1'b1;", "k"),
+        ("release o;", "o"),
+        ("deassign k;", "k"),
+        ("$monitor(k);", "k"),
+        ("$monitorh(i);", "i"),
+        ("$fmonitor(1, io);", "io"),
+    ];
+    // The lifetime of the module and of the subroutine, and whether the
+    // variables of the subroutine are automatic.
+    let lifetimes = [
+        ("", "automatic", true),
+        ("automatic", "", true),
+        ("automatic", "automatic", true),
+        ("", "", false),
+        ("", "static", false),
+        ("automatic", "static", false),
+    ];
+    let header = "(input int i, output int o, inout int io); int k;";
+    let body = "; input i; output o; inout io; int i; int o; int io; int k;";
+    for (module, lifetime, automatic) in lifetimes {
+        for ports in [header, body] {
+            for (kind, close, call) in [
+                ("task", "endtask", "t(1, a, b);"),
+                ("function", "endfunction", "r = t(1, a, b);"),
+            ] {
+                let returned = [
+                    ("t <= 1;", "t"),
+                    ("t[0] <= 1'b1;", "t"),
+                    ("force s = t;", "t"),
+                ];
+                let returned = if kind == "function" {
+                    &returned[..]
+                } else {
+                    &[]
+                };
+                let result = if kind == "function" { "int" } else { "" };
+                for (statement, name) in statements.iter().chain(returned) {
+                    let source = format!(
+                        "module {module} top;\n  int a, b, r, s;\n  wire [3:0] w;\n  \
+                         {kind} {lifetime} {result} t{ports}\n    {statement}\n  {close}\n  \
+                         initial begin {call} end\nendmodule\n"
+                    );
+                    let found = systemverilog(&source);
+                    let errors = problems(&found, Severity::Error);
+                    if !automatic {
+                        assert!(errors.is_empty(), "{source}: {}", found.render());
+                        continue;
+                    }
+                    let [error] = errors.as_slice() else {
+                        panic!("{source}: {}", found.render());
+                    };
+                    assert!(
+                        error.contains(&format!("`{name}` is an automatic variable"))
+                            && error.contains("§6.21"),
+                        "{source}: {error}"
+                    );
+                    let at = found.diagnostics[0].loc.unwrap();
+                    let from = source.rfind(statement).unwrap();
+                    assert!(
+                        (from..from + statement.len()).contains(&(at.start as usize))
+                            && source[at.start as usize..].starts_with(name),
+                        "{source}: {error}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// The value, the delay and the target index of a nonblocking assignment
+/// are read as it runs, so they name the variables of an `automatic`
+/// subroutine (IEEE 1800 §6.21), and so does an immediate `$display`.
+#[test]
+fn a_nonblocking_assignment_reads_the_variables_of_an_automatic_subroutine() {
+    for statement in [
+        "s <= k;",
+        "s <= i + k;",
+        "r[k] <= 1'b1;",
+        "r[i] <= 1'b1;",
+        "s <= #(i) 1;",
+        "s <= #(k) k;",
+        "k = i;",
+        "$display(k, i);",
+    ] {
+        let found = systemverilog(&format!(
+            "module top; int s; reg [3:0] r;
+               task automatic t(input int i); int k; {statement} endtask
+               initial t(1);
+             endmodule"
+        ));
+        assert!(
+            found.diagnostics.is_empty(),
+            "{statement}: {}",
+            found.render()
+        );
+    }
+}
+
+/// An assignment a constant function cannot make is one error, whatever it
+/// writes and wherever the call in the constant expression stands: before
+/// the body is lowered, or in a task whose body is lowered after it.
+#[test]
+fn a_forbidden_assignment_of_a_constant_function_is_one_error() {
+    for (statement, message) in [
+        ("f <= 1;", "a nonblocking assignment"),
+        ("k <= 1;", "a nonblocking assignment"),
+        ("{k[0], f} <= 1;", "a nonblocking assignment"),
+        ("begin : b int j; j <= 1; end", "a nonblocking assignment"),
+        ("assign k = 1;", "a procedural continuous assignment"),
+        ("force s = x;", "a procedural continuous assignment"),
+    ] {
+        for constant in [
+            "localparam N = f(4); initial $display(f(1));",
+            "task t; localparam N = f(4); $display(N); endtask
+             initial begin $display(f(1)); t; end",
+        ] {
+            let found = systemverilog(&format!(
+                "module top; int s;
+                   function automatic int f(input int x);
+                     int k;
+                     if (x == 0) {statement}
+                     f = x;
+                   endfunction
+                   {constant}
+                 endmodule"
+            ));
+            let errors = problems(&found, Severity::Error);
+            assert_eq!(
+                errors.len(),
+                1,
+                "{statement} {constant}: {}",
+                found.render()
+            );
+            assert!(
+                errors[0].contains(message) && errors[0].contains("in a constant function"),
+                "{statement} {constant}: {}",
+                found.render()
+            );
+        }
     }
 }
 

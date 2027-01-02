@@ -1636,14 +1636,20 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   block entry. Two or more initializers of one declaration form an unnamed
   block. In a fork, `StmtKind::Parallel::entry` holds these assignments so
   they run before any branch starts (IEEE 1800 A.6.3).
-  A nonblocking assignment can read an automatic block variable in its
-  value, target index, or delay. Writing an automatic block variable this
+  The arguments, the body variables and events and the return variable of an
+  `automatic` task or function are marked the same way.
+  A nonblocking assignment can read an automatic variable in its
+  value, target index, or delay. Writing an automatic variable this
   way is an error.
   Procedural continuous assignments and monitor tasks cannot reference
-  automatic block variables, including through select indices or function
+  automatic variables, including through select indices or function
   arguments (IEEE 1800 §6.21). An immediate `$display` call can read them.
+  These uses are checked once the other errors are known, and a statement
+  with an error at its start, as one a constant function cannot contain has,
+  keeps that error alone.
   The reference records cover [procedural force](elaboration-coverage/disagreements/178-retained-automatic-operands.md),
   [monitors](elaboration-coverage/disagreements/178-monitor-automatic-argument.md),
+  [the variables of a subroutine](elaboration-coverage/disagreements/1560-the-variables-of-an-automatic-subroutine.md),
   and [overlapping calls](elaboration-coverage/disagreements/178-enclosing-fork-activation.md).
   Both references read a variable of a block in an `automatic` task or function
   so, initialized at each call, where elaboration held its declaration

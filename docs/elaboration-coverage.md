@@ -1137,6 +1137,10 @@ table, under a heading that names the row: `What is not elaborated` and
 - `tests/elaboration.rs::a_fork_block_with_an_automatic_variable_initializes_before_its_branches_fork`
 - `tests/elaboration_differential/an_automatic_block_variable.rs::an_automatic_block_variable_initializes_at_each_entry_as_the_references_run_it`
 - `tests/elaboration_differential/an_automatic_block_variable.rs::a_block_variable_of_a_static_task_of_an_automatic_module_is_static_as_icarus_reads_it`
+- `tests/elaboration.rs::the_variables_of_an_automatic_subroutine_are_refused_where_their_lifetime_forbids`
+- `tests/elaboration.rs::a_nonblocking_assignment_reads_the_variables_of_an_automatic_subroutine`
+- `tests/elaboration.rs::a_forbidden_assignment_of_a_constant_function_is_one_error`
+- `tests/elaboration_differential/the_variables_of_an_automatic_subroutine.rs::the_references_check_the_lifetime_of_the_variables_of_a_subroutine`
 - `tests/elaboration_differential.rs::disable_and_automatic_block_lifetime_reference_disagreements`
 - `tests/elaboration.rs::block_prefix_labels_name_the_scope_and_the_disable_target`
 - `tests/elaboration.rs::block_display_arguments_resolve_at_their_reference_position`

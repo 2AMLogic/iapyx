@@ -1669,3 +1669,171 @@ fn signed_parameters_and_specparams() {
         "a `PATHPULSE$` specparam is not supported yet"
     );
 }
+
+/// A concatenation on the left-hand side of an assignment in a constant
+/// function gives the value out among its operands (IEEE 1364-2005 §9.2,
+/// Annex A.8.5). The operands are one unsigned vector as wide as the sum of
+/// their widths: the right-hand side is read in that width, extended by its
+/// own sign or truncated (§5.4.1, §5.5.1), the first operand takes the most
+/// significant bits and the last the least. An operand is a variable of the
+/// function, its name, a bit select or a part select of one, or a
+/// concatenation of these. Icarus Verilog 13.0 and Verilator give each
+/// of these values (`concatenation_targets_match_both_references`).
+#[test]
+fn a_constant_function_assigns_a_concatenation() {
+    let scope = scope_of(
+        "function integer split; input integer a; reg [1:0] r, q; \
+         begin {r, q} = a; split = {r, 2'b00, q}; end endfunction \
+         function integer signed_source; input integer a; reg [3:0] hi, lo; \
+         begin {hi, lo} = 4'sb1010; signed_source = {hi, lo}; end endfunction \
+         function integer unsigned_source; input integer a; reg [3:0] hi, lo; \
+         begin {hi, lo} = 4'b1010; unsigned_source = {hi, lo}; end endfunction \
+         function integer carry; input [3:0] a, b; reg c; reg [3:0] s; \
+         begin {c, s} = a + b; carry = {c, s}; end endfunction \
+         function integer nested; input integer a; reg [7:0] v; reg [3:0] n; reg b; \
+         begin v = 8'h00; {v[5:2], {n, b}} = 9'b1_0110_1101; nested = {v, n, b}; end endfunction \
+         function integer truncated; input integer a; reg [3:0] hi, lo; \
+         begin {hi, lo} = 12'hABC; truncated = {hi, lo}; end endfunction \
+         function [7:0] result; input integer a; reg [3:0] hi; \
+         begin {hi, result} = 12'hABC; result = result + hi; end endfunction \
+         function [7:0] unknown; input integer a; reg [3:0] hi, lo; \
+         begin {hi, lo} = 8'b1x0z_01xz; unknown = {lo, hi}; end endfunction \
+         function integer swapped; input integer a; reg [3:0] hi, lo; \
+         begin hi = 4'h3; lo = 4'h9; {hi, lo} = {lo, hi}; swapped = {hi, lo}; end endfunction \
+         function integer wide; input integer a; integer x; reg [31:0] y; \
+         begin {x, y} = 64'h0000_0007_0000_0009; wide = x * 16 + y; end endfunction \
+         function integer stepped; input integer a; reg [3:0] hi, lo; integer n; \
+         begin n = 0; for ({hi, lo} = 8'h00; {hi, lo} < 8'h30; {hi, lo} = {hi, lo} + 8'h10) \
+         n = n + 1; stepped = n; end endfunction",
+    );
+    for (call, expected) in [
+        // 13 is 4'b1101: `r` takes 2'b11 and `q` 2'b01.
+        ("split(13)", 0b11_00_01),
+        // A signed right-hand side is extended by its sign to the eight
+        // bits of the target, and an unsigned one by zeros.
+        ("signed_source(0)", 0b1111_1010),
+        ("unsigned_source(0)", 0b0000_1010),
+        // The sum is read in the five bits of the target, so its carry is
+        // kept where four bits would lose it.
+        ("carry(4'd9, 4'd8)", 17),
+        // `v[5:2]` takes 4'b1011, `n` 4'b0110 and `b` the last bit.
+        ("nested(0)", (0b0010_1100 << 5) | (0b0110 << 1) | 1),
+        // The twelve bits lose their four most significant.
+        ("truncated(0)", 0xBC),
+        // The operands are read before any of them is written.
+        ("swapped(0)", 0x93),
+        ("wide(0)", 7 * 16 + 9),
+        // A concatenation is assigned by the clauses of a `for` as well.
+        ("stepped(0)", 3),
+    ] {
+        assert_eq!(eval(&scope, call).to_i128(), Some(expected), "{call}");
+    }
+    // The name of the function is an operand as any of its variables is.
+    assert_eq!(
+        eval(&scope, "result(0)"),
+        Value::int(0xBC + 0xA, 8, Sign::Unsigned)
+    );
+    // Each bit is given out as it is, an `x` and a `z` among them.
+    assert_eq!(bin(&eval(&scope, "unknown(0)")), "8'b01xz1x0z");
+}
+
+/// Where two operands of a concatenation that is assigned name the same
+/// bits, the operand written later in the source holds them: the operands
+/// are written in source order. The standard gives one assignment and no
+/// order (IEEE 1364-2005 §9.2), and the references differ: Verilator
+/// writes in this order and Icarus Verilog 13.0 from the right
+/// (`overlapping_concatenation_targets_differ_between_the_references`).
+#[test]
+fn a_concatenation_target_writes_its_operands_in_source_order() {
+    let scope = scope_of(
+        "function integer twice; input integer a; reg [3:0] v; \
+         begin {v, v} = 8'h5c; twice = v; end endfunction \
+         function integer overlap; input integer a; reg [7:0] v; \
+         begin v = 0; {v[5:2], v[3:0]} = 8'b1111_0000; overlap = v; end endfunction",
+    );
+    assert_eq!(eval(&scope, "twice(0)").to_i128(), Some(0xc));
+    assert_eq!(eval(&scope, "overlap(0)").to_i128(), Some(0b0011_0000));
+}
+
+/// What a concatenation assigns shall be a variable the function may
+/// assign, a select of one or a concatenation of these (IEEE 1364-2005
+/// Annex A.8.5). Each other operand is one error at the operand, in a
+/// statement that runs and in one that does not, as a name the function may
+/// not assign is. An operand of a type that is not integral has no bits to
+/// take (§5.1.14), and a real has none to select (§4.8).
+#[test]
+fn a_concatenation_target_reports_what_it_may_not_name() {
+    let no_variable = "what a concatenation assigns shall be a variable, a select of one or a \
+                       concatenation of these";
+    // The statement, the operand the error stands at and what the error
+    // says.
+    let cases = [
+        // A parameter of the scope is not the function's to assign.
+        ("{r, P} = a;", "P", "shall only assign its own variables"),
+        (
+            "{r, top.q} = a;",
+            "top.q",
+            "shall not assign a hierarchical name",
+        ),
+        // A literal, a parenthesized name, an operator and a replication
+        // name no variable, in a nested concatenation as in the outer one.
+        ("{r, 2'b00} = a;", "2'b00", no_variable),
+        ("{(r), q} = a;", "(r)", no_variable),
+        ("{r + 1, q} = a;", "r + 1", no_variable),
+        ("{r, {2{q}}} = a;", "{2{q}}", no_variable),
+        ("{r, {q, 1'b1}} = a;", "1'b1", no_variable),
+        (
+            "{r, x} = a;",
+            "x",
+            "an operand of a concatenation that is assigned shall be of an integral type, and \
+             `x` has type `real`",
+        ),
+        ("{x[0], r} = a;", "[0]", "`real` has no bits to select"),
+        ("{r, x[1:0]} = a;", "[1:0]", "`real` has no bits to select"),
+        // A bit has no bit of its own (§5.2.1), and no index is read.
+        ("{r[a][0], q} = a;", "[0]", "a bit select reads one bit"),
+    ];
+    for (statement, at, expected) in cases {
+        for (guard, call) in [("", "f(1)"), ("if (a > 100) ", "f(1)"), ("", "0 && f(1)")] {
+            let source = format!(
+                "parameter P = 1; function [7:0] f; input [7:0] a; reg [1:0] r, q; real x; \
+                 begin r = 0; q = 0; {guard}{statement} f = {{r, q}}; end endfunction"
+            );
+            let scope = scope_of(&source);
+            let node = expr(call);
+            let mut diagnostics = Diagnostics::new();
+            let value = with_scope(&scope, &mut diagnostics, |evaluator| {
+                evaluator.evaluate(&node, None)
+            });
+            assert_eq!(value, None, "{call} {guard}{statement}");
+            let [error] = diagnostics.errors() else {
+                panic!("{call} {guard}{statement}: {:?}", diagnostics.messages());
+            };
+            assert!(diagnostics.unsupported_constructs().is_empty());
+            assert!(
+                error.message.contains(expected),
+                "{call} {guard}{statement}: {}",
+                error.message
+            );
+            // The error stands at the operand: it is as long as the operand
+            // is written.
+            assert_eq!(
+                error.range.end.as_usize() - error.range.start.as_usize(),
+                at.len(),
+                "{call} {guard}{statement}: reported at {:?}",
+                error.range
+            );
+        }
+    }
+    // A replication where the concatenation would stand names no variable.
+    let scope = scope_of(
+        "function [7:0] f; input [7:0] a; reg [1:0] r; begin {2{r}} = a; f = r; end endfunction",
+    );
+    let node = expr("f(1)");
+    let mut diagnostics = Diagnostics::new();
+    let value = with_scope(&scope, &mut diagnostics, |evaluator| {
+        evaluator.evaluate(&node, None)
+    });
+    assert_eq!(value, None);
+    assert_eq!(diagnostics.messages(), [no_variable]);
+}
