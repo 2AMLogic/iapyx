@@ -1178,6 +1178,47 @@ fn a_for_loop_header_declares_its_variables_for_its_body() {
     assert!(design.lookup(body(&design, "top"), "i").is_none());
 }
 
+/// Each declaration of a `for` header has a type of its own (IEEE 1800-2017
+/// §12.7.1, Annex A.6.8): the variables of a second one, whose type is a
+/// name, are declared for the loop as those of the first are, and the name
+/// of the type is a reference to the typedef. It was read as a variable of
+/// the declaration before it (#1510).
+#[test]
+fn a_for_loop_header_declares_the_variables_of_each_of_its_declarations() {
+    let design = resolve(concat!(
+        "module top; typedef byte b_t; int s; ",
+        "initial for (int i = 0, b_t k = 2, m = k + 1, bit c = 1; i < 2; i++) s = i + k + m + c; ",
+        "endmodule",
+    ));
+    clean(&design);
+    assert!(matches!(target(&design, "b_t"), Target::Symbol(_)));
+    for name in ["i", "k", "m", "c"] {
+        assert!(
+            design.lookup(body(&design, "top"), name).is_none(),
+            "{name}"
+        );
+    }
+
+    // What a declaration after the first gets wrong is reported where it is
+    // written: a type nothing declares, a name declared by an earlier
+    // declaration of the header, and a variable read after the loop.
+    for (header, after, fragment) in [
+        ("int i = 0, nope_t k = 2", "", "`nope_t` is not declared"),
+        ("int i = 0, b_t i = 2", "", "`i` is already declared"),
+        ("int i = 0, b_t k = 2, k = 3", "", "`k` is already declared"),
+        (
+            "int i = 0, b_t k = 2",
+            "initial s = k;",
+            "`k` is not declared",
+        ),
+    ] {
+        let design = resolve(&format!(
+            "module top; typedef byte b_t; int s; initial for ({header}; i < 2; i++) ; {after} endmodule"
+        ));
+        one_error(&design, &[fragment]);
+    }
+}
+
 #[test]
 fn a_function_declares_its_ports_and_its_locals() {
     let design =

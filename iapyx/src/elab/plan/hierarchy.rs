@@ -432,15 +432,10 @@ pub(super) fn run(design: &mut super::Plan, roots: &[usize]) {
             params: state
                 .params
                 .into_iter()
-                .map(|param| Parameter {
-                    source: param.source(id, &builder.defparams),
-                    name: param.declared.name.clone(),
-                    declared: param.declared.clone(),
-                    value: param.resolved.unwrap_or(Value::Error),
-                    ty: param.ty.clone(),
-                    local: param.declared.local,
-                    origin: param.origin,
-                    value_loc: param
+                .map(|param| {
+                    // Both read the declaration, which the plan then takes.
+                    let source = param.source(id, &builder.defparams);
+                    let value_loc = param
                         .origin_node
                         .as_ref()
                         .map(|(node, file)| super::loc(*file, node.text_range()))
@@ -450,17 +445,24 @@ pub(super) fn run(design: &mut super::Plan, roots: &[usize]) {
                                 .default
                                 .as_ref()
                                 .map(|node| super::loc(state.scope.file, node.text_range()))
-                        }),
+                        });
+                    Parameter {
+                        source,
+                        declared: param.declared,
+                        value: param.resolved.unwrap_or(Value::Error),
+                        ty: param.ty,
+                        origin: param.origin,
+                        value_loc,
+                    }
                 })
                 .collect(),
             specparams: state
                 .specparams
                 .into_iter()
                 .map(|specparam| Specparam {
-                    name: specparam.declared.name.clone(),
                     value: specparam.resolved.unwrap_or(Value::Error),
                     ty: specparam.ty.unwrap_or(ResolvedType::Error),
-                    declared: specparam.declared.clone(),
+                    declared: specparam.declared,
                 })
                 .collect(),
             declared_names: state.declared_names,

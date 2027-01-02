@@ -1076,6 +1076,17 @@ table, under a heading that names the row: `What is not elaborated` and
 - `tests/elaboration.rs::a_for_header_with_two_assignments_in_a_clause_lowers_each`
 - `tests/elaboration.rs::a_second_assignment_in_a_for_header_requires_systemverilog`
 - `tests/elaboration_differential.rs::for_headers_with_two_assignments_in_a_clause_read_as_verilator_reads_them`
+- `tests/elaboration.rs::a_for_header_declares_variables_of_several_types`
+- `tests/elaboration.rs::a_later_declaration_of_a_for_header_requires_its_initializer`
+- `tests/elaboration.rs::a_for_header_requires_its_initializers_where_the_loop_is_not_lowered`
+- `tests/elaboration.rs::a_malformed_type_in_a_for_header_is_an_error_in_a_constant_function`
+- `tests/elaboration.rs::a_declaration_after_an_assignment_in_a_for_header_declares_nothing`
+- `tests/elaboration.rs::a_dimension_after_a_name_in_a_for_header_is_the_one_error`
+- `tests/elaboration_differential/for_header_declarations.rs::for_header_declarations_of_several_types_run_as_verilator_runs_them`
+- `tests/elaboration_differential/for_header_declarations.rs::a_declaration_after_an_assignment_in_a_for_header_is_refused_where_verilator_reads_it`
+- `tests/elaboration_differential/for_header_declarations.rs::a_dimension_after_a_name_in_a_for_header_is_refused_as_the_references_refuse_it`
+- `tests/elaboration_differential/for_header_declarations.rs::a_missing_initializer_in_a_for_header_is_refused_as_the_references_refuse_it`
+- `tests/elaboration_differential/for_header_declarations.rs::a_malformed_type_in_a_for_header_is_refused_as_the_references_refuse_it`
 - `tests/elaboration.rs::a_for_step_call_uses_function_call_lowering`
 - `tests/elaboration.rs::a_constant_function_runs_its_for_step_calls_after_the_body`
 - `tests/elaboration_differential.rs::subroutine_calls_in_for_steps_keep_their_position`

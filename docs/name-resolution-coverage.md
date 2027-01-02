@@ -888,6 +888,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `tests/name_resolution.rs::a_labelled_assertion_item_owns_the_scopes_of_its_actions`
 - `tests/name_resolution.rs::randsequence_code_blocks_keep_their_labels_local`
 - `tests/name_resolution.rs::a_for_loop_header_declares_its_variables_for_its_body`
+- `tests/name_resolution.rs::a_for_loop_header_declares_the_variables_of_each_of_its_declarations`
 - `tests/name_resolution.rs::the_names_of_a_for_loop_that_declares_no_variable_are_resolved`
 
 ### §12.6

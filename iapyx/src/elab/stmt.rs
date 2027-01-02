@@ -894,22 +894,12 @@ impl Elaborator<'_> {
                     // Loop variables have automatic lifetime even in a static scope (§6.21).
                     self.declare_var(ctx, None, decl, true);
                 }
+                // The parser reports a variable without an initializer.
                 inits.extend(
                     declarations
                         .iter()
                         .flat_map(|decl| decl.child_nodes(DECL_ITEM))
-                        .filter_map(|item| {
-                            if ast::exprs(&item).next().is_none() {
-                                self.error(
-                                    Code::Syntax,
-                                    self.loc(&item),
-                                    "a variable declared in a `for` header requires an initializer (IEEE 1800 §12.7.1)"
-                                        .to_owned(),
-                                );
-                                return None;
-                            }
-                            self.header_initializer(ctx, &item)
-                        }),
+                        .filter_map(|item| self.header_initializer(ctx, &item)),
                 );
             }
             let mut clause = 0;
