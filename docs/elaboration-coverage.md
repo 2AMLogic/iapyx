@@ -479,8 +479,16 @@ table, under a heading that names the row: `What is not elaborated` and
 - `tests/elaboration.rs::a_default_nettype_inside_a_module_is_reported_and_changes_nothing`
 - `tests/elaboration.rs::a_default_nettype_inside_an_element_without_a_name_is_reported`
 - `tests/elaboration.rs::a_default_nettype_inside_a_primitive_is_reported_in_systemverilog_alone`
+- `tests/elaboration.rs::a_misplaced_resetall_preserves_the_net_type_and_time_scale`
+- `tests/elaboration.rs::a_resetall_in_an_unterminated_module_preserves_both_defaults`
 - `tests/elaboration.rs::the_plan_and_connection_use_the_directives_of_their_compilation_unit`
 - `tests/elaboration.rs::an_operand_of_a_connection_or_of_a_driven_concatenation_declares_an_implicit_net`
+- `tests/elaboration.rs::a_streaming_target_declares_implicit_nets_for_reads_and_type_queries`
+- `tests/elaboration.rs::a_rejected_assignment_target_declares_no_nets_for_reads_or_type_queries`
+- `tests/elaboration.rs::a_streaming_target_distinguishes_keywords_from_escaped_identifiers`
+- `tests/elaboration.rs::a_streaming_target_excludes_the_slice_size_selects_and_with_ranges`
+- `tests/elaboration.rs::a_streaming_target_respects_default_nettype_none`
+- `tests/elaboration_differential/streaming_target.rs::a_streaming_target_declares_implicit_nets_as_verilator_reports`
 - `tests/elaboration.rs::every_use_of_an_implicit_net_names_the_one_net_of_the_default_type`
 - `tests/elaboration.rs::implicit_nets_are_declared_for_operands_and_not_for_selects_or_constants`
 - `tests/elaboration.rs::a_later_declaration_of_an_enclosing_scope_leaves_the_name_to_an_implicit_net`
@@ -507,6 +515,27 @@ table, under a heading that names the row: `What is not elaborated` and
 - `tests/elaboration.rs::a_runtime_variable_select_can_be_read_or_written_procedurally`
 - `tests/elaboration.rs::a_string_replication_can_declare_its_count_before_a_type_query`
 - `tests/elaboration.rs::hierarchical_replication_checks_both_count_and_operand_types`
+- `tests/elaboration.rs::a_hierarchical_string_replication_declares_its_count_before_a_type_query`
+- `tests/elaboration.rs::a_hierarchical_string_replication_binds_a_declared_count`
+- `tests/elaboration.rs::a_hierarchical_packed_replication_declares_no_count`
+- `tests/elaboration.rs::default_nettype_none_refuses_the_count_of_a_hierarchical_string_replication`
+- `tests/elaboration.rs::a_type_query_finds_no_count_that_a_hierarchical_replication_did_not_declare`
+- `tests/elaboration.rs::the_built_hierarchy_types_the_string_a_hierarchical_replication_repeats`
+- `tests/elaboration.rs::the_count_of_a_hierarchical_string_replication_is_declared_where_it_is_written`
+- `tests/elaboration.rs::a_later_use_leaves_the_net_at_the_count_of_a_hierarchical_string_replication`
+- `tests/elaboration.rs::a_defparam_keeps_the_count_of_a_hierarchical_string_replication`
+- `tests/elaboration.rs::a_defparam_index_reads_the_count_of_a_hierarchical_string_replication`
+- `tests/elaboration.rs::a_defparam_index_waits_for_a_hierarchical_string_replication`
+- `tests/elaboration.rs::a_hierarchical_replication_finds_a_named_procedural_block`
+- `tests/elaboration.rs::a_hierarchical_replication_waits_for_the_local_instance_array`
+- `tests/elaboration.rs::a_hierarchical_replication_rechecks_an_upward_match_after_a_rebuild`
+- `tests/elaboration.rs::a_hierarchical_replication_cannot_change_its_own_operand_type`
+- `tests/elaboration.rs::a_hierarchical_replication_prefers_the_local_block_to_the_enclosing_instance`
+- `tests/elaboration.rs::a_hierarchical_replication_searches_upward_for_the_whole_path`
+- `tests/elaboration.rs::a_hierarchical_replication_stops_at_a_nested_instance`
+- `tests/elaboration.rs::a_connection_of_a_nested_instance_declares_a_hierarchical_count`
+- `tests/elaboration.rs::a_hierarchical_string_replication_can_itself_supply_a_count`
+- `tests/elaboration.rs::a_defparam_that_changes_the_repeated_type_decides_the_count_of_a_hierarchical_replication`
 - `tests/elaboration.rs::a_driven_part_select_cannot_use_an_implicit_net_as_a_bound_or_width`
 - `tests/elaboration.rs::a_hierarchical_type_query_does_not_hide_a_runtime_read_in_a_driven_select`
 - `tests/elaboration.rs::an_unread_constant_function_does_not_hide_a_runtime_packed_count`
@@ -545,6 +574,8 @@ table, under a heading that names the row: `What is not elaborated` and
 - `tests/elaboration_differential/implicit_nets_of_operands.rs::a_constant_function_can_supply_a_connection_bound_and_count`
 - `tests/elaboration_differential/implicit_nets_of_operands.rs::a_driven_select_cannot_declare_its_index_as_icarus_reports`
 - `tests/elaboration_differential/implicit_nets_of_operands.rs::both_references_refuse_a_replication_or_call_as_a_continuous_assignment_target`
+- `tests/elaboration_differential/the_count_of_a_hierarchical_replication.rs::an_undeclared_count_of_a_hierarchical_replication_is_a_net_for_a_string_alone`
+- `tests/elaboration_differential/the_count_of_a_hierarchical_replication.rs::a_type_query_reads_the_count_of_a_hierarchical_string_replication_as_verilator_reads_it`
 
 ### Modules, instances and the top-level modules
 
@@ -872,6 +903,7 @@ table, under a heading that names the row: `What is not elaborated` and
 - `tests/elaboration.rs::a_parameter_of_a_block_is_read_for_each_instance_and_each_iteration`
 - `tests/elaboration.rs::a_defparam_does_not_reach_a_parameter_of_a_block`
 - `tests/elaboration.rs::a_defparam_that_reads_a_parameter_another_defparam_sets_is_read_again`
+- `tests/elaboration.rs::an_unresolved_defparam_index_reports_the_failed_binding`
 - `tests/elaboration.rs::a_defparam_prefers_a_child_to_its_same_named_enclosing_instance`
 - `tests/elaboration.rs::a_defparam_can_target_its_enclosing_instance_with_a_same_named_generate_block`
 - `tests/elaboration.rs::defparam_values_settle_through_a_scope_a_loop_and_a_branch_they_create`
@@ -1685,6 +1717,8 @@ table, under a heading that names the row: `What is not elaborated` and
 - `tests/elaboration.rs::timeunit_and_timeprecision_override_the_directive`
 - `tests/elaboration.rs::a_timeunit_declaration_reads_an_underscore_in_its_number`
 - `tests/elaboration.rs::combined_time_declarations_and_resetall_restore_the_right_defaults`
+- `tests/elaboration.rs::a_misplaced_resetall_preserves_the_net_type_and_time_scale`
+- `tests/elaboration.rs::a_resetall_in_an_unterminated_module_preserves_both_defaults`
 - `tests/typing_sv.rs::a_flat_scope_and_elaboration_read_one_scale_of_time`
 - `tests/typing_differential.rs::a_timeunit_after_a_timeprecision_keeps_the_precision_like_the_references`
 - `tests/elaboration_differential.rs::the_references_part_on_a_timeunit_declaration`
@@ -1714,12 +1748,19 @@ table, under a heading that names the row: `What is not elaborated` and
 
 **What is not elaborated**
 
-- A program definition and its instance scopes are retained.
-- Program scheduling is reported as a gap.
+- Elaboration retains a file-level program definition and its instance scopes. It reports program scheduling as unsupported.
+- For a program declared inside a module or interface (IEEE 1800 §24.3), elaboration reports the program once by name at the `program` keyword under `programs`. It checks where `specparam` declarations and `specify` blocks appear, even in an unused body. It builds neither the implicit instance of a portless program nor any explicit instances.
+- An instantiation selects the local program before a file-level definition of the same name. Name resolution can follow a path such as `p.v` through the implicit instance. Elaboration stops at a local program instance, implicit or explicit, even if an enclosing instance has the same name. It reports the reference as unsupported under `names`.
 
 **Tests**
 
 - `tests/elaboration_coverage.rs::programs`
+- `tests/elaboration.rs::a_nested_program_is_reported_once_even_in_an_unreached_body`
+- `tests/elaboration.rs::only_an_instance_of_a_nested_program_can_start_a_hierarchical_path`
+- `tests/elaboration.rs::a_nested_program_instance_hides_an_enclosing_instance_of_the_same_name`
+- `tests/elaboration.rs::a_specparam_in_an_interface_or_a_program_is_rejected_as_an_invalid_placement`
+- `tests/elaboration.rs::a_specify_block_in_an_interface_or_a_program_is_rejected_as_an_invalid_placement`
+- `tests/cli.rs::a_nested_declaration_parses_and_is_unsupported_once`
 
 ### Classes
 
@@ -1895,6 +1936,8 @@ table, under a heading that names the row: `What is not elaborated` and
 - A static cast in a process or a continuous assignment is held, `ExprKind::Cast` with the size, the signing, `const` or the type it writes (IEEE 1800 §6.24.1), a size read with the parameters of the instance. A cast to a type the design does not hold, including a typedef name, is reported as not elaborated yet. A cast of an unpacked array or struct to an integral type is also reported as not elaborated yet.
 - A constant expression can read a `const'` cast of an unpacked array or struct. In a process, the elaborator reports the cast as unsupported when it knows the operand's type immediately. A hierarchical name defers that check. With `int a[2], b[2];` in `top`, it reports `initial a = const'(b);` but accepts `initial a = const'(top.b);`.
 - Every other expression of IEEE 1800 in a process expression, `inside`, `matches`, patterns, streaming concatenation, `new`, tagged unions, postfix and `dist`, and `let`.
+- An assignment pattern as the target of an assignment, `'{a, b} = c;` or after its type, `a_t'{a, b} = c;` (IEEE 1800-2017 §10.9, Annex A.8.5), in a blocking, a nonblocking, a continuous and a procedural continuous assignment and in the statements of a task or function a process calls. The design does not hold the members a pattern deconstructs a value into, so each write is reported once as an assignment pattern as the target of an assignment, at the pattern: it is not dropped, and neither the braces nor the type before them are read as a concatenation of bits or as a call. The same holds for a pattern written as an operand of a concatenation that is the target, and for one in the actual of an output port. Simple names in a continuous assignment target still declare implicit nets (§6.10), including in nested patterns. A constant function writes through one in the typing layer, which checks the rules of §10.9 there ([typing coverage](typing-coverage.md#an-assignment-pattern-as-the-target-of-an-assignment)).
+- Elaboration reports a streaming concatenation on the left of a continuous assignment once, even for nested streams. A simple or escaped identifier can declare an implicit scalar net even in parentheses. Later reads and type queries see that net (IEEE 1800-2017 §6.10, §11.4.14.3). Keywords, slice sizes, selected names, indices and arrays with a `with` range declare none. If the parser rejects the target for writing to a call result, planning and lowering skip the whole target. [Reference comparison](elaboration-coverage/disagreements/1536-streaming-target.md).
 - A constant expression reads a cast, `inside` and a streaming concatenation through the typing layer (the row of the expressions says where).
 
 **Tests**
@@ -1903,6 +1946,8 @@ table, under a heading that names the row: `What is not elaborated` and
 - `tests/elaboration.rs::a_static_cast_is_held_with_the_target_it_writes`
 - `tests/elaboration.rs::a_static_cast_distinguishes_unsupported_targets_from_invalid_ones`
 - `tests/elaboration.rs::a_static_cast_reports_what_it_cannot_convert`
+- `tests/elaboration.rs::a_pattern_target_is_reported_where_it_stands_and_never_dropped`
+- `tests/elaboration.rs::a_constant_function_writes_through_a_pattern_target`
 - `tests/elaboration_differential/static_casts_in_processes.rs::static_casts_in_processes_are_read_as_the_references_read_them`
 - `tests/elaboration_differential/static_casts_in_processes.rs::static_casts_the_references_refuse_are_refused`
 - `tests/elaboration_differential/static_casts_in_processes.rs::a_cast_as_an_output_actual_is_pinned_as_the_references_read_it`

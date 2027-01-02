@@ -283,6 +283,11 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   §19.2). One written inside is an error at the directive, and the type
   in force before it stays in force.
 
+  A legal `` `resetall `` restores `wire` and clears the active
+  `` `timescale ``. Inside a SystemVerilog design element (IEEE 1800 §22.3)
+  or a Verilog-2005 module or primitive definition (IEEE 1364-2005 §19.6),
+  elaboration reports the reset once and keeps both settings.
+
   An input expression can declare a net for a bare name or an operand of
   an operator, concatenation, replication, call or select index. For
   example, `leaf u(.p(~x));` declares `x` and `leaf v(.p(w[i]));` can
@@ -321,8 +326,25 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   (IEEE 1800 §11.4.12.1, §11.5.1). A [string replication](elaboration-coverage/disagreements/1458-string-replication-in-a-port.md)
   can use an integral runtime count (IEEE 1800 §6.16). If either the
   count or the operand names an object through the hierarchy, elaboration
-  checks both types once the names resolve. Grouping parentheses keep a
-  destination writable, as in the output connection `.p({(x), y})`.
+  checks both types once the names resolve. An undeclared count of a
+  string replication declares a net where it is written, so a later
+  `$bits(m)` reads it. This holds also where a
+  [hierarchical name](elaboration-coverage/disagreements/1483-the-count-of-a-hierarchical-replication.md)
+  holds the string, as in `leaf v(.p({m{child.s}}));`. Only the built
+  hierarchy gives the type of `child.s`, so elaboration reads it there and
+  builds the hierarchy again with the net declared, which the parameters
+  and generate conditions after the connection then read. The search
+  checks local instances and named procedural blocks before searching
+  upward for the whole path. An instance array reserves its name while
+  its bounds are unknown, as does a nested module, whose body is not
+  elaborated. Each rebuild checks the operand types again,
+  since a nearer declaration can hide an enclosing string. A count can
+  itself contain a string replication. Once those counts settle, the
+  pass binds new `defparam` target indices. If another override makes
+  `inst[$bits(m)].P` readable on a later pass, that index binds then.
+  Earlier bindings in the same statement keep their original indices.
+  Grouping parentheses keep a destination writable, as in the
+  output connection `.p({(x), y})`.
 
   Connections, assignments and procedural reads look up objects in
   declaration order. A [later local wire](elaboration-coverage/disagreements/1458-declaration-order-in-connections.md)

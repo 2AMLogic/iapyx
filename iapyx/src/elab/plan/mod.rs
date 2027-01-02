@@ -17,7 +17,7 @@ pub(super) use hierarchy::const_fn::{
     Declaration, ExpressionResult, Formals, Lowered, Site,
 };
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 
 use iapyx_syntax::ast::{self, AstNode, Item};
@@ -141,9 +141,9 @@ pub struct Definition {
     pub(super) port_diagnostics: Vec<Diagnostic>,
     /// The items of the body, in order.
     pub items: Vec<Item>,
-    /// Local headers used by connections in the enclosing body (§23.4, §25.3).
+    /// Local headers used by connections in the enclosing body (§23.4, §24.3, §25.3).
     nested_ports: HashMap<String, Vec<crate::design::Port>>,
-    /// Portless modules that may need an implicit instance (§23.4).
+    /// Portless modules and programs that may need an implicit instance (§23.4, §24.3).
     implicit_candidates: HashSet<String>,
     pub(super) time_scale: Option<TimeScale>,
     pub(super) time_diagnostics: Vec<Diagnostic>,
@@ -289,11 +289,16 @@ pub struct Scope {
     pub genvars: Vec<String>,
     /// Names declared directly in this scope, stored by their identifier keys.
     pub declared_names: HashSet<String>,
-    /// Portless modules left without an explicit instantiation in this
-    /// instance after selecting its generate branches (§23.4).
-    pub(crate) implicit_nested_modules: HashSet<String>,
+    /// Portless modules and programs left without an explicit instantiation
+    /// after selecting this instance's generate branches (§23.4, §24.3).
+    pub(crate) implicit_nested_instances: HashSet<String>,
     /// First use declaring each implicit scalar in this scope.
     implicit_nets: BTreeMap<String, Loc>,
+    /// The replications in this scope's connections that repeat a string a
+    /// hierarchical name holds, by where each is written. The built
+    /// hierarchy gives that type, which lowering has not resolved yet where
+    /// it reads the count (IEEE 1800-2017 §6.16).
+    string_counts: BTreeSet<Loc>,
     /// Uses that can introduce nets in connections with no child to lower.
     pub(super) nested_net_uses: Vec<(String, Loc)>,
     /// The processes (`initial`, `always`, `final`) declared directly in
@@ -320,8 +325,9 @@ impl Scope {
             specparams: Vec::new(),
             genvars: Vec::new(),
             declared_names: HashSet::new(),
-            implicit_nested_modules: HashSet::new(),
+            implicit_nested_instances: HashSet::new(),
             implicit_nets: BTreeMap::new(),
+            string_counts: BTreeSet::new(),
             nested_net_uses: Vec::new(),
             processes: Vec::new(),
             items: Vec::new(),
@@ -346,6 +352,14 @@ impl Scope {
             ScopeKind::Generate { .. } => self.parent,
             _ => None,
         }
+    }
+
+    /// Whether the replication written at `at` in a connection of this
+    /// scope repeats a string that a hierarchical name holds. Its count is
+    /// then a runtime operand, which can declare an implicit net (IEEE
+    /// 1800-2017 §6.10, §6.16).
+    pub(super) fn repeats_hierarchical_string(&self, at: Loc) -> bool {
+        self.string_counts.contains(&at)
     }
 
     fn loop_index(&self, name: &str) -> Option<i128> {
@@ -626,33 +640,31 @@ impl Plan {
                                 // `sig` of `.EXT(sig)`, and the references of
                                 // a concatenation, `{b, c}` or `.CX({b, c})`;
                                 // the name `CX` is not.
-                                let names = if let Some(concat) = port.child_node(CONCAT) {
-                                    ast::exprs(&concat)
-                                        .filter_map(|operand| super::selected_name(&operand))
-                                        .map(|(name, _)| simple_name(&name))
-                                        .collect::<Vec<_>>()
+                                let concat = if let Some(concat) = port.child_node(CONCAT) {
+                                    Some(concat)
                                 } else if port.child_node(ARG_LIST).is_some() {
                                     match super::port_object(&port) {
                                         super::PortObject::Name(name)
                                         | super::PortObject::Select { name, .. } => {
-                                            vec![simple_name(&name)]
+                                            definition.port_names.push(simple_name(&name));
+                                            None
                                         }
-                                        super::PortObject::Concatenation(concat) => {
-                                            ast::exprs(&concat)
-                                                .filter_map(|operand| {
-                                                    super::selected_name(&operand)
-                                                })
-                                                .map(|(name, _)| simple_name(&name))
-                                                .collect()
-                                        }
-                                        _ => Vec::new(),
+                                        super::PortObject::Concatenation(concat) => Some(concat),
+                                        super::PortObject::Empty | super::PortObject::Other => None,
                                     }
                                 } else {
-                                    super::selected_name(&port)
-                                        .map(|(name, _)| vec![simple_name(&name)])
-                                        .unwrap_or_default()
+                                    if let Some((name, _)) = super::selected_path(&port) {
+                                        definition.port_names.push(simple_name(&name));
+                                    }
+                                    None
                                 };
-                                definition.port_names.extend(names);
+                                definition.port_names.extend(
+                                    concat
+                                        .iter()
+                                        .flat_map(ast::exprs)
+                                        .filter_map(|operand| super::selected_path(&operand))
+                                        .map(|(name, _)| simple_name(&name)),
+                                );
                             }
                             definition.port_names.extend(
                                 port.child_nodes(DECL_ITEM)

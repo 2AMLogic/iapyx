@@ -1346,6 +1346,27 @@ pub(super) fn type_in_building<T>(
     type_read(scopes, cx.scope, node, read)
 }
 
+/// What the evaluator reads in the scopes being built, where the expression
+/// stands in the scope `cx` and `hierarchical` gives the types of the
+/// hierarchical names in it. What it reports is dropped: the read asks what
+/// an expression is, and lowering reports what is wrong with it.
+pub(super) fn inspect_in_building<T>(
+    cx: &mut Context<'_>,
+    hierarchical: &[(SyntaxNode, DataType)],
+    read: impl FnOnce(&mut Evaluator<'_>) -> T,
+) -> T {
+    let builder = RefCell::new(&mut *cx.builder);
+    let scopes = Scopes::building(cx.design, &builder, cx.in_specparam);
+    let evaluation = Evaluation {
+        lowered: Lowered {
+            hierarchical,
+            ..Lowered::default()
+        },
+        ..Evaluation::default()
+    };
+    scopes.with_evaluator(cx.scope, &evaluation, &mut Diagnostics::new(), read)
+}
+
 /// [`type_read`] in a finished plan, where the declaration stands in `site`.
 pub(in crate::elab) fn type_resolved<T>(
     plan: &Plan,
@@ -1775,10 +1796,14 @@ fn reports(file: usize, evaluation: &Evaluation, diagnostics: &Diagnostics) -> V
         })
         .collect();
     reported.extend(evaluation.take_literal_diagnostics());
+    // A value that an error of the source kept from being read is no gap of
+    // its own: the error is what the expression reports.
+    let source_error = !diagnostics.errors().is_empty();
     reported.extend(
         diagnostics
             .unsupported_constructs()
             .iter()
+            .filter(|diagnostic| !(source_error && diagnostics.is_unread_value(diagnostic)))
             .map(|diagnostic| {
                 let what = diagnostic
                     .message

@@ -12,7 +12,8 @@ use crate::typing::constructs::flag;
 use crate::typing::data_type::{DataType, ElementType, RealType, VectorType};
 use crate::typing::diagnostics::Diagnostics;
 use crate::typing::evaluator::{
-    checked_total, checked_width, ArrayTarget, Context, Evaluated, Evaluator, OperandState, SELF,
+    checked_total, checked_width, ArrayTarget, Context, Evaluated, Evaluator, OperandState,
+    StreamWidth, SELF,
 };
 use crate::typing::expr::{class_of, integral_bits, signs_together, wildcard_eq, Class, Index};
 use crate::typing::literal::MAX_WIDTH;
@@ -1052,6 +1053,9 @@ impl Evaluator<'_> {
         let typed_two_state = condition_operand.operand_two_state()
             && true_operand.operand_two_state()
             && false_operand.operand_two_state();
+        let width = (true_operand.ty.is_aggregate() && false_operand.ty.is_aggregate())
+            .then(|| StreamWidth::of_arms(&true_operand, &false_operand))
+            .flatten();
         let (condition_type, true_type, false_type) =
             (&condition_operand.ty, true_operand.ty, false_operand.ty);
         if [condition_type, &true_type, &false_type].contains(&&DataType::Error) {
@@ -1101,11 +1105,10 @@ impl Evaluator<'_> {
                     }
                 }
             }
-            let ty = if aggregate {
-                true_type
-            } else {
-                type_of_branches(&true_type, &false_type, typed_two_state)
-            };
+            if aggregate {
+                return Evaluated::new(true_type, None).streamed_as(width);
+            }
+            let ty = type_of_branches(&true_type, &false_type, typed_two_state);
             return Evaluated::new(ty, None).computed(typed_two_state);
         }
         let condition = if matching {
@@ -1160,7 +1163,7 @@ impl Evaluator<'_> {
             return if branch.ty == DataType::Error {
                 branch
             } else {
-                Evaluated::new(true_type, branch.value)
+                Evaluated::new(true_type, branch.value).streamed_as(width)
             };
         }
         if true_type.is_real() || false_type.is_real() {

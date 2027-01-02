@@ -424,6 +424,18 @@ pub(super) fn value_selections(
     })
 }
 
+/// Whether `step`, a select or a name after a value of type `ty`, names a
+/// method of it: a name after a string, an enum value or an array does, as
+/// `e.next` (IEEE 1800-2017 §6.16, §6.19.5, §7.5.3, §7.10.2), and one after
+/// a struct is its member.
+fn names_method(ty: &DataType, step: &SyntaxNode) -> bool {
+    step.kind() == SyntaxKind::PATH_NAME
+        && matches!(
+            ty,
+            DataType::String | DataType::Enum(_) | DataType::Array(_)
+        )
+}
+
 /// The `$` of a select `[ $ ]`, when its expression is that token alone:
 /// the index of the last element a queue holds (IEEE 1800-2017 §7.10.1).
 pub(super) fn last_index(expr: &SyntaxNode) -> Option<TextRange> {
@@ -868,10 +880,7 @@ impl Evaluator<'_> {
         if !self.in_type_reference {
             return self.error(node.text_range(), TYPE_AS_VALUE);
         }
-        Evaluated {
-            is_type: true,
-            ..Evaluated::new(self.type_reference(node), None)
-        }
+        Evaluated::from_type(self.type_reference(node))
     }
 
     /// An evaluated expression that may only be a value: a type used as one
@@ -1373,7 +1382,10 @@ impl Evaluator<'_> {
         // A pop written without its parentheses writes its queue before the
         // path that names it is read (IEEE 1800-2017 Annex A.8.2, §7.10.2).
         if let Some(popped) = self.bare_array_write(path, want) {
-            return self.leaf(popped.ty, popped.value, ctx);
+            return Evaluated {
+                method_result: true,
+                ..self.leaf(popped.ty, popped.value, ctx)
+            };
         }
         self.resolve_path(path, ctx, want, None, saved, false)
     }
@@ -1612,10 +1624,7 @@ impl Evaluator<'_> {
                 } else {
                     ty
                 };
-                return Evaluated {
-                    is_type: true,
-                    ..Evaluated::new(ty, None)
-                };
+                return Evaluated::from_type(ty);
             }
             Binding::Type(ty) => {
                 let [member] = &names[bound_names..] else {
@@ -1671,6 +1680,7 @@ impl Evaluator<'_> {
         // bracket. An unpacked element or a slice with dimensions can be
         // selected again (IEEE 1364-2005 §5.2.1, Annex A.8.4; IEEE 1800-2017 §11.5.1).
         let mut bit = false;
+        let mut method_result = false;
         // A call in a selector or a subsequent method argument can change
         // the frame. Keep the resolved selectors to read its current value.
         let mut holder = scope_key
@@ -1708,6 +1718,7 @@ impl Evaluator<'_> {
                         );
                     }
                     holder = None;
+                    method_result = true;
                     ty = index.ty;
                     value = index.value;
                     continue;
@@ -1717,6 +1728,7 @@ impl Evaluator<'_> {
                 return self.repeated_bit_select(&child);
             }
             let packed = ty.is_integral();
+            method_result |= names_method(&ty, &child);
             // A constant of the scope: its `$` is constant too.
             let constant = !is_type_binding
                 && scope_key.is_some_and(|key| {
@@ -1746,6 +1758,7 @@ impl Evaluator<'_> {
         }
         let mut result = self.leaf(ty, value, ctx);
         result.bit_selected = bit;
+        result.method_result = method_result;
         result
     }
 
@@ -1903,14 +1916,7 @@ impl Evaluator<'_> {
         write_at: Option<TextRange>,
         constant: bool,
     ) -> Evaluated {
-        // A name after a string, an enum value or an array is a method of
-        // it, as `e.next` is (IEEE 1800-2017 §6.16, §6.19.5, §7.5.3, §7.10.2).
-        if select.kind() == SyntaxKind::PATH_NAME
-            && matches!(
-                ty,
-                DataType::String | DataType::Enum(_) | DataType::Array(_)
-            )
-        {
+        if names_method(ty, select) {
             if let Some(at) = write_at {
                 return self.error(at, "the assignment target shall be a variable");
             }
@@ -2492,7 +2498,10 @@ impl Evaluator<'_> {
     }
 
     /// Read a declaration-time value with the diagnostics kept apart.
-    fn probe<T>(&mut self, read: impl FnOnce(&mut Evaluator<'_>) -> T) -> (T, Diagnostics) {
+    pub(super) fn probe<T>(
+        &mut self,
+        read: impl FnOnce(&mut Evaluator<'_>) -> T,
+    ) -> (T, Diagnostics) {
         let mut diagnostics = Diagnostics::new();
         let mut probe = self.in_constant_scope();
         probe.value_probe = Some(ValueProbe::DeclarationConstant);

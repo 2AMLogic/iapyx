@@ -2348,6 +2348,66 @@ fn nested_modules_follow_the_standard_as_icarus_reads_them() {
     }
 }
 
+/// Icarus runs an implicit program and checks its body, but cannot
+/// find the same declaration in an explicit instantiation (§24.3).
+/// Verilator rejects the declaration itself in all three cases.
+#[test]
+fn nested_programs_resolve_even_where_icarus_rejects_an_explicit_instance() {
+    let programs: [(&str, &[&str], &[&str]); 3] = [
+        (
+            "program inner; initial $display(\"p\"); endprogram",
+            &[],
+            &[],
+        ),
+        (
+            "program p; initial x = 1; endprogram",
+            &["`x` is not declared"],
+            &["Could not find variable ``x'' in ``top.p''"],
+        ),
+        (
+            "program p; initial $display(\"p\"); endprogram p i();",
+            &[],
+            &["Unknown module type: p"],
+        ),
+    ];
+    let work = Scratch::new("iapyx-names", "nested-programs");
+    let references = references();
+    for (index, (body, expected, icarus)) in programs.into_iter().enumerate() {
+        let program = format!("module top;\n  {body}\nendmodule\n");
+        let resolved = ours(&program);
+        assert!(
+            ours_as_expected(&resolved, expected),
+            "{program}\n{resolved:?}"
+        );
+        let source = work.path().join(format!("case{index}.sv"));
+        fs::write(&source, &program).unwrap();
+        for (name, _, version) in &references {
+            if *name == "iverilog" {
+                let compiled = iverilog(&source, work.path(), index);
+                assert!(
+                    verdict_as_expected(&compiled, icarus),
+                    "{version}: {program}\n{compiled:?}"
+                );
+                if compiled.is_ok() {
+                    let run = Command::new("vvp")
+                        .arg("-n")
+                        .arg(work.path().join(format!("case{index}.vvp")))
+                        .output()
+                        .expect("vvp runs");
+                    assert!(run.status.success(), "{version}: {program}\n{run:?}");
+                    assert_eq!(run.stdout, b"p\n", "{version}: {program}");
+                }
+            } else {
+                let error = verilator(&source).expect_err("Verilator rejects a nested program");
+                assert!(
+                    error.contains("Unsupported: program decls within module decls"),
+                    "{version}: {program}\n{error}"
+                );
+            }
+        }
+    }
+}
+
 /// A hierarchical name whose first name is an instance is read in the
 /// instance of the block it is written in (IEEE 1800 §27.5). In a block
 /// that is not elaborated it is in no instance and nothing of its path is
@@ -4382,6 +4442,84 @@ fn default_nettype_outside_a_design_element_matches_the_references() {
         });
     }
     check_typed("default-nettype-outside-a-design-element", &probes);
+}
+
+/// IEEE 1800-2017 §22.3, §3.2. An implicit net after the reset distinguishes
+/// a reference that applies the directive from one that merely tolerates it.
+#[test]
+fn resetall_placement_follows_the_standard_where_the_references_differ() {
+    let unexpected = "unexpected `resetall";
+    let forbidden = "`x` is not declared, and `default_nettype none` forbids an implicit net";
+    let cases = [
+        (
+            "module a;\n`resetall\nendmodule",
+            "module `a`",
+            "cannot be inside a module definition",
+            unexpected,
+        ),
+        (
+            "interface i;\n`resetall\nendinterface",
+            "interface `i`",
+            NETTYPE_IN_A_MODULE,
+            unexpected,
+        ),
+        (
+            "program p;\n`resetall\nendprogram",
+            "program `p`",
+            NETTYPE_IN_A_MODULE,
+            unexpected,
+        ),
+        (
+            "primitive inv(o, i); output o; input i;\n`resetall\ntable 0 : 1; 1 : 0; endtable endprimitive",
+            "primitive `inv`",
+            "cannot be inside a UDP definition",
+            unexpected,
+        ),
+        ("package pk;\n`resetall\nendpackage", "package `pk`", "", unexpected),
+        (
+            "config cfg;\n`resetall\ndesign top; endconfig",
+            "configuration `cfg`",
+            "",
+            unexpected,
+        ),
+        (
+            "checker ck;\n`resetall\nendchecker",
+            "checker `ck`",
+            "syntax error",
+            unexpected,
+        ),
+        ("(* keep *)\n`resetall", "module `top`", "", ""),
+        ("module a; endmodule\n`resetall\n: a", "module `a`", "", "unexpected ':'"),
+    ];
+    let program = |prefix: &str| {
+        format!("`default_nettype none\n{prefix}\nmodule top; assign x = 1; endmodule\n")
+    };
+    let programs = cases.map(|(prefix, ..)| program(prefix));
+    let reports = cases.map(|(_, element, ..)| {
+        format!("3:1: error: `resetall` is not allowed inside the {element}")
+    });
+    let expected = reports
+        .each_ref()
+        .map(|report| [report.as_str(), forbidden]);
+    let mut probes = Vec::new();
+    for (index, (_, name, iverilog, verilator)) in cases.into_iter().enumerate() {
+        probes.push(Typed {
+            name,
+            program: &programs[index],
+            iverilog,
+            verilator,
+            ours: &expected[index],
+        });
+    }
+    let outside = program("module a; endmodule\n`resetall");
+    probes.push(Typed {
+        name: "between_modules",
+        program: &outside,
+        iverilog: "",
+        verilator: "",
+        ours: &[],
+    });
+    check_typed("resetall-placement", &probes);
 }
 
 /// "If a wildcard imported symbol is made locally visible in a scope, any

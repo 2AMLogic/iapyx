@@ -7,7 +7,7 @@ use iapyx_syntax::SyntaxNode;
 
 use super::{loc, Code, Diagnostic};
 use crate::design::{Scale, TimeScale};
-use crate::directives::strip_comments;
+use crate::directives::{design_element_at, strip_comments};
 use crate::time_rules;
 
 pub(super) struct UnitTiming {
@@ -32,7 +32,13 @@ impl UnitTiming {
             let mut words = text.split_whitespace();
             let range = token.text_range();
             match words.next() {
-                Some("`resetall") => scale = None,
+                Some(reset @ "`resetall") => {
+                    // NetTypeHistory reports a misplaced reset once for both defaults.
+                    if design_element_at(root, range.start, reset).is_some() {
+                        continue;
+                    }
+                    scale = None;
+                }
                 Some("`timescale") => {
                     let text = words.collect::<Vec<_>>().join(" ");
                     if let Some(parsed) = parse_time_scale(&text) {
