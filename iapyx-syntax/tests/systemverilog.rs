@@ -10859,6 +10859,33 @@ fn a_bracket_with_clause_belongs_to_the_stream_expression() {
 }
 
 #[test]
+fn commas_separate_declaration_items_and_for_initializer_declarations() {
+    let parsed = ok("module t; int a, b = 1; wire x, y[0:1]; endmodule");
+    let items: Vec<_> = parsed
+        .syntax()
+        .descendants()
+        .filter_map(ast::DeclItem::cast)
+        .collect();
+    let names: Vec<_> = items.iter().map(|item| item.name().unwrap()).collect();
+    assert_eq!(names, ["a", "b", "x", "y"]);
+    assert_eq!(items[1].value().unwrap().text(), "1");
+    assert_eq!(items[3].dimensions().next().unwrap().text(), "[0:1]");
+
+    for (init, expected) in [("int i = 0, j = 1", 1), ("int i = 0, bit j = 1", 2)] {
+        let parsed = ok(&format!(
+            "module t; initial for ({init}; i < 2; i++) ; endmodule"
+        ));
+        let spec = node(&parsed, FOR_SPEC);
+        assert_eq!(spec.child_nodes(VAR_DECL).count(), expected, "{init}");
+        let items: Vec<_> = spec.descendants().filter_map(ast::DeclItem::cast).collect();
+        assert_eq!(
+            items.iter().map(AstNode::text).collect::<Vec<_>>(),
+            ["i = 0", "j = 1"]
+        );
+    }
+}
+
+#[test]
 fn for_step_calls_are_confined_to_procedural_systemverilog_steps() {
     let parsed = ok(r#"module top;
         initial for (;; f, $random, p::f(1, 2), $unit::f(), (obj).m(), get().m(), a[i].m()) ;

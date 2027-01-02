@@ -1866,10 +1866,11 @@ impl<'s> Parser<'s> {
                 // header of a `for` (§A.6.8).
                 break;
             }
-            if !self.eat(COMMA) {
+            if !self.eat(COMMA) || self.raw() == before {
                 break;
             }
-            if self.raw() == before || self.at(SEMI) {
+            if self.at(SEMI) {
+                self.error("expected a declaration name after `,`");
                 break;
             }
         }
