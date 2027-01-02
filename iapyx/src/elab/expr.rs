@@ -25,8 +25,8 @@ use crate::typing::system::{
     written_argument_positions, BitQuery,
 };
 use crate::typing::{
-    indexed_width_error, replication_count_error, zero_count_select, Evaluator, Index, WrittenCast,
-    NO_POSITIVE_OPERAND, UNREAD_AGGREGATE_CAST,
+    indexed_width_error, operands as written_operands, replication_count_error, zero_count_select,
+    Evaluator, Index, WrittenCast, NO_POSITIVE_OPERAND, UNREAD_AGGREGATE_CAST,
 };
 
 /// The assignment rules to apply now or once a hierarchical name resolves.
@@ -1934,11 +1934,12 @@ impl Elaborator<'_> {
                 _ => None,
             };
             let from = pending.len();
-            for (position, child) in node
-                .children()
-                .filter(|child| child.kind() != ATTRIBUTE)
-                .enumerate()
-            {
+            // A string literal is a token. It has no type to check here, and
+            // it still holds its place among the operands.
+            for (position, child) in written_operands(&node).into_iter().enumerate() {
+                let Node(child) = child else {
+                    continue;
+                };
                 // The condition of `?:` is numeric, and its two values are
                 // what the whole expression is. They alone take its target.
                 let condition = node.kind() == CONDITIONAL_EXPR && position == 0;

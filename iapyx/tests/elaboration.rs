@@ -50488,6 +50488,81 @@ fn a_long_predicate_leaves_empty_braces_to_a_hierarchical_target() {
     });
 }
 
+/// A string literal is a token of the `?:` it is the predicate of, and it
+/// still stands before the two results. Past the depth limit of a net's
+/// value the results stay results: an array is no operand of an operator
+/// there, and braces take the target (§10.8, §11.4.11).
+#[test]
+fn a_literal_predicate_is_not_taken_for_a_result_past_the_depth_limit() {
+    on_small_stack(|| {
+        let head = concat!(
+            "module leaf;\n",
+            "  wire [7:0] a [2]; wire x;\n",
+            "endmodule\n",
+            "module top(input d);\n",
+            "  leaf u(); wire [7:0] q [2], a [2], b [2];\n",
+        );
+        let array =
+            "an unpacked array concatenation (IEEE 1800 clause 10, §11.4.1) is not elaborated yet";
+        let missing = "the module `leaf` declares no `missing`";
+        let numeric =
+            "`u.a` is a value of type `logic [7:0] $ [0:1]`, which no numeric operator takes";
+        // `COND` is the long predicate. Each error is at the first place
+        // its text is written.
+        let rows = [
+            ("q", "\"x\" ? u.a : COND ? a : b", vec![]),
+            ("q", "\"x\" ? a : COND ? u.a : b", vec![]),
+            ("q", "COND ? u.a : \"x\" ? a : b", vec![]),
+            ("q", "(\"x\" ? u.a : COND ? a : b)", vec![]),
+            (
+                "u.a",
+                "\"x\" ? {} : COND ? a : b",
+                vec![("\"x\" ? {}", array)],
+            ),
+            ("u.a", "COND ? a : \"x\" ? {} : b", vec![("COND", array)]),
+            (
+                "u.missing",
+                "\"x\" ? {} : COND ? a : b",
+                vec![("missing", missing)],
+            ),
+            (
+                "u.x",
+                "\"x\" ? {} : COND ? d : d",
+                vec![("{}", EMPTY_BRACES)],
+            ),
+            // The long predicate itself still takes no array.
+            (
+                "q",
+                "\"x\" ? a : u.a ^ COND ? a : b",
+                vec![("u.a", numeric)],
+            ),
+        ];
+        for (target, value, errors) in rows {
+            for operators in [197, 198, 199, 256] {
+                let line = format!("  assign {target} = {value};");
+                let chain = format!("d{}", "^d".repeat(operators));
+                let found = systemverilog(&format!(
+                    "{head}{}\nendmodule\n",
+                    line.replace("COND", &chain)
+                ));
+                let expected: Vec<String> = errors
+                    .iter()
+                    .map(|&(at, message)| {
+                        let column = line.find(at).unwrap() + 1;
+                        format!("top.sv:6:{column}: error: {message}")
+                    })
+                    .collect();
+                let rendered = found.render();
+                let lines: Vec<&str> = rendered.lines().collect();
+                assert_eq!(
+                    lines, expected,
+                    "`{target}` = `{value}` with {operators} operators"
+                );
+            }
+        }
+    });
+}
+
 /// A chain keeps the grouping it is written with, and what elaboration does
 /// not read in it is reported in the order it is written.
 #[test]

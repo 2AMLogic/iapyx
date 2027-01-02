@@ -79,7 +79,7 @@ pub use data_type::{
 pub use diagnostics::Diagnostics;
 pub(crate) use evaluator::{Context as EvaluationContext, LookupSite, SELF};
 pub use evaluator::{Evaluator, Options};
-pub(crate) use expr::{index_number, indexed_width_error, reversed_part_select, Index};
+pub(crate) use expr::{index_number, indexed_width_error, operands, reversed_part_select, Index};
 pub use iapyx_value::Sign;
 pub(crate) use operators::compound_step;
 pub use scope::{Binding, IteratorElement, IteratorIndex, MapScope, Resolver};
