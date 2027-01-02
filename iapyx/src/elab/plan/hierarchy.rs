@@ -2466,18 +2466,23 @@ impl Builder {
         self.elab_items(design, id, items);
     }
 
-    /// The declaring instance and header of a local target, walking out
-    /// of any intervening generate blocks (§23.4, §24.3, §25.3).
+    /// The instance that encloses a scope, across any generate blocks.
+    fn declaring_instance(&self, scope: ScopeId) -> Option<(ScopeId, usize)> {
+        let owner =
+            std::iter::successors(Some(scope), |&id| self.scopes[id].scope.lexical_parent())
+                .last()?;
+        Some((owner, self.scopes[owner].definition?))
+    }
+
+    /// The declaring instance and header of a local target (§23.4, §24.3, §25.3).
     fn nested_target<'a>(
         &self,
         design: &'a Plan,
         scope: ScopeId,
         name: &str,
     ) -> Option<(ScopeId, &'a [crate::design::Port])> {
-        let owner =
-            std::iter::successors(Some(scope), |&id| self.scopes[id].scope.lexical_parent())
-                .last()?;
-        let definition = &design.definitions[self.scopes[owner].definition?];
+        let (owner, id) = self.declaring_instance(scope)?;
+        let definition = &design.definitions[id];
         Some((owner, definition.nested_ports.get(name)?))
     }
 

@@ -30,6 +30,17 @@ use crate::typing::data_type::{ArrayDimension, DataType};
 use crate::typing::scope::{identifier_key, DelayCorner};
 use iapyx_value::Sign;
 
+/// The lifetime written on a module header, subroutine or variable. An
+/// omitted lifetime inherits the enclosing default (IEEE 1800 §6.21).
+pub(super) fn automatic_lifetime(node: &SyntaxNode) -> Option<bool> {
+    node.children_with_tokens()
+        .find_map(|part| match part.kind() {
+            KW_automatic => Some(true),
+            KW_static => Some(false),
+            _ => None,
+        })
+}
+
 /// What one declaration says about the object it names.
 #[derive(Clone, Debug)]
 pub(crate) struct View {

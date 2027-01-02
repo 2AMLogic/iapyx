@@ -1,10 +1,56 @@
 //! The undeclared count of a replication that repeats a local of a task, of
 //! a function or of a named block of a task, in a port connection (#1552).
-//! Where the local is a string the count declares an implicit net (IEEE
-//! 1800-2017 §6.10, §6.16); where it is packed the count is a constant
+//! For an accessible string the count declares an implicit net (IEEE
+//! 1800-2017 §6.10, §6.16). For a packed operand the count is a constant
 //! expression (§11.4.12.1), which declares none.
 
 use super::*;
+
+/// The static task's automatic local has no hierarchical name (§6.21).
+/// Icarus Verilog rejects the lifetime override. Verilator issues an
+/// implicit-net warning before stopping with an internal fault.
+#[test]
+fn a_replication_cannot_reach_an_automatic_string_of_a_static_task() {
+    let source = concat!(
+        "module leaf(input var string p); endmodule\n",
+        "module top;\n",
+        "  task static child; automatic string s; begin end endtask\n",
+        "  leaf v(.p({m{child.s}}));\n",
+        "  localparam int W = $bits(m);\n",
+        "endmodule\n",
+    );
+    let parsed = Language::SystemVerilog.parse(source);
+    let found = elaborate(vec![SourceFile::new("top.sv", parsed)], None);
+    assert!(found.design.find("top.m").is_none());
+    assert!(
+        found
+            .render()
+            .contains("`s` is an automatic variable of a task"),
+        "{}",
+        found.render()
+    );
+
+    let work = Scratch::new("iapyx-elab", "automatic-string-count");
+    let file = work.path().join("top.sv");
+    fs::write(&file, source).expect("the source");
+    for (simulator, _, version) in references() {
+        let (accepted, printed) = read_by(simulator, Language::SystemVerilog, &file);
+        let at = format!("{simulator} {version} accepted {accepted}: {printed}");
+        assert!(!accepted, "{at}");
+        if simulator == "iverilog" {
+            assert!(
+                printed.contains("Overriding the default variable lifetime"),
+                "{at}"
+            );
+        } else {
+            assert!(
+                printed.contains("IMPLICIT") && printed.contains("'m'"),
+                "{at}"
+            );
+            assert!(printed.contains("internal fault"), "{at}");
+        }
+    }
+}
 
 /// Verilator declares a net for the count of a string and of a packed
 /// local of a task or a function alike, and does not find a named block of

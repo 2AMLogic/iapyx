@@ -5482,15 +5482,18 @@ fn check_shadowed_count(found: &Elaborated, scope: &str, operand: &str, string: 
         .expr
         .unwrap();
     let target = object(found, operand);
+    let element = found.design.r#type(found.design.object(target).ty).element;
     let width = value_of(found, &format!("{scope}.W"));
     let generated = found.design.find(&format!("{scope}.one.y"));
     if string {
+        assert_eq!(element, Element::String, "{operand}");
         assert!(found.diagnostics.is_empty(), "{}", found.render());
         assert!(is_the_implicit_wire(found, &count));
         assert_eq!(operands(found, actual), [object(found, &count), target]);
         assert_eq!(width, Some(int_const(1)));
         assert!(generated.is_some());
     } else {
+        assert_eq!(element, Element::Logic, "{operand}");
         let unknown = "`m` is not a name this scope knows";
         assert_eq!(
             errors_at(found),
@@ -5655,6 +5658,111 @@ fn a_hierarchical_replication_types_every_variable_of_a_subroutine() {
             check_shadowed_count(&found, "top.u", &format!("top.u.{path}"), string);
         }
     }
+}
+
+/// The declaration of `s` sees only the declarations above it (IEEE 1800
+/// §23.9). An argument completed in the body has its final type from the
+/// first of its two declarations (§13.3, §13.4).
+#[test]
+fn a_hierarchical_replication_reads_a_subroutine_argument_in_source_order() {
+    for (body, local) in [
+        ("var type(a) s; input TYPE a;", false),
+        ("var type(a) s; input a; TYPE a;", false),
+        ("input TYPE b, a; var type(a) s;", true),
+        ("input a; var type(a) s; TYPE a;", true),
+        ("TYPE a; var type(a) s; input a;", true),
+    ] {
+        for (outer, inner) in [("logic", "string"), ("string", "logic")] {
+            let found = systemverilog(&format!(
+                "module leaf(input var string p); endmodule
+                 module top;
+                   {outer} a;
+                   task child; {} endtask
+                   leaf v(.p({{m{{child.s}}}}));
+                   {COUNT_QUERIES}
+                 endmodule",
+                body.replace("TYPE", inner)
+            ));
+            let string = (if local { inner } else { outer }) == "string";
+            check_shadowed_count(&found, "top", "top.child.s", string);
+        }
+    }
+}
+
+/// The use in the argument or local precedes the declaration in `g`, so
+/// it reads the enclosing module's `a` (IEEE 1800 §23.9).
+#[test]
+fn a_hierarchical_replication_skips_a_later_declaration_around_a_subroutine() {
+    for task in [
+        "task child(input type(a) s); endtask",
+        "task child; var type(a) s; endtask",
+    ] {
+        for (outer, later) in [("logic", "string"), ("string", "logic")] {
+            let found = systemverilog(&format!(
+                "module leaf(input var string p); endmodule
+                 module top;
+                   {outer} a;
+                   if (1) begin : g
+                     {task}
+                     {later} a;
+                   end
+                   leaf v(.p({{m{{g.child.s}}}}));
+                   {COUNT_QUERIES}
+                 endmodule"
+            ));
+            check_shadowed_count(&found, "top", "top.g.child.s", outer == "string");
+        }
+    }
+}
+
+/// No hierarchical reference can reach an automatic local, even when
+/// nothing calls its subroutine. It still hides the enclosing string (§6.21,
+/// §23.6, §23.8).
+#[test]
+fn a_hierarchical_replication_cannot_read_an_automatic_local() {
+    for (module, declaration) in [
+        (
+            "",
+            "task static child; automatic string s; begin end endtask",
+        ),
+        ("", "function void child; automatic string s; endfunction"),
+        ("", "task automatic child; string s; endtask"),
+        ("automatic", "task child; string s; endtask"),
+    ] {
+        let found = systemverilog(&format!(
+            "module source; string s; endmodule
+             module leaf(input var string p); endmodule
+             module {module} wrap;
+               {declaration}
+               leaf v(.p({{m{{child.s}}}}));
+               localparam int W = $bits(m);
+             endmodule
+             module top; source child(); wrap u(); endmodule"
+        ));
+        let local = found.design.object(object(&found, "top.u.child.s"));
+        assert_eq!(found.design.r#type(local.ty).element, Element::String);
+        assert!(local.automatic, "{declaration}");
+        assert!(found.design.find("top.u.m").is_none(), "{}", found.render());
+        assert_eq!(value_of(&found, "top.u.W"), None);
+        let errors = errors_at(&found);
+        assert_eq!(errors.len(), 3, "{}", found.render());
+        assert_eq!(errors[0], ("m", "nothing declares `m`"));
+        assert_eq!(errors[1].0, "s");
+        assert!(errors[1].1.contains("no hierarchical name reaches it"));
+        assert_eq!(errors[2], ("m", "`m` is not a name this scope knows"));
+    }
+
+    // The explicit static lifetime overrides the module default.
+    let found = systemverilog(&format!(
+        "module leaf(input var string p); endmodule
+         module automatic top;
+           task static child; string s; endtask
+           leaf v(.p({{m{{child.s}}}}));
+           {COUNT_QUERIES}
+         endmodule"
+    ));
+    assert!(!found.design.object(object(&found, "top.child.s")).automatic);
+    check_shadowed_count(&found, "top", "top.child.s", true);
 }
 
 /// An upward search passes a subroutine of an enclosing scope that does

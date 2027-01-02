@@ -1,7 +1,7 @@
-- An undeclared count of a string replication in a port connection now
-  declares its implicit net also where the string is a local, an argument or
-  the return variable of a task or a function, or a local of a named block in
-  one, as in `leaf v(.p({m{child.s}}));` with `task child; string s;` (IEEE
-  1800-2017 §6.10, §6.16, §23.6). A packed one under the same path as a
-  string of an enclosing instance is the nearer of the two, and its count
-  declares no net.
+- In a port connection such as `leaf v(.p({m{child.s}}));`, the count
+  `m` now declares an implicit net when `child.s` names a static string
+  in a task, function or named block (IEEE 1800-2017 §6.10, §6.16, §23.6).
+  This includes arguments and function return variables. A nearer packed
+  local hides an enclosing string and the count declares no net. A
+  hierarchical reference to an automatic local is rejected even when no
+  call reaches the subroutine.

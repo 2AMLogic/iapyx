@@ -11,7 +11,7 @@
 //! hierarchy is built again with the net declared where it is written, so
 //! the type queries after it read it.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 
 use iapyx_syntax::ast::{self, AstNode, GenerateKind, Item};
 use iapyx_syntax::SyntaxKind::*;
@@ -25,11 +25,12 @@ use super::{
 };
 use crate::connections::{match_connections, Reached};
 use crate::design::{GateKind, Loc, Port};
+use crate::elab::decl::automatic_lifetime;
 use crate::elab::hierarchical::{path_starts, PathStart};
 use crate::elab::{expr, items::gate_drives, ImplicitNets};
 use crate::typing::data_type::DataType;
 use crate::typing::scope::{identifier_key, Binding};
-use crate::typing::{Diagnostics, Evaluator, MapScope, Resolver, SELF};
+use crate::typing::{Evaluator, MapScope, Resolver, SELF};
 
 impl Builder {
     /// Classify all pending replications against the same built hierarchy.
@@ -311,6 +312,11 @@ impl Context<'_> {
         let key = identifier_key(object.first_token_text()?);
         let at = loc(self.builder.file(self.scope), path.text_range());
         let target = self.value_scope(from_root, &segments, key, at)?;
+        let automatic = !target.blocks.is_empty()
+            && self
+                .builder
+                .declaring_instance(target.id)
+                .is_some_and(|(_, id)| self.design.definitions[id].automatic);
         let mut within = Context {
             builder: &mut *self.builder,
             design: self.design,
@@ -319,7 +325,7 @@ impl Context<'_> {
         };
         const_fn::inspect_in_building(&mut within, &[], |evaluator| {
             if !target.blocks.is_empty() {
-                return block_value_type(evaluator.scope, &target.blocks, key);
+                return block_value_type(evaluator, &target.blocks, key, automatic);
             }
             match evaluator.scope.lookup(&[key])? {
                 Binding::Function(function) => Some(evaluator.function_return_type(&function)),
@@ -525,21 +531,25 @@ fn return_variable(function: &ast::FunctionDecl) -> Option<&str> {
 }
 
 fn block_declares(block: &SyntaxNode, key: &str) -> bool {
-    subroutine(block).is_some_and(|function| {
-        return_variable(&function).map(identifier_key) == Some(key)
-            || function
-                .ports()
-                .any(|port| port.name().map(identifier_key) == Some(key))
-    }) || block_items(block).any(|(_, item)| item.child_text(NAME).map(identifier_key) == Some(key))
+    subroutine(block)
+        .is_some_and(|function| return_variable(&function).map(identifier_key) == Some(key))
+        || block_items(block)
+            .any(|(_, item)| item.child_text(NAME).map(identifier_key) == Some(key))
 }
 
+/// Walk the header and body in source order. A single direction declaration
+/// can contain several TF_PORTs. Verilog-2005 writes the name directly on
+/// the port, SystemVerilog inside its declarator.
 fn block_items(block: &SyntaxNode) -> impl Iterator<Item = (SyntaxNode, SyntaxNode)> + '_ {
     block
-        .child_nodes(BLOCK_ITEM)
-        .filter_map(|item| item.child_after_attributes())
+        .child_nodes(ARG_LIST)
+        .chain(block.child_nodes(BLOCK_ITEM))
+        .flat_map(|item| item.children())
         .flat_map(|decl| {
+            let bare = decl.kind() == TF_PORT && decl.child_node(NAME).is_some();
             decl.child_nodes(DECL_ITEM)
                 .chain(decl.child_nodes(PARAM_ASSIGN))
+                .chain(bare.then(|| decl.clone()))
                 .map(move |item| (decl.clone(), item))
         })
 }
@@ -559,70 +569,92 @@ impl Resolver for BlockNames<'_> {
     }
 }
 
+/// Read a local in the hierarchy evaluator so that a reference to an
+/// enclosing name uses the position of the reference (IEEE 1800 §23.9).
+fn local_binding(evaluator: &mut Evaluator<'_>, decl: SyntaxNode, item: &SyntaxNode) -> Binding {
+    let ty = evaluator.type_in(&decl);
+    match decl.kind() {
+        VAR_DECL => Binding::variable(evaluator.with_dimensions(
+            &ty.unwrap_or_else(DataType::logic),
+            &ast::DeclItem::from_syntax(item.clone()),
+        )),
+        PARAM_DECL => {
+            let assign = ast::ParamAssign::from_syntax(item.clone());
+            evaluator
+                .parameter(
+                    &assign,
+                    ty.as_ref(),
+                    None,
+                    ast::ParamDecl::from_syntax(decl).is_type(),
+                )
+                .map(|(_, binding)| binding)
+                .unwrap_or_else(|| Binding::variable(DataType::Error))
+        }
+        _ => Binding::variable(DataType::Error),
+    }
+}
+
 /// Type the declarations of nested scopes in source order. An earlier local
 /// can supply a type or bound and hide an instance declaration of its name.
-/// The arguments of a subroutine and its return variable come first, and
-/// their types include what a declaration of the body completes them with.
-fn block_value_type(outer: &dyn Resolver, blocks: &[SyntaxNode], key: &str) -> Option<DataType> {
+/// An argument has its completed type from the first of its declarations,
+/// whichever of the direction and the variable stands first (§13.3, §23.9).
+fn block_value_type(
+    outer: &mut Evaluator<'_>,
+    blocks: &[SyntaxNode],
+    key: &str,
+    mut automatic: bool,
+) -> Option<DataType> {
     let mut scope = BlockNames {
-        outer,
+        outer: outer.scope,
         locals: MapScope::new(),
     };
-    let mut diagnostics = Diagnostics::new();
     for block in blocks {
-        let mut declared = HashSet::new();
-        if let Some(function) = subroutine(block) {
-            let mut evaluator = Evaluator::new(&scope, &mut diagnostics);
-            let arguments = evaluator.argument_types(block);
-            let returned =
-                return_variable(&function).map(|_| evaluator.function_return_type(&function));
-            for (port, argument) in function.ports().zip(arguments) {
+        let mut arguments = HashMap::new();
+        let routine = subroutine(block);
+        if let Some(function) = &routine {
+            // As in lowering's refuse_automatic, no hierarchical name can
+            // reach an object of an automatic task or function (§6.21).
+            automatic = automatic_lifetime(block).unwrap_or(automatic);
+            if automatic {
+                return None;
+            }
+            for (port, argument) in function.ports().zip(outer.argument_types(block)) {
                 if let Some(name) = port.name() {
-                    if declared.insert(identifier_key(name).to_owned()) {
-                        let ty = argument.ty.unwrap_or(DataType::Error);
-                        scope.locals.insert(name, Binding::variable(ty));
-                    }
+                    arguments
+                        .entry(identifier_key(name).to_owned())
+                        .or_insert(argument.ty.unwrap_or(DataType::Error));
                 }
             }
-            if let (Some(name), Some(ty)) = (function.name(), returned) {
-                if declared.insert(identifier_key(name).to_owned()) {
-                    scope.locals.insert(name, Binding::variable(ty));
+            if let Some(name) = return_variable(function) {
+                let ty = outer.function_return_type(function);
+                if identifier_key(name) == key && Some(block) == blocks.last() {
+                    return Some(ty);
                 }
-            }
-            if Some(block) == blocks.last() && declared.contains(key) {
-                return scope.locals.lookup(&[key])?.ty().cloned();
+                scope.locals.insert(name, Binding::variable(ty));
             }
         }
         for (decl, item) in block_items(block) {
             let Some(name) = item.child_text(NAME) else {
                 continue;
             };
-            // This completes an argument or the return variable.
-            if declared.contains(identifier_key(name)) {
+            // A second declaration completes an argument or the result.
+            // An inner block can shadow either of them.
+            if routine.is_some() && scope.locals.get(name).is_some() {
                 continue;
             }
-            let mut evaluator = Evaluator::new(&scope, &mut diagnostics);
-            let ty = evaluator.type_in(&decl);
-            let binding = match decl.kind() {
-                VAR_DECL => Binding::variable(evaluator.with_dimensions(
-                    &ty.unwrap_or_else(DataType::logic),
-                    &ast::DeclItem::from_syntax(item.clone()),
-                )),
-                PARAM_DECL => {
-                    let assign = ast::ParamAssign::from_syntax(item.clone());
-                    evaluator
-                        .parameter(
-                            &assign,
-                            ty.as_ref(),
-                            None,
-                            ast::ParamDecl::from_syntax(decl).is_type(),
-                        )
-                        .map(|(_, binding)| binding)
-                        .unwrap_or_else(|| Binding::variable(DataType::Error))
+            let target = identifier_key(name) == key && Some(block) == blocks.last();
+            let binding = if let Some(ty) = arguments.remove(identifier_key(name)) {
+                Binding::variable(ty)
+            } else {
+                if target
+                    && decl.kind() == VAR_DECL
+                    && automatic_lifetime(&decl).unwrap_or(automatic)
+                {
+                    return None;
                 }
-                _ => Binding::variable(DataType::Error),
+                local_binding(&mut outer.in_scope(&scope), decl, &item)
             };
-            if identifier_key(name) == key && Some(block) == blocks.last() {
+            if target {
                 return binding.ty().cloned();
             }
             scope.locals.insert(name, binding);

@@ -8,7 +8,7 @@ use iapyx_syntax::ast::{self, AstNode};
 use iapyx_syntax::SyntaxKind::*;
 use iapyx_syntax::{SyntaxElement, SyntaxNode};
 
-use super::decl::{Scan, View};
+use super::decl::{automatic_lifetime, Scan, View};
 use super::hierarchical::{Braces, Typed};
 use super::{direction_of, plan, Ctx, Elaborator, NonValueName};
 use crate::body_rules::{self, Body, Rule};
@@ -197,8 +197,6 @@ fn body_kind(node: &SyntaxNode) -> (&'static str, &'static str) {
 /// Whether a declaration is a task, and what its header says.
 struct Header {
     name: Option<String>,
-    /// The lifetime keyword written in the header.
-    lifetime: Option<&'static str>,
     task: bool,
     /// The arguments an ANSI-style header lists; `None` when the
     /// arguments are declared in the body.
@@ -207,20 +205,11 @@ struct Header {
 
 impl Header {
     fn read(node: &SyntaxNode) -> Self {
-        let lifetime = node
-            .children_with_tokens()
-            .take_while(|element| element.kind() != NAME)
-            .find_map(|element| match element.kind() {
-                KW_automatic => Some("automatic"),
-                KW_static => Some("static"),
-                _ => None,
-            });
         let ports = node.child_node(ARG_LIST).map(ast::ArgList::from_syntax);
         if node.kind() == TASK_DECL {
             let decl = ast::TaskDecl::from_syntax(node.clone());
             Self {
                 name: decl.name().map(str::to_owned),
-                lifetime,
                 task: true,
                 ports,
             }
@@ -228,7 +217,6 @@ impl Header {
             let decl = ast::FunctionDecl::from_syntax(node.clone());
             Self {
                 name: decl.name().map(str::to_owned),
-                lifetime,
                 task: false,
                 ports,
             }
@@ -254,7 +242,7 @@ fn body_names(node: &SyntaxNode) -> HashSet<String> {
 }
 
 /// The variable a declaration of the body declares with the type of `view`.
-fn variable(ctx: Ctx, name: &str, view: &View) -> Object {
+fn variable(ctx: Ctx, name: &str, view: &View, automatic: bool) -> Object {
     Object {
         name: name.to_owned(),
         scope: ctx.scope,
@@ -262,7 +250,7 @@ fn variable(ctx: Ctx, name: &str, view: &View) -> Object {
         ty: view.ty,
         port: None,
         implicit: false,
-        automatic: false,
+        automatic,
         net: None,
         loc: view.loc,
     }
@@ -621,18 +609,7 @@ impl Elaborator<'_> {
             });
             SubroutineKind::Function { returns }
         };
-        let def = self.design().instance(ctx.instance).def;
-        let inherited = header.lifetime.is_none()
-            && self.modules[def.index()]
-                .as_ref()
-                .and_then(ast::ModuleDecl::header)
-                .is_some_and(|header| {
-                    header
-                        .syntax()
-                        .children_with_tokens()
-                        .any(|part| part.kind() == KW_automatic)
-                });
-        let automatic = inherited || header.lifetime == Some("automatic");
+        let automatic = automatic_lifetime(node).unwrap_or_else(|| self.automatic_scope(ctx));
         let signature_diagnostics = self.held_diagnostics();
         let returns = match kind {
             SubroutineKind::Function { returns } => returns,
@@ -1458,9 +1435,7 @@ impl Elaborator<'_> {
             match decl.kind() {
                 VAR_DECL => {
                     let initialized = initializers.len();
-                    let explicit_static = decl
-                        .children_with_tokens()
-                        .any(|part| part.kind() == KW_static);
+                    let lifetime = automatic_lifetime(&decl);
                     let views = self.declaration_views(ctx, &decl);
                     for (name, view) in views {
                         let written = decl
@@ -1505,7 +1480,12 @@ impl Elaborator<'_> {
                                 Some(object)
                             }
                             None => {
-                                let object = self.declare(variable(ctx, &name, &view));
+                                let object = self.declare(variable(
+                                    ctx,
+                                    &name,
+                                    &view,
+                                    lifetime.unwrap_or(automatic),
+                                ));
                                 declared_variables.extend(object);
                                 object
                             }
@@ -1523,7 +1503,7 @@ impl Elaborator<'_> {
                         }
                     }
                     let diagnostics = self.take_diagnostics_from(held);
-                    if explicit_static && initializers.len() > initialized {
+                    if lifetime == Some(false) && initializers.len() > initialized {
                         startup.extend(diagnostics);
                     } else {
                         declarations.extend(diagnostics);

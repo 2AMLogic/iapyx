@@ -1847,9 +1847,8 @@ impl Elaborator<'_> {
 
     /// An object of an automatic task or function has no hierarchical name,
     /// a `static` variable of one included (IEEE 1364-2005 §10.2.1; IEEE
-    /// 1800 §6.21, §23.6), and neither has an automatic variable of a
-    /// block, whose references stand where it is in scope. Says whether it
-    /// reported one.
+    /// 1800 §6.21, §23.6), and neither has an automatic local of a static
+    /// subroutine or a block. Says whether it reported one.
     fn refuse_automatic(&mut self, tree: &Tree, object: ObjectId, loc: Loc) -> bool {
         let object = self.design().object(object);
         let Some(subroutine) = self
@@ -1861,9 +1860,10 @@ impl Elaborator<'_> {
                 return false;
             }
             let message = format!(
-                "`{}` is an automatic variable of a block: no hierarchical name reaches it (IEEE \
+                "`{}` is an automatic variable of a {}: no hierarchical name reaches it (IEEE \
                  1800 §6.21)",
-                object.name
+                object.name,
+                self.scope_kind(tree, object.scope)
             );
             let declared = object.loc;
             self.report(
