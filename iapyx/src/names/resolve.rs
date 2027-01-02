@@ -17203,13 +17203,7 @@ impl Builder {
                             ScopeKind::GenerateBlock | ScopeKind::GenerateLoop
                         )
                     })
-                    .filter_map(|scope| {
-                        self.scopes[scope]
-                            .name
-                            .as_ref()
-                            .or_else(|| self.generate_names.get(&scope))
-                            .map(String::as_str)
-                    });
+                    .filter_map(|scope| self.scopes[scope].name.as_deref());
             names.extend(blocks);
             instance = node.parent.unwrap_or(ROOT);
         }

@@ -21,14 +21,16 @@ pub(super) struct ActiveBody {
     /// that repeats its declaration. The parameters of a scope give the
     /// constant expressions written in it their values (§23.3.3.5).
     scopes: Vec<plan::ScopeId>,
-    blocks: HashMap<(ScopeKind, TextRange), String>,
+    /// The generate blocks active in the instance, by the kind of their
+    /// scope and the range of their construct.
+    active_blocks: HashSet<(ScopeKind, TextRange)>,
     children: HashMap<TextRange, ActiveBody>,
     incomplete_generates: HashSet<TextRange>,
 }
 
 impl ActiveBody {
     pub(super) fn generate_activity(&self, kind: ScopeKind, source: TextRange) -> Option<bool> {
-        if self.blocks.contains_key(&(kind, source)) {
+        if self.active_blocks.contains(&(kind, source)) {
             Some(true)
         } else if self
             .incomplete_generates
@@ -59,9 +61,7 @@ impl ActiveBody {
                     } else {
                         ScopeKind::GenerateBlock
                     };
-                    self.blocks
-                        .entry((kind, range))
-                        .or_insert_with(|| scope.identifier().to_owned());
+                    self.active_blocks.insert((kind, range));
                     self.collect(plan, id);
                 }
                 plan::ScopeKind::Instance { .. } => {
@@ -392,13 +392,11 @@ impl Builder {
                 continue;
             }
             if let (Some(body), Some(source)) = (body, self.generate_sources.get(&scope)) {
-                let Some(name) = body.blocks.get(&(self.scopes[scope].kind, *source)) else {
+                if !body
+                    .active_blocks
+                    .contains(&(self.scopes[scope].kind, *source))
+                {
                     continue;
-                };
-                if self.scopes[scope].name.is_none() {
-                    self.generate_names
-                        .entry(scope)
-                        .or_insert_with(|| name.clone());
                 }
             }
             self.sites_of[scope].push(id);
