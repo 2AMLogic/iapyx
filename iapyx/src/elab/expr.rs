@@ -26,7 +26,8 @@ use crate::typing::system::{
 };
 use crate::typing::{
     indexed_width_error, operands as written_operands, replication_count_error, zero_count_select,
-    Evaluator, Index, WrittenCast, EMPTY_BRACES, NO_POSITIVE_OPERAND, UNREAD_AGGREGATE_CAST,
+    Evaluator, Index, OperandUse, WrittenCast, EMPTY_BRACES, NO_POSITIVE_OPERAND,
+    UNREAD_AGGREGATE_CAST,
 };
 
 /// An operand of a chain of operators, read on its own.
@@ -35,9 +36,17 @@ struct Operand {
     /// An operator takes its value, which is then no unpacked aggregate.
     numeric: bool,
     before_target: bool,
-    /// It is evaluated whatever the other operands are: no branch of a `?:`
-    /// and no right-hand side of a logical operator (IEEE 1800-2017 §11.3.5).
-    runs: bool,
+    /// The innermost [`Guard`] it stands behind, by index.
+    guard: Option<usize>,
+}
+
+/// What decides whether an operand of a constant is evaluated (IEEE
+/// 1800-2017 §11.3.5), inside the guard `outer`.
+struct Guard {
+    outer: Option<usize>,
+    /// The condition of a `?:`, and whether the operand is in the arm a true
+    /// one takes. `None` for the right-hand side of a logical operator.
+    arm: Option<(SyntaxNode, bool)>,
 }
 
 /// How an expression is read as the source of an assignment (IEEE 1800
@@ -2196,7 +2205,8 @@ impl Elaborator<'_> {
     /// `lowered` are in the order of the source. Before its target resolves,
     /// the empty braces that target reaches through the results of `?:` are
     /// left to the check that waits (§10.8). The operands of a constant are
-    /// constant too, in a branch that is not taken as well (§11.2.1).
+    /// read as constant, as far as the evaluator reads them so within its
+    /// limit ([`OperandUse`]).
     pub(super) fn type_operands(
         &self,
         ctx: Ctx,
@@ -2205,12 +2215,14 @@ impl Elaborator<'_> {
         lowered: plan::Lowered<'_>,
         read: &Read<'_>,
     ) -> (Vec<Diagnostic>, Vec<Diagnostic>) {
+        let constant = matches!(read, Read::Constant);
         let mut operands = Vec::new();
+        let mut guards: Vec<Guard> = Vec::new();
         let mut pending = vec![Operand {
             node: value.clone(),
             numeric: false,
             before_target: matches!(read, Read::BeforeTarget),
-            runs: true,
+            guard: None,
         }];
         while let Some(operand) = pending.pop() {
             if !is_grouping(&operand.node) && !is_operation(&operand.node) {
@@ -2221,7 +2233,7 @@ impl Elaborator<'_> {
                 node,
                 numeric,
                 before_target,
-                runs,
+                guard,
             } = operand;
             let logical = node.kind() == BINARY_EXPR
                 && matches!(
@@ -2237,6 +2249,7 @@ impl Elaborator<'_> {
                 _ => None,
             };
             let from = pending.len();
+            let mut condition_node = None;
             // A string literal is a token. It has no type to check here, and
             // it still holds its place among the operands.
             for (position, child) in written_operands(&node).into_iter().enumerate() {
@@ -2246,12 +2259,24 @@ impl Elaborator<'_> {
                 // The condition of `?:` is numeric, and its two values are
                 // what the whole expression is. They alone take its target.
                 let condition = node.kind() == CONDITIONAL_EXPR && position == 0;
-                let skippable = logical || node.kind() == CONDITIONAL_EXPR;
+                if condition {
+                    condition_node = Some(child.clone());
+                }
+                let arm = condition_node
+                    .clone()
+                    .filter(|_| !condition)
+                    .map(|condition| (condition, position == 1));
+                let guard = if constant && (arm.is_some() || logical && position > 0) {
+                    guards.push(Guard { outer: guard, arm });
+                    Some(guards.len() - 1)
+                } else {
+                    guard
+                };
                 pending.push(Operand {
                     node: child,
                     numeric: numeric_operands.unwrap_or(condition || numeric),
                     before_target: before_target && numeric_operands.is_none() && !condition,
-                    runs: runs && !(skippable && position > 0),
+                    guard,
                 });
             }
             // Diagnostics come in the order of the source.
@@ -2270,13 +2295,30 @@ impl Elaborator<'_> {
                     let hierarchical = evaluator.hierarchical;
                     let before =
                         |at| hierarchical.partition_point(|(name, _)| name.text_range().start < at);
+                    // An outer guard comes before those inside it.
+                    let mut uses: Vec<OperandUse> = Vec::with_capacity(guards.len());
+                    for Guard { outer, arm } in &guards {
+                        let outer = outer.map_or(OperandUse::Evaluated, |outer| uses[outer]);
+                        uses.push(match arm {
+                            _ if outer == OperandUse::Untaken => outer,
+                            None => OperandUse::Skipped,
+                            Some((condition, then)) => match evaluator.condition_truth(condition) {
+                                Some(truth) if truth == *then => outer,
+                                Some(_) => OperandUse::Untaken,
+                                None => OperandUse::Skipped,
+                            },
+                        });
+                    }
                     for operand in &operands {
                         let node = &operand.node;
                         let range = node.text_range();
                         evaluator.hierarchical =
                             &hierarchical[before(range.start)..before(range.end)];
-                        types.push(if matches!(read, Read::Constant) {
-                            evaluator.check_constant_operand(node, operand.runs)
+                        types.push(if constant {
+                            let used = operand
+                                .guard
+                                .map_or(OperandUse::Evaluated, |guard| uses[guard]);
+                            evaluator.check_constant_operand(node, used)
                         } else if operand.before_target {
                             evaluator.type_before_target(node)
                         } else {

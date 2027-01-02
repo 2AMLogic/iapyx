@@ -79,7 +79,7 @@ pub use data_type::{
 };
 pub(crate) use declaration::TYPE_OPERATOR_RANGE;
 pub use diagnostics::Diagnostics;
-pub(crate) use evaluator::{Context as EvaluationContext, LookupSite, SELF};
+pub(crate) use evaluator::{Context as EvaluationContext, LookupSite, OperandUse, SELF};
 pub use evaluator::{Evaluator, Options};
 pub(crate) use expr::{
     index_number, indexed_width_error, operands, packed_select_type, reversed_part_select, Index,

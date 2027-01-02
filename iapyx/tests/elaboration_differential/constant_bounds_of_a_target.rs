@@ -147,11 +147,16 @@ fn a_bound_of_a_target_past_the_depth_limit_is_read_as_a_constant() {
             }
         }
     }
-    // Verilator folds the arm away. iapyx reads both as constant at any
-    // depth, as it reads the bounds of a value.
     for additions in [0, 200] {
         let chain = "+0".repeat(additions);
-        refused_at_the_variable(&format!("initial v[(1 ? 2 : @d){chain}:0] = 1;"));
+        // The arm a known condition leaves is typed alone, at any depth.
+        for bound in ["(1 ? 2 : d)", "(0 ? d : 2)", "(1 ? (0 ? d : 2) : d)"] {
+            let item = format!("initial v[{bound}{chain}:0] = 1;");
+            assert_eq!(errors(&module(&item)), [], "{item}");
+        }
+        for bound in ["(1 ? @d : 2)", "(0 ? 2 : @d)", "(1 || @d)", "(P == 3 ? @d : 2)"] {
+            refused_at_the_variable(&format!("initial v[{bound}{chain}:0] = 1;"));
+        }
         refused_at_the_variable(&format!(
             "function automatic int f(input int x); f = x + @d; endfunction \
              initial v[f(0){chain}:0] = 1;"

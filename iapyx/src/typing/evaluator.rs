@@ -373,6 +373,20 @@ pub(super) type ArrayIterate<'a> = &'a dyn Fn(
     bool,
 ) -> Evaluated;
 
+/// What a constant expression makes of one of its operands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OperandUse {
+    /// Its value is read.
+    Evaluated,
+    /// It need not run, and its reads shall be constant all the same: the
+    /// right-hand side of a logical operator (IEEE 1800-2017 §11.4.7), and an
+    /// arm of a `?:` whose condition does not decide which one is read.
+    Skipped,
+    /// The arm a known condition leaves. It is typed, and the functions it
+    /// calls are checked (§11.4.11).
+    Untaken,
+}
+
 /// Value-dependent operands discovered while typing a skipped expression.
 #[derive(Default)]
 pub(super) struct SkippedReads {
@@ -973,16 +987,23 @@ impl<'a> Evaluator<'a> {
     }
 
     /// Reads `operand`, one of the operands of a constant expression that
-    /// nests past the depth limit, as constant on its own, and gives its
-    /// type. One that need not run is held to constant reads and is not
-    /// evaluated, as in an expression within the limit.
-    pub(crate) fn check_constant_operand(&mut self, operand: &SyntaxNode, runs: bool) -> DataType {
+    /// nests past the depth limit, as `used` says, and gives its type.
+    pub(crate) fn check_constant_operand(
+        &mut self,
+        operand: &SyntaxNode,
+        used: OperandUse,
+    ) -> DataType {
         let met = self.diags.undetermined_met();
-        let read = self.query(|this| {
-            if runs {
-                this.eval(operand, SELF, true)
-            } else {
-                this.skipped_logical_operand(&SyntaxElement::Node(operand.clone()))
+        let element = SyntaxElement::Node(operand.clone());
+        let read = self.query(|this| match used {
+            OperandUse::Evaluated => this.eval(operand, SELF, true),
+            OperandUse::Skipped => this.skipped_logical_operand(&element),
+            OperandUse::Untaken => {
+                let typed = this.eval(operand, SELF, false);
+                if typed.ty != DataType::Error && !this.check_untaken_expression(&element) {
+                    return Self::poison();
+                }
+                typed
             }
         });
         if self.diags.undetermined_met() != met {
