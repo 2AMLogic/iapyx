@@ -4508,7 +4508,7 @@ impl Frame<'_> {
     }
 
     /// An assignment to an assignment pattern (IEEE 1800-2017 §10.9): the
-    /// right-hand side is read once, in the type the pattern deconstructs,
+    /// right-hand side is read once, in the context of any written type,
     /// before any member is written, so `T'{b, a} = '{a, b};` swaps the
     /// two. Each member then takes the element at its position, in order,
     /// its own selects read where it is written.
@@ -4523,12 +4523,19 @@ impl Frame<'_> {
                 inner.check_pattern_target(pattern, Some(value))
             })
             .ok_or(())?;
-        let read_as = write.whole.as_ref().unwrap_or(&write.source);
-        let mut new = self.value_of(evaluator, value, Some(read_as))?;
-        if write.whole.is_some() {
-            new = pattern_target::as_many_bits(&write.source, &new, "the value")
-                .or_else(|message| report(evaluator, value.text_range(), message))?;
-        }
+        let new = if write.explicit {
+            let source = self
+                .read(evaluator, |inner| {
+                    inner
+                        .checked_assignment_source(value, &write.source, true)
+                        .value
+                })
+                .ok_or(())?;
+            pattern_target::as_many_bits(&write.source, &source, "the value")
+                .or_else(|message| report(evaluator, value.text_range(), message))?
+        } else {
+            self.value_of(evaluator, value, None)?
+        };
         self.store_elements(evaluator, &write, &new)
     }
 
@@ -4555,8 +4562,12 @@ impl Frame<'_> {
         for (member, element) in write.members.iter().zip(elements) {
             match member {
                 pattern_target::Member::Pattern(inner) => {
-                    let element = pattern_target::element_for(&inner.source, &element)
-                        .or_else(|message| report(evaluator, inner.at, message))?;
+                    let element = if inner.explicit {
+                        pattern_target::element_for(&inner.source, &element)
+                            .or_else(|message| report(evaluator, inner.at, message))?
+                    } else {
+                        element
+                    };
                     self.store_elements(evaluator, inner, &element)?;
                 }
                 pattern_target::Member::Variable(path) => {

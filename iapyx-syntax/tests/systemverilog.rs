@@ -3738,9 +3738,8 @@ fn a_pattern_target_takes_each_type_and_stands_where_a_target_does() {
         assert!(parsed.syntax().descendant(VAR_DECL).is_none(), "{source}");
 
         // The same lookahead runs after a comma in an assignment list.
-        let source = format!(
-            "module m; initial for (i = 0, {prefix}'{{a, b}} = c; i < 3; i++) ; endmodule"
-        );
+        let source =
+            format!("module m; initial for (i = 0, {prefix}'{{a, b}} = c; i < 3; i++) ; endmodule");
         let parsed = ok(&source);
         assert_eq!(pattern_targets(&parsed), targets[..1], "{source}");
         assert!(parsed.syntax().descendant(VAR_DECL).is_none(), "{source}");

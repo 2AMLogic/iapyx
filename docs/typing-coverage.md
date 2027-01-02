@@ -1465,7 +1465,8 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - a pattern that no assignment-like context gives a type has none (§10.9; §10.8 lists those contexts and admits no other), and is an error at the pattern: the value of a parameter written without a type, an operand of an operator, of `==` beside a value that has a type, of `inside`, of a concatenation, a replication or a stream, of a system function, of a select and of `type`, a condition, the selector and an item of a `case`, the right-hand side of a compound assignment, the operand of a cast, whatever the cast writes, and a branch of a conditional that is the value of a `default` entry, a default correspondence being no assignment-like context (§10.8). A pattern with its type written before it, `T'{...}`, has one wherever it stands;
 - a pattern for a union, unpacked, packed or tagged, is an error at the pattern: it gives values to the elements of an array or to the members of a structure (§10.9.1, §10.9.2), and a union is neither. A `default` that reaches a member that is a union gives it its value as an assignment does, which a packed union takes and an unpacked one does not (§10.9.2);
 - an assignment pattern is the target of a blocking assignment of a function body, `'{a, b} = c;` or after its type, `T'{a, b} = c;` (§10.9, A.6.7.1, A.8.5). It uses the positional notation and names at least one member. Each member is a variable, an element, a member or a select of one, or a pattern of such, of a bit-stream type (§6.24.3) that is assignment compatible with the element it takes and has as many bits. What a method gives, as `q.size` or `s.len` without parentheses, is no variable, and a member of a struct named `size` is one. A real is no bit-stream type, so it has no number of bits for a member to match, and no member takes one;
-- a pattern target after a type takes the elements of that type. The written type applies to the whole right-hand side, including patterns in conditional branches and `min:typ:max` corners (§10.8). An unbased unsized literal such as `'1` fills the packed target (§5.7.1). An integral value with a width of its own must have as many bits as the packed type, and a real, which has no such number, is an error. A pattern target without a type takes the elements of the right-hand side, which has a type of its own;
+- a pattern target after a type takes the elements of that type. The written type applies to the whole right-hand side, including patterns in conditional branches and `min:typ:max` corners (§10.8). An unbased unsized literal such as `'1` fills the packed target (§5.7.1). An integral value with a width of its own must have as many bits as the packed type, and a real, which has no such number, is an error. A pattern target without a type takes the elements of the right-hand side, which has a type of its own.
+- a bare pattern takes the selected queue in full, even inside an array whose unselected conditional arm has a tighter queue bound. A written queue bound is checked against the selected value (§7.10.3). A stream whose width depends on a `with` range (§11.4.14.4) is checked against the packed target before narrowing. Both checks use the value from the single evaluation of the right-hand side.
 - a constant function writes through a pattern target: the right-hand side is read once, before any member is written, so `T'{b, a} = '{a, b};` swaps the two (§10.4.1), and each member then takes the element at its position, in order. The elements of a dynamic array or of a queue are counted where the write runs. A count mismatch points to the pattern that receives that array or queue, even inside another pattern, or to the member of a fixed size that takes it (§7.6). A member whose own size is in its value has as many bits as its element after the write too: elements past the bound of a queue (§7.10.3) and zero bytes of a string (§6.16) are an error at the member where an ordinary assignment drops them, and so is a value with a type of its own that the type before the pattern would shorten. Where the types alone show that no value has the size, as for a string that takes a `bit`, the error is in a statement that does not run too.
 - each rule a pattern target breaks is an error at the member, the pattern or the value that breaks it, in a statement that does not run too, and an assignment operator or an increment on a pattern target is an error at the pattern. A nonblocking assignment stays refused in a constant function (§13.4.3)
 
@@ -1504,7 +1505,7 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - `no_pattern_parts`
 - `check_pattern_target`
 - `pattern_target_source`
-- `checked_assignment_type`
+- `checked_assignment_source`
 - `unbased_result`
 - `pattern_target_elements`
 - `pattern_target_member`
@@ -1531,6 +1532,9 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - `tests/typing_sv.rs::nested_pattern_targets_check_names_in_source_order`
 - `tests/typing_sv.rs::pattern_target_errors_locate_the_member_the_pattern_or_the_value`
 - `tests/typing_sv.rs::a_pattern_target_counts_the_elements_of_a_queue_where_it_runs`
+- `tests/typing_sv.rs::a_pattern_target_keeps_the_queue_the_conditional_selects`
+- `tests/typing_sv.rs::a_pattern_target_preserves_selected_queues_inside_arrays`
+- `tests/typing_sv.rs::a_pattern_target_checks_the_evaluated_stream_width`
 - `tests/typing_sv.rs::a_pattern_target_member_takes_as_many_elements_as_it_has`
 - `tests/typing_sv.rs::a_pattern_target_member_keeps_every_bit_of_its_element`
 - `tests/typing_sv.rs::a_pattern_target_member_is_no_method_result`

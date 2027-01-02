@@ -1063,27 +1063,36 @@ impl<'a> Evaluator<'a> {
     /// the target declares for them, and a `new` with a size at its top
     /// has its size and its value in parentheses typed.
     pub fn check_assignment(&mut self, expr: &SyntaxNode, target: &DataType) {
-        self.checked_assignment_type(expr, target);
+        self.checked_assignment_source(expr, target, false);
     }
 
-    /// The source type before conversion, with the assignment context still
-    /// available to patterns in conditional branches and min:typ:max corners.
-    pub(super) fn checked_assignment_type(
+    /// Read the source in its assignment context, before the final conversion.
+    /// A pattern target needs the complete value to check its size (§10.9),
+    /// even when a queue bound or a stream width is known only at the write.
+    pub(super) fn checked_assignment_source(
         &mut self,
         expr: &SyntaxNode,
         target: &DataType,
-    ) -> DataType {
-        self.query(|this| {
-            if let Some(result) = this.pattern_or_new(expr, Some(target), false) {
-                return result.ty;
+        want: bool,
+    ) -> Evaluated {
+        let met = self.diags.undetermined_met();
+        let source = self.query(|this| {
+            if let Some(result) = this.pattern_or_new(expr, Some(target), want) {
+                return result;
             }
             let result =
-                this.assignment_source(expr, Some(target), false, PatternOrigin::Expression);
-            if result.incompatible_assignment(target, false) {
+                this.assignment_source(expr, Some(target), want, PatternOrigin::Expression);
+            if result.incompatible_assignment(target, want) {
                 this.cannot_take(expr.text_range(), expr.text(), &result.ty, target);
+                return Self::poison();
             }
-            result.ty
-        })
+            result
+        });
+        if want && self.diags.undetermined_met() != met {
+            self.check_parameter_reads(expr, Some(target), true);
+            return Self::poison();
+        }
+        source
     }
 
     /// Report an incompatible assignment at its right-hand side.

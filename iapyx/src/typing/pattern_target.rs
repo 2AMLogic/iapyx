@@ -76,14 +76,14 @@ pub(crate) enum Member {
     Pattern(PatternWrite),
 }
 
-/// A pattern target that follows §10.9: the type its right-hand side is
-/// read in, and the member each of its elements is written to.
+/// A pattern target that follows §10.9, with the type it deconstructs
+/// and the member each of its elements is written to.
 pub(crate) struct PatternWrite {
     pub(crate) at: TextRange,
     pub(crate) source: DataType,
-    /// The type the value is read in before `source` takes it, where
-    /// `source` could drop a part of a value that has a type of its own.
-    pub(crate) whole: Option<DataType>,
+    /// Only a written type supplies an assignment context and converts the
+    /// value. An inferred type may carry an unselected arm's queue bound.
+    pub(crate) explicit: bool,
     pub(crate) members: Vec<Member>,
 }
 
@@ -106,10 +106,8 @@ impl Evaluator<'_> {
         value: Option<&SyntaxNode>,
     ) -> Option<PatternWrite> {
         let members = self.pattern_target_items(&target.pattern)?;
-        let (source, whole) = self.pattern_target_source(target, value)?;
-        let at = target.pattern.syntax().text_range();
-        let write = self.pattern_target_members(at, &members, source)?;
-        Some(PatternWrite { whole, ..write })
+        let source = self.pattern_target_source(target, value)?;
+        self.pattern_target_members(target, &members, source)
     }
 
     /// The members of a pattern target: at least one, each at its position
@@ -168,13 +166,12 @@ impl Evaluator<'_> {
 
     /// The type whose elements the members take: the one written before the
     /// apostrophe, which the whole right-hand side is assigned to, or else
-    /// the type the right-hand side has of its own (§10.9). With it the
-    /// type of [`PatternWrite::whole`].
+    /// the type the right-hand side has of its own (§10.9).
     fn pattern_target_source(
         &mut self,
         target: &PatternTarget,
         value: Option<&SyntaxNode>,
-    ) -> Option<(DataType, Option<DataType>)> {
+    ) -> Option<DataType> {
         let Some(written) = &target.written else {
             let value = value?;
             if whole_expression::<ast::AssignPattern>(value).is_some() {
@@ -186,17 +183,17 @@ impl Evaluator<'_> {
                 return None;
             }
             let ty = self.type_of(value);
-            return (ty != DataType::Error).then_some((ty, None));
+            return (ty != DataType::Error).then_some(ty);
         };
         let ty = self.data_type(written);
         if ty == DataType::Error {
             return None;
         }
         let Some(value) = value else {
-            return Some((ty, None));
+            return Some(ty);
         };
         let reported = self.diags.error_count();
-        let from = self.checked_assignment_type(value, &ty);
+        let from = self.checked_assignment_source(value, &ty, false).ty;
         if from == DataType::Error || self.diags.error_count() != reported {
             return None;
         }
@@ -230,13 +227,9 @@ impl Evaluator<'_> {
                 return None;
             }
         }
-        // A value typed by the pattern has that type. Any other has as many
-        // bits as it, which a bounded queue can keep fewer of (§7.10.3).
-        let whole = (from != ty)
-            .then(|| unbounded(&ty))
-            .filter(|all| *all != ty);
-        if let Some(has) = stream_bits(&from).filter(|has| whole.is_some() && !can_have(&ty, *has))
-        {
+        // A fixed source can exceed a queue's capacity even in a branch
+        // that never runs. Other sizes are checked at the write.
+        if let Some(has) = stream_bits(&from).filter(|has| !can_have(&ty, *has)) {
             self.diags.error(
                 value.text_range(),
                 format!(
@@ -248,17 +241,18 @@ impl Evaluator<'_> {
             );
             return None;
         }
-        Some((ty, whole))
+        Some(ty)
     }
 
     /// Checks each member against the element of `source` at its position.
     /// Every member is checked, so that each one at fault is reported.
     fn pattern_target_members(
         &mut self,
-        at: TextRange,
+        target: &PatternTarget,
         members: &[ast::Expr],
         source: DataType,
     ) -> Option<PatternWrite> {
+        let at = target.pattern.syntax().text_range();
         let elements = self.pattern_target_elements(at, &source, members.len())?;
         let mut written = Vec::with_capacity(members.len());
         let mut valid = true;
@@ -271,7 +265,7 @@ impl Evaluator<'_> {
         valid.then_some(PatternWrite {
             at,
             source,
-            whole: None,
+            explicit: target.written.is_some(),
             members: written,
         })
     }
@@ -382,9 +376,8 @@ impl Evaluator<'_> {
                 }
                 None => element.clone(),
             };
-            let inner = nested.pattern.syntax().text_range();
             return self
-                .pattern_target_members(inner, &members, source)
+                .pattern_target_members(&nested, &members, source)
                 .map(Member::Pattern);
         }
         match node.map(SyntaxNode::kind) {
@@ -541,20 +534,6 @@ fn can_have(ty: &DataType, bits: u128) -> bool {
         },
         _ => true,
     }
-}
-
-/// `ty` with no bound on its queues, which holds every element of a value
-/// that is assignment compatible with `ty`.
-fn unbounded(ty: &DataType) -> DataType {
-    let mut ty = ty.clone();
-    if let DataType::Array(array) = &mut ty {
-        for dim in &mut array.dims {
-            if let ArrayDimension::Queue { bound } = dim {
-                *bound = None;
-            }
-        }
-    }
-    ty
 }
 
 /// The bits `value` has as a bit stream (IEEE 1800-2017 §6.24.3): `None`

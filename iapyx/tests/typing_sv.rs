@@ -4437,6 +4437,114 @@ fn a_pattern_target_counts_the_elements_of_a_queue_where_it_runs() {
     assert_eq!(location, "'{a, b}");
 }
 
+/// Queue bounds do not distinguish the types of conditional arms (§6.22.1).
+/// Only a written type can impose a bound on the selected value (§10.9).
+#[test]
+fn a_pattern_target_keeps_the_queue_the_conditional_selects() {
+    let function = |target: &str, value: &str| {
+        format!(
+            "function automatic int f();
+               int a[$:1] = '{{1}};
+               int b[$] = '{{7, 8, 9}};
+               int x, y, z;
+               {target} = {value};
+               return 100*x + 10*y + z;
+             endfunction
+             localparam int P = f();"
+        )
+    };
+    for value in ["0 ? a : b", "1 ? b : a"] {
+        for target in ["'{x, y, z}", "type(b)'{x, y, z}"] {
+            let scope = scope_of_sv(&function(target, value));
+            assert_eq!(
+                eval_sv(&scope, "P").to_i128(),
+                Some(789),
+                "{target} = {value}"
+            );
+        }
+        let (message, location) = one_diagnostic(&function("'{x, y}", value));
+        assert!(message.contains("names 2 targets"), "{value}: {message}");
+        assert_eq!(location, "'{x, y}");
+        for target in ["type(a)'{x, y}", "type(a)'{x, y, z}"] {
+            let (message, location) = one_diagnostic(&function(target, value));
+            assert!(
+                message.contains("has 96 bits"),
+                "{target} = {value}: {message}"
+            );
+            assert_eq!(location, value);
+        }
+    }
+    // A contextual value is still constructed in the written queue type.
+    for value in ["1 ? a : b", "0 ? b : a", "1 ? '{1} : b"] {
+        let scope = scope_of_sv(&function("type(a)'{x}", value));
+        assert_eq!(eval_sv(&scope, "P").to_i128(), Some(100), "{value}");
+    }
+}
+
+#[test]
+fn a_pattern_target_preserves_selected_queues_inside_arrays() {
+    let function = |target: &str, value: &str| {
+        format!(
+            "function automatic int f();
+               int a[1][$:1] = '{{'{{1}}}};
+               int b[1][$] = '{{'{{7, 8, 9}}}};
+               int r[$], x, y, z;
+               {target} = {value};
+               return r.size() + 100*x + 10*y + z;
+             endfunction
+             localparam int P = f();"
+        )
+    };
+    for value in ["0 ? a : b", "1 ? b : a"] {
+        for (target, expected) in [("'{r}", 3), ("'{'{x, y, z}}", 789)] {
+            let scope = scope_of_sv(&function(target, value));
+            assert_eq!(
+                eval_sv(&scope, "P").to_i128(),
+                Some(expected),
+                "{target} = {value}"
+            );
+        }
+        let (message, location) = one_diagnostic(&function("type(a)'{r}", value));
+        assert!(message.contains("has 96 bits"), "{value}: {message}");
+        assert_eq!(location, value);
+    }
+}
+
+/// A stream's width can depend on the value of a range (§11.4.14.4).
+/// The assignment must check that width before narrowing the stream (§10.9).
+#[test]
+fn a_pattern_target_checks_the_evaluated_stream_width() {
+    let function = |high: u8, value: &str, remaining: u8| {
+        format!(
+            "typedef logic [1:0][{high}:0] pair_t;
+             function automatic int f();
+               byte b[2] = '{{8'h12, 8'h34}};
+               int indices[$] = '{{0, 1}};
+               logic [{high}:0] x, y;
+               pair_t'{{x, y}} = {value};
+               if (indices.size() != {remaining}) return -1;
+               return {{x, y}};
+             endfunction
+             localparam int P = f();"
+        )
+    };
+    for value in ["{>>{b with [0:1]}}", "({>>{b with [0 +: 2]}})", "{>>{b}}"] {
+        let (message, location) = one_diagnostic(&function(3, value, 2));
+        assert!(message.contains("has 16 bits"), "{value}: {message}");
+        assert_eq!(location, value);
+        let scope = scope_of_sv(&function(7, value, 2));
+        assert_eq!(eval_sv(&scope, "P").to_i128(), Some(0x1234), "{value}");
+    }
+    // Evaluating the range a second time would consume the other index.
+    for (value, remaining, expected) in [
+        ("{>>{b with [1]}}", 2, 0x34),
+        ("{>>{b with [indices.pop_front()]}}", 1, 0x12),
+    ] {
+        let scope = scope_of_sv(&function(3, value, remaining));
+        assert_eq!(eval_sv(&scope, "P").to_i128(), Some(expected), "{value}");
+    }
+}
+
 /// A fixed array takes as many elements as it has (§7.6), which a queue or
 /// a dynamic array has only where the write runs: a member that cannot hold
 /// them is an error at the member then, as in an ordinary assignment, and
