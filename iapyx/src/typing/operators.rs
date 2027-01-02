@@ -12,7 +12,7 @@ use crate::typing::constructs::flag;
 use crate::typing::data_type::{DataType, ElementType, RealType, VectorType};
 use crate::typing::diagnostics::Diagnostics;
 use crate::typing::evaluator::{
-    checked_total, checked_width, Context, Evaluated, Evaluator, OperandState, SELF,
+    checked_total, checked_width, ArrayTarget, Context, Evaluated, Evaluator, OperandState, SELF,
 };
 use crate::typing::expr::{class_of, integral_bits, signs_together, wildcard_eq, Class, Index};
 use crate::typing::literal::MAX_WIDTH;
@@ -969,6 +969,24 @@ impl Evaluator<'_> {
 
     // ---- conditional (IEEE 1364-2005 §5.1.8; IEEE 1800-2017 §11.4.11) ----
 
+    /// The result operands of `?:` and `min:typ:max` inherit any unpacked
+    /// array target, including when only their types are needed (§10.8).
+    fn result_operand(
+        &mut self,
+        operand: &SyntaxElement,
+        ctx: Context,
+        want: bool,
+        array: Option<ArrayTarget<'_>>,
+    ) -> Evaluated {
+        match operand {
+            SyntaxElement::Node(node) => {
+                let evaluated = self.eval_in(node, ctx, want, array);
+                self.only_value(evaluated, node.text_range())
+            }
+            SyntaxElement::Token(_) => self.value_of_element(operand, ctx, want),
+        }
+    }
+
     /// `i ? j : k`: the condition is self-determined; the branches take the
     /// width of the wider one and the context (Table 5-22: `max(L(j), L(k))`).
     /// The result has a two-state type when the condition and each branch
@@ -978,11 +996,12 @@ impl Evaluator<'_> {
     /// agree. Arms that differ are combined element by element when they are
     /// arrays of one length, and give the default of the type otherwise
     /// (IEEE 1800-2017 §11.4.11, Table 7-1).
-    pub(crate) fn conditional(
+    pub(super) fn conditional(
         &mut self,
         conditional: &ast::ConditionalExpr,
         ctx: Context,
         want: bool,
+        array: Option<ArrayTarget<'_>>,
     ) -> Evaluated {
         let node = conditional.syntax();
         let operands = operands(node);
@@ -1007,7 +1026,7 @@ impl Evaluator<'_> {
         // is read where it takes no type from the first.
         if matching && condition_operand.ty == DataType::Error {
             if self.holds_tagged_types(&self.untyped_tagged(if_false)) {
-                self.value_of_element(if_false, SELF, false);
+                self.result_operand(if_false, SELF, false, array);
             }
             return Self::poison();
         }
@@ -1017,9 +1036,10 @@ impl Evaluator<'_> {
         if !self.type_tagged_pair((if_true, &names), if_false) {
             return Self::poison();
         }
-        let true_operand =
-            self.with_local_names(&names, |inner| inner.value_of_element(if_true, SELF, false));
-        let false_operand = self.value_of_element(if_false, SELF, false);
+        let true_operand = self.with_local_names(&names, |inner| {
+            inner.result_operand(if_true, SELF, false, array)
+        });
+        let false_operand = self.result_operand(if_false, SELF, false, array);
         let typed_two_state = condition_operand.operand_two_state()
             && true_operand.operand_two_state()
             && false_operand.operand_two_state();
@@ -1117,13 +1137,16 @@ impl Evaluator<'_> {
                         (if_true, &names),
                         if_false,
                         &true_type,
+                        array,
                     );
                 }
             };
             let branch = if truth == Some(true) {
-                self.first_branch(&names, selected, SELF, true, true)
+                self.with_local_names(&names, |inner| {
+                    inner.result_operand(selected, SELF, true, array)
+                })
             } else {
-                self.branch(selected, SELF, true, true)
+                self.result_operand(selected, SELF, true, array)
             };
             return if branch.ty == DataType::Error {
                 branch
@@ -1284,12 +1307,15 @@ impl Evaluator<'_> {
         (if_true, names): (&SyntaxElement, &LocalNames),
         if_false: &SyntaxElement,
         ty: &DataType,
+        array: Option<ArrayTarget<'_>>,
     ) -> Evaluated {
-        let left = self.first_branch(names, if_true, SELF, true, true);
+        let left = self.with_local_names(names, |inner| {
+            inner.result_operand(if_true, SELF, true, array)
+        });
         if left.ty == DataType::Error {
             return Self::poison();
         }
-        let right = self.branch(if_false, SELF, true, true);
+        let right = self.result_operand(if_false, SELF, true, array);
         if right.ty == DataType::Error {
             return Self::poison();
         }
@@ -1706,11 +1732,12 @@ impl Evaluator<'_> {
 
     /// Type-check all three expressions and read the selected corner in the
     /// context of the enclosing operand (IEEE 1800-2017 §11.11).
-    pub(crate) fn min_typ_max(
+    pub(super) fn min_typ_max(
         &mut self,
         min_typ_max: &ast::MinTypMax,
         ctx: Context,
         want: bool,
+        array: Option<ArrayTarget<'_>>,
     ) -> Evaluated {
         let node = min_typ_max.syntax();
         let values = operands(node);
@@ -1722,7 +1749,7 @@ impl Evaluator<'_> {
             .iter()
             .filter(|value| *value != selected)
             .all(|value| {
-                let ty = self.element_type(value);
+                let ty = self.result_operand(value, SELF, false, array).ty;
                 ty != DataType::Error && (!want || self.check_untaken_expression(value))
             });
         if !valid {
@@ -1732,7 +1759,7 @@ impl Evaluator<'_> {
             zero_replication: false,
             ..ctx
         };
-        self.value_of_element(selected, at, want)
+        self.result_operand(selected, at, want, array)
     }
 }
 
