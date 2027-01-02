@@ -293,6 +293,9 @@ pub(super) type SelectorReads = Rc<RefCell<HashMap<SelectorRead, Vec<(SyntaxNode
 /// that an unavailable binding already has a diagnostic.
 pub(crate) struct LookupSite {
     pub path: SyntaxNode,
+    /// The type operator asks for this path's type. A skipped operand
+    /// of a constant expression can also be typed without reading a value.
+    pub type_reference: bool,
     pub diagnosed: bool,
 }
 

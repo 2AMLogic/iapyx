@@ -110,7 +110,7 @@ fn a_declaration_typed_by_the_type_operator_takes_the_type_of_its_operand() {
   logic [9:0] later;
   initial $display("%m A v=%0d s2=%0d w=%0d e=%0d whole=%0d", $bits(v), $bits(s2), $bits(w), $bits(e), $bits(whole));
   initial $display("%m B more=%0d p=%0d iv=%0d tv=%0d", $bits(more), $bits(p), $bits(iv), $bits(tv));
-  initial $display("%m C sum=%0d mixed=%0d part=%0d lv=%0d", $bits(sum), $bits(mixed), $bits(part), $bits(later));
+  initial $display("%m C sum=%0d mixed=%0d part=%0d lv=%0d", $bits(sum), $bits(mixed), $bits(part), $bits(lv));
   initial $display("%m D size whole=%0d more=%0d more1=%0d more2=%0d", $size(whole), $size(more), $size(more, 1), $size(more, 2));
   initial $display("%m E left w=%0d right w=%0d dims more=%0d", $left(w), $right(w), $dimensions(more));
 endmodule
@@ -167,9 +167,34 @@ endmodule
     );
 }
 
-/// A packed dimension after the type operator is refused, as the grammar
-/// gives `type ( expression )` none, and so is an operand that names an
-/// instance, a genvar or a module.
+/// The type operator in a non-ANSI formal reads a local that hides a
+/// module variable. A named event supplies a type and an event array
+/// supplies its dimensions.
+#[test]
+fn the_type_operator_reads_a_local_and_a_named_event() {
+    as_verilator_prints(
+        "type-operator-local-and-event",
+        r#"module top;
+  logic [7:0] a;
+  function automatic int f;
+    logic [3:0] a;
+    input type(a) b;
+    return $bits(b);
+  endfunction
+  localparam int P = f(0);
+  event e, many [2];
+  var type(e) v;
+  var type(many) whole;
+  localparam bit IS_EVENT = type(v) == type(event);
+  initial $display("%m P=%0d f=%0d size=%0d event=%0d", P, f(0), $size(whole), IS_EVENT);
+endmodule
+"#,
+        &["top P=4 f=4 size=2 event=1"],
+    );
+}
+
+/// The operator takes no packed dimension, and neither an unknown
+/// name nor a call that returns void supplies a declaration's type.
 #[test]
 fn a_range_after_the_type_operator_and_an_operand_of_no_type_are_refused() {
     all_three_refuse(
@@ -188,6 +213,13 @@ fn a_range_after_the_type_operator_and_an_operand_of_no_type_are_refused() {
                 "`nope` is not a name this scope knows",
                 "syntax error",
                 "Can't find definition of variable: 'nope'",
+            ),
+            (
+                "module top;\n  function void f(); endfunction\n  var type(f()) v;\nendmodule\n",
+                "f())",
+                "a `void` result cannot supply a declaration's type",
+                "syntax error",
+                "Cannot call a task/void-function as a function",
             ),
         ],
     );

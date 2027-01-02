@@ -54120,7 +54120,7 @@ fn a_declaration_typed_by_the_type_operator_takes_the_type_of_its_operand() {
         "  leaf m4(.y(a), .z(e), .q(b));\n",
         "  leaf #(.W(8)) m8(.y(c), .z(f), .q(d));\n",
         "  logic signed [5:0] h;\n",
-        "  body b(.p(h));\n",
+        "  body ports(.p(h));\n",
         "endmodule\n",
     ));
     assert!(found.diagnostics.is_empty(), "{}", found.render());
@@ -54136,7 +54136,7 @@ fn a_declaration_typed_by_the_type_operator_takes_the_type_of_its_operand() {
     };
     // A port declared in the body of a header that lists names.
     assert_eq!(
-        parts("top.b.p"),
+        parts("top.ports.p"),
         (Element::Logic, vec![Dim::new(5, 0)], Vec::new(), true)
     );
     for (instance, left) in [("top.m4", 3), ("top.m8", 7)] {
@@ -54151,6 +54151,9 @@ fn a_declaration_typed_by_the_type_operator_takes_the_type_of_its_operand() {
         for name in ["v", "y", "q"] {
             assert_eq!(parts(&format!("{instance}.{name}")), word(false, left, 0));
         }
+        // An explicit data type makes an output a variable (§23.2.2.3).
+        let q = design.object(object(&found, &format!("{instance}.q")));
+        assert_eq!(q.kind, ObjKind::Var);
         for name in ["w", "z", "blk.b"] {
             assert_eq!(
                 parts(&format!("{instance}.{name}")),
@@ -54240,4 +54243,131 @@ fn a_variable_declared_by_the_type_operator_writes_var_and_the_operator_takes_no
         (t.element, t.packed.clone(), t.unpacked.clone()),
         (Element::Logic, vec![Dim::new(3, 0)], vec![Dim::new(1, 0)])
     );
+}
+
+/// A failed conversion leaves the error type and points to the operand.
+#[test]
+fn the_type_operator_reports_an_unrepresentable_or_void_operand() {
+    for (operand, code, reason) in [
+        ("chandle", Code::Unsupported, "chandle"),
+        (
+            "struct packed { logic a; }",
+            Code::Unsupported,
+            "struct packed",
+        ),
+        ("T[1:0]", Code::Unsupported, "logic signed"),
+        ("f()", Code::Call, "`void` result"),
+        (
+            "logic [64'h8000_0000_0000_0000:64'h8000_0000_0000_0000]",
+            Code::Range,
+            "bounds are not 64-bit integers",
+        ),
+    ] {
+        let found = systemverilog(&format!(
+            "module top; function void f(); endfunction typedef logic signed [3:0] T; \
+             var type({operand}) v; endmodule"
+        ));
+        let [error] = found.diagnostics.as_slice() else {
+            panic!("{operand}: {}", found.render());
+        };
+        assert_eq!(
+            (error.severity, error.code),
+            (Severity::Error, code),
+            "{operand}"
+        );
+        assert!(error.message.contains(reason), "{}", found.render());
+        assert_eq!(
+            found.design.sources().text(error.loc.unwrap()),
+            Some(operand)
+        );
+        let v = found.design.object(object(&found, "top.v"));
+        assert!(found.design.r#type(v.ty).is_error(), "{operand}");
+    }
+}
+
+/// A non-ANSI argument takes its type from the declarations above it in
+/// the body, just as it does in a constant call (IEEE 1800 §13.3, §13.4).
+#[test]
+fn the_type_operator_in_a_non_ansi_argument_reads_the_body_scope() {
+    let found = systemverilog(
+        r#"module top;
+  logic [7:0] a;
+  function automatic int f;
+    logic [3:0] a;
+    input type(a) b;
+    return $bits(b);
+  endfunction
+  localparam int P = f(0);
+  task automatic t;
+    logic [3:0] local_a;
+    input type(local_a) c, d;
+    $display("%0d %0d", $bits(c), $bits(d));
+  endtask
+  initial begin $display("%0d", f(0)); t(0, 0); end
+endmodule"#,
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert_eq!(parameter_value(&found, "top.P"), int_const(4));
+    assert_eq!(argument_types(&found, "f"), ["logic [3:0]"]);
+    assert_eq!(argument_types(&found, "t"), ["logic [3:0]", "logic [3:0]"]);
+
+    // A type reference is explicit, so a separate declaration cannot
+    // complete it. Both names keep the error type after a rejected range,
+    // even when the unpacked dimension waits for a local parameter.
+    let found = systemverilog(
+        r#"module top;
+  task automatic t;
+    logic [3:0] a;
+    localparam int D = 2;
+    input type(a) [1:0] b, d[D];
+    input type(a) c;
+    logic [3:0] c;
+  endtask
+  logic [3:0] arr [2];
+  initial t(0, arr, 0);
+endmodule"#,
+    );
+    let errors = problems(&found, Severity::Error);
+    assert_eq!(errors.len(), 2, "{}", found.render());
+    assert!(has(
+        &errors,
+        "top.sv:5:19: the type operator takes no range"
+    ));
+    assert!(has(
+        &errors,
+        "top.sv:7:17: `c` is declared twice in one scope"
+    ));
+    for path in ["top.t.b", "top.t.d"] {
+        let arg = found.design.object(object(&found, path));
+        assert!(found.design.r#type(arg.ty).is_error(), "{path}");
+    }
+}
+
+/// A named event has a type even though its value cannot be read in a
+/// constant expression. Keep each unpacked dimension of an event array.
+#[test]
+fn the_type_operator_reads_events_in_module_and_block_scopes() {
+    let found = systemverilog(
+        r#"module top;
+  event e, many [2];
+  var type(e) v;
+  var type(many) whole;
+  var type(many[0]) one;
+  initial begin : blk
+    event local_e;
+    var type(local_e) local_v;
+  end
+endmodule"#,
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let ty = |path| {
+        found
+            .design
+            .r#type(found.design.object(object(&found, path)).ty)
+    };
+    for path in ["top.v", "top.one", "top.blk.local_v"] {
+        assert_eq!(ty(path), ty("top.e"), "{path}");
+    }
+    assert_eq!(ty("top.whole"), ty("top.many"));
+    assert_eq!(ty("top.whole").unpacked, [Dim::new(0, 1)]);
 }

@@ -91,8 +91,12 @@ pub(in crate::elab) enum Declaration {
         ty: DataType,
         value: Value,
     },
-    /// A named event, which names no value a constant expression reads.
-    Event,
+    /// A named event has a type (including any unpacked dimensions),
+    /// but no value a constant expression may read.
+    Event {
+        base: SyntaxNode,
+        declarator: ast::DeclItem,
+    },
     /// A genvar outside its loop iteration (IEEE 1800-2017 §27.4), which
     /// names no value either.
     Genvar,
@@ -151,7 +155,10 @@ fn item_declaration(item: &Item, name: &str, in_generate: bool) -> Option<Declar
                 base: node.clone(),
                 declarator,
             },
-            Item::Event(_) => Declaration::Event,
+            Item::Event(_) => Declaration::Event {
+                base: node.clone(),
+                declarator,
+            },
             Item::Genvar(_) => Declaration::Genvar,
             _ => Declaration::Other,
         });
@@ -779,12 +786,13 @@ impl Resolver for ScopeView<'_, '_> {
         };
         let name = identifier_key(name);
         let (id, declared) = self.scopes.declaration(self.id, name)?;
-        let site = self
+        let (site, type_reference) = self
             .evaluation
             .lookup_site
             .borrow()
             .as_ref()
-            .and_then(|site| site.path.child_node(iapyx_syntax::SyntaxKind::PATH_NAME));
+            .map(|site| (site.path.child_node(PATH_NAME), site.type_reference))
+            .unwrap_or_default();
         let scopes = Scopes {
             read_at: site.as_ref().or(self.scopes.read_at),
             ..self.scopes
@@ -802,7 +810,10 @@ impl Resolver for ScopeView<'_, '_> {
                 Value::Type(ty) => Some(Binding::Type(data_type(&ty))),
                 value => typed_value(&value).map(|value| Binding::constant(ty, value)),
             },
-            Declaration::Object { base, declarator } => {
+            // A named event supplies a type to `type(...)` (§6.23), but
+            // remains unavailable as a constant, even in a skipped operand.
+            Declaration::Event { .. } if !type_reference => return None,
+            Declaration::Object { base, declarator } | Declaration::Event { base, declarator } => {
                 let ty = self.object_type(id, name.to_owned(), &base, &declarator);
                 Some(Binding::variable(ty))
             }
@@ -812,7 +823,7 @@ impl Resolver for ScopeView<'_, '_> {
             // A declaration outside the value/type namespace has no binding.
             // No diagnostic has been reported for this use yet, so leave the
             // lookup site undiagnosed even when only its type is needed.
-            Declaration::Event | Declaration::Genvar | Declaration::Other => return None,
+            Declaration::Genvar | Declaration::Other => return None,
         };
         if binding.is_none() {
             self.evaluation.unnamed_value.set(true);
@@ -1491,10 +1502,12 @@ fn read_name(
             .unwrap_or(Value::Error)
     };
     if matches!(value, Value::Error) && !evaluated.is_type {
-        if let Some((_, Declaration::Event | Declaration::Genvar | Declaration::Other)) = declared {
+        if let Some((_, Declaration::Event { .. } | Declaration::Genvar | Declaration::Other)) =
+            declared
+        {
             // An instance, a generate block, an event or a genvar outside
-            // its loop is no value to read at all. The resolver leaves it
-            // without a binding; report what a read of its value requires.
+            // its loop supplies no constant value, even when a type query
+            // can read its type.
             let at = reported.first().and_then(|diagnostic| diagnostic.loc);
             reported.retain(|diagnostic| diagnostic.code == Code::Unsupported);
             if let (Some(at), Some(name)) = (at, name) {
