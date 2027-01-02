@@ -46,7 +46,7 @@ table, under a heading that names the row: `What is not elaborated` and
 | Dynamic arrays, queues and associative arrays | IEEE 1800 §6.7 | not started |
 | Structures, unions, enumerations, typedefs, and the `const`, `rand` and lifetime qualifiers | IEEE 1800 clause 6 | partial |
 | Implicit nets and `default_nettype` | IEEE 1364-2005 §4.5, IEEE 1800 §6.10 | done |
-| Modules, instances and the top-level modules | IEEE 1364-2005 §12.1; IEEE 1800 clause 23 | done |
+| Modules, instances and the top-level modules | IEEE 1364-2005 §12.1; IEEE 1800 clause 23 | partial |
 | Instance arrays of modules, gates and user-defined primitives | IEEE 1364-2005 clauses 7, 8, §12.1; IEEE 1800 clauses 23, 28, 29 | partial |
 | Port declarations and connections | IEEE 1364-2005 §12.3; IEEE 1800 clause 23 | partial |
 | Parameters, localparams, overrides and defparam | IEEE 1364-2005 §12.2; IEEE 1800 §6.7, §6.20, §23.10 | partial |
@@ -336,7 +336,10 @@ table, under a heading that names the row: `What is not elaborated` and
 - An initializer on a named event (IEEE 1800 §15.5).
 - The value of a variable initializer shall be assignment-compatible with the type of the variable (IEEE 1800 §6.22, §7.6), as the value of an assignment is: a scalar into an unpacked array, an unpacked array into a scalar and arrays of different lengths are errors at the value, for an initializer at the module level, in a named block and in the header of a `for`.
 - The type of the value is read by the typing layer's evaluator in the scope of the initializer, which also reports a type error inside the value that lowering does not, a select of a `real` or an unpacked array as an operand of a concatenation, at it.
-- A slice of an unpacked array of fixed size, which the evaluator does not read, has the type of the elements it takes.
+- The evaluator types a slice of a fixed-size unpacked array as an array with the selected range and the original element type (§7.4.6). It checks the other operands in the initializer too, including those whose types become known only after a hierarchical name resolves.
+- A local initializer in a task or function keeps its lexical scope when a hierarchical operand resolves. An automatic initializer is checked when a call reaches its owner. A static initializer is checked even without a call.
+- For a hierarchical function call in an initializer or assignment value, the evaluator checks supplied inputs in the caller's scope against the formal types of the resolved instance (§13.5.1). This includes named arguments and nested calls. Local and hierarchical array formals give the same type to a concatenation and check its element count (§10.10.2). A string literal can supply a fixed unpacked array of bytes (§5.9). [The reference versions differ on this call](elaboration-coverage/disagreements/1473-array-arguments-after-resolution.md). If the formal's type failed to elaborate, the evaluator checks the items inside the braces independently and leaves the sizing undecided.
+- In initializers and assignment values, ordinary slices require constant bounds in declaration order and indexed slices require a positive constant width. As for packed part-selects, the evaluator keeps the written bounds of a reversed slice in a branch that a constant procedural `if` leaves untaken. [Icarus Verilog and Verilator disagree on the untaken branch](elaboration-coverage/disagreements/1473-reversed-unpacked-slice.md).
 - Icarus Verilog 13.0 refuses a slice assigned to an array of the same length and an assignment of a whole array.
 - Verilator 5.054 and elaboration accept both.
 - Both pinned references and elaboration reject a slice assigned to a scalar.
@@ -483,6 +486,8 @@ table, under a heading that names the row: `What is not elaborated` and
 - `tests/elaboration.rs::a_later_name_of_an_enclosing_scope_that_is_no_object_leaves_the_block_its_net`
 - `tests/elaboration.rs::a_connection_reads_a_later_parameter_of_its_own_scope`
 - `tests/elaboration.rs::an_unnamed_generate_block_does_not_take_the_name_of_an_implicit_net`
+- `tests/elaboration.rs::connections_to_nested_declarations_create_implicit_nets_in_the_parent`
+- `tests/elaboration.rs::a_nested_connection_uses_the_local_direction_and_the_enclosing_nettype`
 - `tests/elaboration.rs::the_index_of_a_named_primitive_output_declares_no_net`
 - `tests/elaboration.rs::a_constant_count_or_width_in_a_connection_has_a_valid_value`
 - `tests/elaboration.rs::a_selected_replication_in_a_connection_needs_a_positive_count`
@@ -513,6 +518,8 @@ table, under a heading that names the row: `What is not elaborated` and
 - `tests/elaboration.rs::a_hierarchical_replication_cannot_change_its_own_operand_type`
 - `tests/elaboration.rs::a_hierarchical_replication_prefers_the_local_block_to_the_enclosing_instance`
 - `tests/elaboration.rs::a_hierarchical_replication_searches_upward_for_the_whole_path`
+- `tests/elaboration.rs::a_hierarchical_replication_stops_at_a_nested_instance`
+- `tests/elaboration.rs::a_connection_of_a_nested_instance_declares_a_hierarchical_count`
 - `tests/elaboration.rs::a_hierarchical_string_replication_can_itself_supply_a_count`
 - `tests/elaboration.rs::a_defparam_that_changes_the_repeated_type_decides_the_count_of_a_hierarchical_replication`
 - `tests/elaboration.rs::a_driven_part_select_cannot_use_an_implicit_net_as_a_bound_or_width`
@@ -558,11 +565,27 @@ table, under a heading that names the row: `What is not elaborated` and
 
 ### Modules, instances and the top-level modules
 
+**What is not elaborated**
+
+- Elaboration reports a nested module once at its keyword and names it in the diagnostic (IEEE 1800 §23.4). It skips the body and all its instances, including the implicit instance of a portless module (#1511). A nested interface (§25.3) gets the same treatment under `interfaces`. An instantiation selects the local declaration and leaves a file-level definition of the same name available as a root. Icarus Verilog 13.0 builds the implicit instance but fails to find a nested module named by an explicit instantiation. Verilator 5.054 reports each nested declaration as unsupported ([`grammar-coverage.md`](grammar-coverage.md#nested-modules-and-interfaces-against-the-pinned-simulators)).
+- The enclosing scope reserves the nested name when numbering unnamed generate blocks (§27.6). Connections to a skipped instance can still declare scalar nets there (§6.10). The local header gives the port names and directions, even when a file-level definition has the same name.
+- If a nested declaration lacks a name or either body lacks its closing keyword, the parser reports the syntax error. Elaboration skips the nested declaration's unsupported report so that one missing `endmodule` does not produce a report for every later module in the file.
+- A `defparam` through a skipped nested instance is reported as unsupported. Once a relative path reaches that instance, lookup stops, even after matching several segments (§23.8). An explicit `$root` path still reaches the root. Each enclosing instance selects its own generate branches. An inactive branch leaves the implicit instance of a portless module in place (§23.4).
+- An `extern module` header (§23.5) is reported where it stands, and the definition it declares is elaborated from its own declaration.
+
 **Tests**
 
 - `tests/elaboration_coverage.rs::hierarchy`
 - `tests/elaboration.rs::the_top_modules_are_the_modules_nothing_instantiates`
 - `tests/elaboration.rs::an_instance_tree_that_loops_a_module_that_is_missing_or_a_design_without_modules_is_reported`
+- `tests/elaboration.rs::a_nested_module_or_interface_is_reported_once_where_it_is_declared`
+- `tests/elaboration.rs::an_unnamed_generate_block_leaves_the_nested_instance_its_name`
+- `tests/elaboration.rs::a_defparam_through_a_nested_instance_cannot_change_a_root_of_the_same_name`
+- `tests/elaboration.rs::a_defparam_stops_at_a_nested_instance_after_matching_an_enclosing_name`
+- `tests/elaboration.rs::an_inactive_generate_keeps_the_implicit_nested_instance_ahead_of_a_root`
+- `tests/cli.rs::malformed_nested_declarations_keep_the_parser_error`
+- `tests/elaboration.rs::a_default_nettype_inside_a_nested_module_leaves_the_nesting_as_it_is`
+- `tests/elaboration.rs::extern_headers_leave_the_definition_and_its_body_to_elaboration`
 
 ### Instance arrays of modules, gates and user-defined primitives
 
@@ -958,6 +981,11 @@ table, under a heading that names the row: `What is not elaborated` and
 - `tests/elaboration.rs::a_call_through_a_hierarchy_names_the_task_or_the_function_its_path_leads_to`
 - `tests/elaboration.rs::a_call_statement_through_a_hierarchy_names_its_task`
 - `tests/elaboration.rs::a_call_through_a_hierarchy_is_checked_as_a_call_by_name_is`
+- `tests/elaboration.rs::array_arguments_keep_the_formal_type_after_hierarchical_resolution`
+- `tests/elaboration.rs::an_unresolved_array_formal_does_not_require_sized_items`
+- `tests/elaboration_differential/array_arguments_after_resolution.rs::array_arguments_after_resolution`
+- `tests/elaboration.rs::empty_braces_in_inputs_of_hierarchical_functions_take_the_formal_type`
+- `tests/elaboration_differential/empty_braces_after_resolution.rs::empty_braces_after_resolution_are_refused_by_both_references`
 - `tests/elaboration.rs::a_disable_through_a_hierarchy_ends_the_block_or_the_task_its_path_leads_to`
 - `tests/elaboration.rs::a_disable_through_a_hierarchy_names_a_block_or_a_task`
 - `tests/elaboration.rs::a_call_through_a_hierarchy_in_a_body_such_a_call_reaches_is_bound`
@@ -1006,6 +1034,8 @@ table, under a heading that names the row: `What is not elaborated` and
 - `tests/elaboration_coverage.rs::procedural_assign`
 - `tests/elaboration.rs::every_statement_of_verilog_2005_lowers_to_a_tree`
 - `tests/elaboration.rs::a_statement_assignment_whose_value_does_not_fit_its_target_is_reported`
+- `tests/elaboration.rs::a_reversed_unpacked_slice_is_allowed_only_in_an_untaken_branch`
+- `tests/elaboration_differential/a_reversed_unpacked_slice.rs::a_reversed_unpacked_slice_in_an_untaken_branch_agrees_with_icarus`
 - `tests/elaboration_differential.rs::assignment_types_agree_with_the_references`
 
 ### Operator assignment and increment and decrement
@@ -1098,6 +1128,17 @@ table, under a heading that names the row: `What is not elaborated` and
 - `tests/elaboration.rs::a_for_header_with_two_assignments_in_a_clause_lowers_each`
 - `tests/elaboration.rs::a_second_assignment_in_a_for_header_requires_systemverilog`
 - `tests/elaboration_differential.rs::for_headers_with_two_assignments_in_a_clause_read_as_verilator_reads_them`
+- `tests/elaboration.rs::a_for_header_declares_variables_of_several_types`
+- `tests/elaboration.rs::a_later_declaration_of_a_for_header_requires_its_initializer`
+- `tests/elaboration.rs::a_for_header_requires_its_initializers_where_the_loop_is_not_lowered`
+- `tests/elaboration.rs::a_malformed_type_in_a_for_header_is_an_error_in_a_constant_function`
+- `tests/elaboration.rs::a_declaration_after_an_assignment_in_a_for_header_declares_nothing`
+- `tests/elaboration.rs::a_dimension_after_a_name_in_a_for_header_is_the_one_error`
+- `tests/elaboration_differential/for_header_declarations.rs::for_header_declarations_of_several_types_run_as_verilator_runs_them`
+- `tests/elaboration_differential/for_header_declarations.rs::a_declaration_after_an_assignment_in_a_for_header_is_refused_where_verilator_reads_it`
+- `tests/elaboration_differential/for_header_declarations.rs::a_dimension_after_a_name_in_a_for_header_is_refused_as_the_references_refuse_it`
+- `tests/elaboration_differential/for_header_declarations.rs::a_missing_initializer_in_a_for_header_is_refused_as_the_references_refuse_it`
+- `tests/elaboration_differential/for_header_declarations.rs::a_malformed_type_in_a_for_header_is_refused_as_the_references_refuse_it`
 - `tests/elaboration.rs::a_for_step_call_uses_function_call_lowering`
 - `tests/elaboration.rs::a_constant_function_runs_its_for_step_calls_after_the_body`
 - `tests/elaboration_differential.rs::subroutine_calls_in_for_steps_keep_their_position`
@@ -1468,6 +1509,7 @@ table, under a heading that names the row: `What is not elaborated` and
 - `tests/elaboration.rs::an_explicitly_typed_argument_cannot_be_redeclared`
 - `tests/elaboration.rs::subroutine_initializers_require_assignment_compatible_types`
 - `tests/elaboration.rs::a_subroutine_initializer_reports_errors_inside_its_value`
+- `tests/elaboration.rs::empty_braces_in_a_subroutine_initializer_wait_for_hierarchical_operands`
 - `tests/elaboration_differential.rs::subroutine_initializer_type_checks_agree_with_references`
 - `tests/elaboration.rs::an_initializer_call_reads_its_function_in_the_scope_that_declares_it`
 - `tests/elaboration_differential.rs::a_local_initializer_call_reads_a_function_of_its_generate_block`
@@ -1900,7 +1942,7 @@ table, under a heading that names the row: `What is not elaborated` and
 
 ## Totals
 
-43 rows: 12 done, 21 partial, 10 not started.
+43 rows: 11 done, 22 partial, 10 not started.
 
 ## How the table is kept true
 

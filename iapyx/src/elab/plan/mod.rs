@@ -17,7 +17,7 @@ pub(super) use hierarchy::const_fn::{
     Declaration, ExpressionResult, Formals, Lowered, Site,
 };
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 
 use iapyx_syntax::ast::{self, AstNode, Item};
@@ -141,6 +141,10 @@ pub struct Definition {
     pub(super) port_diagnostics: Vec<Diagnostic>,
     /// The items of the body, in order.
     pub items: Vec<Item>,
+    /// Local headers used by connections in the enclosing body (§23.4, §25.3).
+    nested_ports: HashMap<String, Vec<crate::design::Port>>,
+    /// Portless modules that may need an implicit instance (§23.4).
+    implicit_candidates: HashSet<String>,
     pub(super) time_scale: Option<TimeScale>,
     pub(super) time_diagnostics: Vec<Diagnostic>,
 }
@@ -179,20 +183,26 @@ use crate::design::ParameterOrigin as Origin;
 /// A parameter with its value in one scope.
 #[derive(Clone, Debug)]
 pub struct Parameter {
-    pub name: String,
     pub value: Value,
     /// The parameter's type once its dimensions are read, which names the
     /// type of an array and of a type parameter.
     pub(super) ty: param::ResolvedType,
+    /// The declaration, which holds the name and says whether the parameter
+    /// is a `localparam`.
     pub(super) declared: Declared,
-    /// A `localparam`.
-    pub local: bool,
     pub origin: Origin,
     pub value_loc: Option<crate::design::Loc>,
     /// What gives the value, for a read under another selection of a
     /// `min:typ:max` than the typical one `value` is of. `None` for a type
     /// parameter given a type and for a parameter without a value.
     pub(super) source: Option<ValueSource>,
+}
+
+impl Parameter {
+    /// The name as the declaration spells it.
+    pub(crate) fn name(&self) -> &str {
+        &self.declared.name
+    }
 }
 
 /// The expression a parameter takes its value from, and the scope the
@@ -213,10 +223,10 @@ pub(super) struct ValueSource {
 /// condition a value, does not read it.
 #[derive(Clone, Debug)]
 pub struct Specparam {
-    pub name: String,
     pub value: Value,
     /// The specparam's type once its range is read.
     pub(super) ty: param::ResolvedType,
+    /// The declaration, which holds the name.
     pub(super) declared: Declared,
 }
 
@@ -279,6 +289,9 @@ pub struct Scope {
     pub genvars: Vec<String>,
     /// Names declared directly in this scope, stored by their identifier keys.
     pub declared_names: HashSet<String>,
+    /// Portless modules left without an explicit instantiation in this
+    /// instance after selecting its generate branches (§23.4).
+    pub(crate) implicit_nested_modules: HashSet<String>,
     /// First use declaring each implicit scalar in this scope.
     implicit_nets: BTreeMap<String, Loc>,
     /// The replications in this scope's connections that repeat a string a
@@ -286,6 +299,8 @@ pub struct Scope {
     /// hierarchy gives that type, which lowering has not resolved yet where
     /// it reads the count (IEEE 1800-2017 §6.16).
     string_counts: BTreeSet<Loc>,
+    /// Uses that can introduce nets in connections with no child to lower.
+    pub(super) nested_net_uses: Vec<(String, Loc)>,
     /// The processes (`initial`, `always`, `final`) declared directly in
     /// this scope, their nodes.
     pub processes: Vec<iapyx_syntax::SyntaxNode>,
@@ -310,8 +325,10 @@ impl Scope {
             specparams: Vec::new(),
             genvars: Vec::new(),
             declared_names: HashSet::new(),
+            implicit_nested_modules: HashSet::new(),
             implicit_nets: BTreeMap::new(),
             string_counts: BTreeSet::new(),
+            nested_net_uses: Vec::new(),
             processes: Vec::new(),
             items: Vec::new(),
             instantiation: None,
@@ -579,6 +596,8 @@ impl Plan {
                 header_ports: Default::default(),
                 port_diagnostics: Vec::new(),
                 items: Vec::new(),
+                nested_ports: HashMap::new(),
+                implicit_candidates: Default::default(),
                 time_scale: None,
                 time_diagnostics: Vec::new(),
             };
@@ -716,6 +735,7 @@ impl Plan {
                     }
                 }
                 definition.items = items;
+                hierarchy::collect_nested(&mut definition);
             }
             design.definitions.push(definition);
         }
@@ -769,7 +789,7 @@ impl Plan {
     pub fn parameter(&self, scope: ScopeId, name: &str) -> Option<&Parameter> {
         let mut current = Some(scope);
         while let Some(id) = current {
-            if let Some(parameter) = self.scopes[id].params.iter().find(|p| p.name == name) {
+            if let Some(parameter) = self.scopes[id].params.iter().find(|p| p.name() == name) {
                 return Some(parameter);
             }
             match self.scopes[id].kind {
@@ -786,7 +806,11 @@ impl Plan {
     pub fn specparam(&self, scope: ScopeId, name: &str) -> Option<&Specparam> {
         let mut current = Some(scope);
         while let Some(id) = current {
-            if let Some(specparam) = self.scopes[id].specparams.iter().find(|s| s.name == name) {
+            if let Some(specparam) = self.scopes[id]
+                .specparams
+                .iter()
+                .find(|s| s.declared.name == name)
+            {
                 return Some(specparam);
             }
             match self.scopes[id].kind {

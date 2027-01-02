@@ -169,6 +169,19 @@ struct ScopeState {
     /// scope, named or not (IEEE 1800 §27.5, §27.6).
     generate_counter: u32,
     declared_names: HashSet<String>,
+    /// The definition of this instance, including a root. Generate
+    /// blocks use the lexical parent to find its local headers.
+    definition: Option<usize>,
+    /// Explicit instances of nested declarations skipped in this scope.
+    explicit_nested_instances: HashSet<String>,
+}
+
+impl ScopeState {
+    /// Skipped children still participate in path lookup (§23.4, §25.3).
+    fn has_nested_instance(&self, name: &str) -> bool {
+        self.scope.implicit_nested_modules.contains(name)
+            || self.explicit_nested_instances.contains(name)
+    }
 }
 
 /// A `defparam` assignment as it was first encountered: its target, relative
@@ -204,6 +217,15 @@ impl Defparam {
         } else {
             loc(self.file, self.node.text_range())
         }
+    }
+
+    fn through_nested_instance(&self, position: usize) -> Diagnostic {
+        Diagnostic::error(
+            Code::Unsupported,
+            self.name_loc(position),
+            "not supported yet: a defparam through an instance of a nested module".to_owned(),
+        )
+        .in_section(Section::Parameters)
     }
 }
 
@@ -278,27 +300,11 @@ pub(super) fn root_definitions(design: &mut super::Plan, top: Option<&str>) -> V
     }
     let mut instantiated: HashSet<String> = HashSet::new();
     for definition in &design.definitions {
-        for item in &definition.items {
-            // The instantiation of a `bind` directive goes into its target
-            // (IEEE 1800 §23.11), not into the definition the directive is
-            // written in, and elaboration does not read a bind yet.
-            if matches!(item, Item::Bind(_)) {
-                continue;
+        visit_instantiations(definition.items.iter(), |target| {
+            if target != definition.name && !definition.nested_ports.contains_key(&target) {
+                instantiated.insert(target);
             }
-            let syntax = item.syntax();
-            for inner in std::iter::once(syntax.clone())
-                .chain(syntax.descendants())
-                .filter(|node| node.kind() == INSTANTIATION)
-            {
-                if let Some(target) =
-                    instantiation_target(&ast::Instantiation::from_syntax(inner.clone()))
-                {
-                    if target != definition.name {
-                        instantiated.insert(target);
-                    }
-                }
-            }
-        }
+        });
     }
     design
         .definitions
@@ -309,6 +315,91 @@ pub(super) fn root_definitions(design: &mut super::Plan, top: Option<&str>) -> V
         })
         .map(|(index, _)| index)
         .collect()
+}
+
+/// Index the local headers once per definition, before any connection
+/// can name them. Only a portless module can have an implicit instance
+/// (§23.4). Check the syntax for that, as some ports are unsupported.
+pub(super) fn collect_nested(definition: &mut super::Definition) {
+    let implicit = &mut definition.implicit_candidates;
+    for item in &definition.items {
+        let Some(name) = nested_name(item) else {
+            continue;
+        };
+        if let Item::Module(module) = item {
+            let ports = module.header().and_then(|header| header.ports());
+            if ports.is_none_or(|list| list.ports().next().is_none()) {
+                implicit.insert(name.clone());
+            }
+        }
+        // Use the ordinary header reader for port names and directions.
+        // The nested declaration already gets one report as a whole.
+        let (ports, _) = crate::elab::DeclarationReader {
+            file: definition.file,
+            diagnostics: &mut Vec::new(),
+        }
+        .header_ports(&ast::ModuleDecl::from_syntax(item.syntax().clone()));
+        definition.nested_ports.insert(name, ports);
+    }
+    // Only scan skipped bodies here. Each enclosing instance selects
+    // its own active instantiations, including those in generate blocks.
+    if !implicit.is_empty() {
+        let nested = definition
+            .items
+            .iter()
+            .filter(|item| matches!(item, Item::Module(_) | Item::Interface(_)));
+        visit_instantiations(nested, |target| {
+            implicit.remove(&target);
+        });
+    }
+}
+
+/// Visit instantiation targets visible at the level of this body. A
+/// declaration inside a nested body hides an outer name only within that
+/// body (§23.4). Use an explicit stack since expressions can nest as
+/// deeply as an operator chain is long.
+fn visit_instantiations<'a>(items: impl Iterator<Item = &'a Item>, mut visit: impl FnMut(String)) {
+    // Keep one set of local names per body on the current path. The depth
+    // saved with a node restores the enclosing bodies when the depth-first
+    // walk reaches a sibling, without copying any of their names.
+    let mut hidden: Vec<HashSet<String>> = Vec::new();
+    let mut pending: Vec<(SyntaxNode, usize)> = items
+        .map(|item| (item.syntax().clone(), hidden.len()))
+        .collect();
+    while let Some((node, depth)) = pending.pop() {
+        hidden.truncate(depth);
+        match node.kind() {
+            // A bind instantiates in its target (§23.11). Elaboration
+            // skips these directives, including those in nested bodies.
+            BIND_DECL => continue,
+            INSTANTIATION => {
+                let target = instantiation_target(&ast::Instantiation::from_syntax(node.clone()));
+                if let Some(target) = target {
+                    if !hidden.iter().rev().any(|names| names.contains(&target)) {
+                        visit(target);
+                    }
+                }
+            }
+            MODULE_DECL | INTERFACE_DECL => {
+                hidden.push(
+                    node.child_nodes(MODULE_ITEM)
+                        .filter_map(|item| nested_name(&Item::from_node(item)))
+                        .collect(),
+                );
+            }
+            _ => {}
+        }
+        pending.extend(node.children().map(|child| (child, hidden.len())));
+    }
+}
+
+/// The identifier key of a nested declaration (IEEE 1800 §23.4, §25.3).
+fn nested_name(item: &Item) -> Option<String> {
+    match item {
+        Item::Module(module) => module.name().map(super::simple_name),
+        Item::Interface(interface) => interface.name().map(super::simple_name),
+        _ => None,
+    }
 }
 
 pub(super) fn run(design: &mut super::Plan, roots: &[usize]) {
@@ -432,15 +523,10 @@ pub(super) fn run(design: &mut super::Plan, roots: &[usize]) {
             params: state
                 .params
                 .into_iter()
-                .map(|param| Parameter {
-                    source: param.source(id, &builder.defparams),
-                    name: param.declared.name.clone(),
-                    declared: param.declared.clone(),
-                    value: param.resolved.unwrap_or(Value::Error),
-                    ty: param.ty.clone(),
-                    local: param.declared.local,
-                    origin: param.origin,
-                    value_loc: param
+                .map(|param| {
+                    // Both read the declaration, which the plan then takes.
+                    let source = param.source(id, &builder.defparams);
+                    let value_loc = param
                         .origin_node
                         .as_ref()
                         .map(|(node, file)| super::loc(*file, node.text_range()))
@@ -450,17 +536,24 @@ pub(super) fn run(design: &mut super::Plan, roots: &[usize]) {
                                 .default
                                 .as_ref()
                                 .map(|node| super::loc(state.scope.file, node.text_range()))
-                        }),
+                        });
+                    Parameter {
+                        source,
+                        declared: param.declared,
+                        value: param.resolved.unwrap_or(Value::Error),
+                        ty: param.ty,
+                        origin: param.origin,
+                        value_loc,
+                    }
                 })
                 .collect(),
             specparams: state
                 .specparams
                 .into_iter()
                 .map(|specparam| Specparam {
-                    name: specparam.declared.name.clone(),
                     value: specparam.resolved.unwrap_or(Value::Error),
                     ty: specparam.ty.unwrap_or(ResolvedType::Error),
-                    declared: specparam.declared.clone(),
+                    declared: specparam.declared,
                 })
                 .collect(),
             declared_names: state.declared_names,
@@ -979,6 +1072,8 @@ impl Builder {
             specparams: Vec::new(),
             generate_counter: 0,
             declared_names: HashSet::new(),
+            definition: None,
+            explicit_nested_instances: HashSet::new(),
         });
         id
     }
@@ -1384,11 +1479,13 @@ impl Builder {
             instantiation,
             node,
             element,
+            implicit_nested_modules: design.definitions[definition].implicit_candidates.clone(),
             ..Scope::new(segment, kind, parent, design.definitions[definition].file)
         });
         if root {
             self.roots.push(id);
         }
+        self.scopes[id].definition = Some(definition);
         self.scopes[id].params = design.definitions[definition]
             .params
             .iter()
@@ -1414,6 +1511,11 @@ impl Builder {
         self.scopes[id]
             .declared_names
             .extend(definition.port_names.iter().cloned());
+        // An unnamed generate block must avoid every local name (§27.6),
+        // even one declared later.
+        self.scopes[id]
+            .declared_names
+            .extend(definition.nested_ports.keys().cloned());
         let items = super::body_items(&definition.items).collect::<Vec<_>>();
         self.depth += 1;
         self.elab_items(design, id, &items);
@@ -2360,6 +2462,21 @@ impl Builder {
         self.elab_items(design, id, items);
     }
 
+    /// The declaring instance and header of a local target, walking out
+    /// of any intervening generate blocks (§23.4, §25.3).
+    fn nested_target<'a>(
+        &self,
+        design: &'a Plan,
+        scope: ScopeId,
+        name: &str,
+    ) -> Option<(ScopeId, &'a [crate::design::Port])> {
+        let owner =
+            std::iter::successors(Some(scope), |&id| self.scopes[id].scope.lexical_parent())
+                .last()?;
+        let definition = &design.definitions[self.scopes[owner].definition?];
+        Some((owner, definition.nested_ports.get(name)?))
+    }
+
     fn instantiation(
         &mut self,
         design: &super::Plan,
@@ -2388,6 +2505,20 @@ impl Builder {
         };
         let definition = if inst.is_gate() {
             None
+        } else if let Some((owner, _)) = self.nested_target(design, scope, &target) {
+            // Nested declarations take precedence over definitions (§23.4).
+            // Only active instantiations reach this point. Suppress the
+            // implicit child in this parent and remember the explicit
+            // names for path lookup until nested bodies are elaborated.
+            self.scopes[owner]
+                .scope
+                .implicit_nested_modules
+                .remove(&target);
+            self.scopes[scope].explicit_nested_instances.extend(
+                inst.instances()
+                    .filter_map(|instance| instance.name().map(super::simple_name)),
+            );
+            return;
         } else {
             match design.definition(&target) {
                 Some(definition) => Some(definition),
@@ -2965,6 +3096,11 @@ impl Builder {
         let mut in_declaring_module = true;
         for id in std::iter::successors(Some(defparam.scope), |&id| self.scopes[id].scope.parent) {
             let scope = &self.scopes[id].scope;
+            // A skipped child takes precedence over enclosing instances
+            // and roots just as a built child does (§23.8).
+            if self.scopes[id].has_nested_instance(name) {
+                return Err(defparam.through_nested_instance(0));
+            }
             let child = self.children_named(id, first);
             let instance_name = scope.segment.matches(first);
             // A local declaration can also make this path invalid: for
@@ -2998,6 +3134,9 @@ impl Builder {
                 }
                 match descend(Some(candidate)) {
                     Ok(target) => return Ok(target),
+                    // Reaching a skipped instance is a match. Searching
+                    // farther could apply the override to another root.
+                    Err(error) if error.code == Code::Unsupported => return Err(error),
                     Err(error) if in_declaring_module && child == Some(candidate) => {
                         return Err(error)
                     }
@@ -3009,7 +3148,12 @@ impl Builder {
             in_declaring_module &= scope.lexical_parent().is_some();
         }
         if let Some(root) = self.top_named(first) {
-            return descend(Some(root)).map_err(|error| nearest_error.unwrap_or(error));
+            return match descend(Some(root)) {
+                Err(error) if error.code != Code::Unsupported => {
+                    Err(nearest_error.unwrap_or(error))
+                }
+                result => result,
+            };
         }
         // An external generate name cannot hide a declaration. Report it at
         // the identifier if it was the only match.
@@ -3028,6 +3172,10 @@ impl Builder {
             let candidate = if position == start {
                 head
             } else {
+                let name = crate::typing::scope::identifier_key(&segment.identifier);
+                if self.scopes[target].has_nested_instance(name) {
+                    return Err(defparam.through_nested_instance(position));
+                }
                 self.children_named(target, segment)
             };
             let Some(id) = candidate else {

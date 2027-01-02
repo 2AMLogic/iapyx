@@ -845,6 +845,11 @@ pub enum Item {
     Dpi(SyntaxNode),
     /// An external design-unit header nested in a module or interface.
     ExternHeader(SyntaxNode),
+    /// A module declared in a module (IEEE 1800 §23.4, §A.1.4).
+    Module(ModuleDecl),
+    /// An interface declared in a module or in an interface (IEEE 1800
+    /// §25.3, §A.1.4, §A.1.6).
+    Interface(InterfaceDecl),
     /// The parser could not read this item.
     Error(SyntaxNode),
 }
@@ -853,8 +858,7 @@ impl Item {
     /// The item a `MODULE_ITEM` node holds, read by the kind of what is
     /// inside it.
     pub fn from_node(node: SyntaxNode) -> Item {
-        // An item's attributes come first; the item is what follows them.
-        let Some(inner) = node.children().find(|child| child.kind() != ATTRIBUTE) else {
+        let Some(inner) = node.child_after_attributes() else {
             return Item::Error(node);
         };
         match inner.kind() {
@@ -894,6 +898,8 @@ impl Item {
             CONCURRENT_ASSERTION | IMMEDIATE_ASSERTION => Item::Assertion(inner),
             DPI_IMPORT_DECL | DPI_EXPORT_DECL => Item::Dpi(inner),
             _ if extern_header_keyword(&inner).is_some() => Item::ExternHeader(inner),
+            MODULE_DECL => Item::Module(ModuleDecl::from_syntax(inner)),
+            INTERFACE_DECL => Item::Interface(InterfaceDecl::from_syntax(inner)),
             _ => Item::Error(node),
         }
     }
@@ -932,6 +938,8 @@ impl Item {
             Item::Checker(node) => node.syntax(),
             Item::Assertion(node) => node,
             Item::Dpi(node) | Item::ExternHeader(node) => node,
+            Item::Module(node) => node.syntax(),
+            Item::Interface(node) => node.syntax(),
             Item::Error(node) => node,
         }
     }
@@ -974,6 +982,8 @@ impl Item {
             Item::Checker(_) => CHECKER_DECL,
             Item::Assertion(node) => node.kind(),
             Item::Dpi(node) | Item::ExternHeader(node) => node.kind(),
+            Item::Module(_) => MODULE_DECL,
+            Item::Interface(_) => INTERFACE_DECL,
             Item::Error(_) => ERROR,
         }
     }
@@ -1198,7 +1208,7 @@ pub enum GenerateKind {
 impl GenerateItem {
     /// What the item is.
     pub fn kind(&self) -> GenerateKind {
-        let Some(inner) = self.0.children().find(|child| child.kind() != ATTRIBUTE) else {
+        let Some(inner) = self.0.child_after_attributes() else {
             return GenerateKind::Item(Item::Error(self.0.clone()));
         };
         match inner.kind() {
@@ -1228,7 +1238,7 @@ pub enum SpecifyKind {
 impl SpecifyItem {
     /// What the item is.
     pub fn kind(&self) -> SpecifyKind {
-        let Some(inner) = self.0.children().find(|child| child.kind() != ATTRIBUTE) else {
+        let Some(inner) = self.0.child_after_attributes() else {
             return SpecifyKind::Error(self.0.clone());
         };
         match inner.kind() {
@@ -4541,14 +4551,9 @@ pub enum ClassItemKind {
 }
 
 impl ClassItem {
-    /// The first child node that is not an attribute.
-    fn inner(&self) -> Option<SyntaxNode> {
-        self.0.children().find(|child| child.kind() != ATTRIBUTE)
-    }
-
     /// What the item declares.
     pub fn kind(&self) -> ClassItemKind {
-        let Some(inner) = self.inner() else {
+        let Some(inner) = self.0.child_after_attributes() else {
             return ClassItemKind::Error(self.0.clone());
         };
         match inner.kind() {
@@ -5810,14 +5815,9 @@ pub enum CheckerItemKind {
 }
 
 impl CheckerItem {
-    /// The first child node that is not an attribute.
-    fn inner(&self) -> Option<SyntaxNode> {
-        self.0.children().find(|child| child.kind() != ATTRIBUTE)
-    }
-
     /// What the item declares.
     pub fn kind(&self) -> CheckerItemKind {
-        let Some(inner) = self.inner() else {
+        let Some(inner) = self.0.child_after_attributes() else {
             return if has_direct_token(&self.0, SEMI) {
                 CheckerItemKind::Empty
             } else {
