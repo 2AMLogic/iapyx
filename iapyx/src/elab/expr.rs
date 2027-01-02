@@ -31,9 +31,11 @@ use crate::typing::{
 
 /// How an expression is read as the source of an assignment (IEEE 1800
 /// §10.8, §10.10): on its own, in the type of a target, or as a value whose
-/// target has yet to resolve.
+/// target has yet to resolve. A bound or a width of a select is no such
+/// source: it is read for its value, as a constant (§11.5.1).
 enum Read<'a> {
     Alone,
+    Constant,
     BeforeTarget,
     In(&'a DataType),
 }
@@ -1003,8 +1005,12 @@ impl Elaborator<'_> {
                         }
                         if destination {
                             // The bounds of a destination are no operand of
-                            // a value a rule reads, so each is typed here.
-                            self.check_value(ctx, &bound, expr, None, Code::Range);
+                            // a value a rule reads, so each is read here.
+                            if range || kind == SelectOperand::Width {
+                                self.check_constant_bound(ctx, &bound, expr);
+                            } else {
+                                self.check_value(ctx, &bound, expr, None, Code::Range);
+                            }
                         }
                         expr
                     }
@@ -1938,6 +1944,11 @@ impl Elaborator<'_> {
                         Read::BeforeTarget => evaluator.type_before_target(value),
                         Read::In(target) => evaluator.type_in_target(value, Some(target)),
                         Read::Alone => evaluator.type_in_target(value, None),
+                        // No one asks a bound for its type.
+                        Read::Constant => {
+                            evaluator.check_constant_bound(value);
+                            DataType::Error
+                        }
                     };
                     depth_limited = evaluator.depth_limited();
                     ty
@@ -1989,26 +2000,46 @@ impl Elaborator<'_> {
         target: Option<&DataType>,
         code: Code,
     ) {
+        let read = target.map_or(Read::Alone, Read::In);
+        self.check_read(ctx, node, lowered, read, code);
+    }
+
+    /// Reads a bound of a part-select of a destination, or the width of an
+    /// indexed one, as the constant expression it shall be (IEEE 1800-2017
+    /// §11.5.1), and reports what the typing layer finds in it, as that
+    /// layer reads the same select in a value: a variable is an error where
+    /// its value is read, inside a call too, and `$bits` of one is not.
+    fn check_constant_bound(&mut self, ctx: Ctx, node: &SyntaxNode, lowered: ExprId) {
+        self.check_read(ctx, node, lowered, Read::Constant, Code::Range);
+    }
+
+    fn check_read(
+        &mut self,
+        ctx: Ctx,
+        node: &SyntaxNode,
+        lowered: ExprId,
+        read: Read<'_>,
+        code: Code,
+    ) {
         if matches!(self.design().expr(lowered).kind, ExprKind::Unsupported)
             && !self.is_reference(lowered)
         {
             return;
         }
-        let (_, retype) = self.type_value(
-            ctx,
-            node,
-            lowered,
-            target.map_or(Read::Alone, Read::In),
-            true,
-            code,
-        );
+        let constant = matches!(read, Read::Constant);
+        let target = match read {
+            Read::In(target) => Some(target.clone()),
+            _ => None,
+        };
+        let (_, retype) = self.type_value(ctx, node, lowered, read, true, code);
         let retype = retype.or_else(|| self.retype_later(ctx, lowered, node));
         if let Some(retype) = retype {
             self.check_later(
                 ctx,
                 Check::Value {
                     retype,
-                    target: target.cloned(),
+                    target,
+                    constant,
                     code,
                 },
             );

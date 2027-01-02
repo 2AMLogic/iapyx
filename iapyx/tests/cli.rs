@@ -188,6 +188,52 @@ fn an_error_in_the_source_is_rejected_at_its_file_line_and_column() {
     assert_eq!(run.stdout, "");
 }
 
+/// The bounds of a part-select and the width of an indexed one are constant
+/// in an assignment target too (IEEE 1800-2017 §11.5.1): the run is
+/// rejected with one error at the variable, marked `@` here. These were
+/// accepted (#1569). An index and an indexed base may vary.
+#[test]
+fn a_variable_bound_of_an_assignment_target_is_rejected_at_the_variable() {
+    let sources = Sources::new("target-bounds");
+    for statement in [
+        "v[@d:0] = 1;",
+        "v[7:@d] = 1;",
+        "v[$clog2(@d):0] = 1;",
+        "v[$size(q, @d):0] = 1;",
+        "v[d +: $size(q, @d)] = 1;",
+        "v[d -: @d] = 1;",
+        "v[@d:0] <= 1;",
+        "{v[@d:0], v[1]} = 1;",
+        "v[d] = 1;",
+        "v[d +: 2] = 1;",
+        "v[d -: 2] = 1;",
+        "v[3:0] = 1;",
+    ] {
+        let line = format!("  initial {statement}");
+        let source = format!(
+            "module top;\n  int q[3][4]; int d; logic [7:0] v;\n{}\nendmodule\n",
+            line.replace('@', "")
+        );
+        sources.write("top.sv", &source);
+        let run = sources.iapyx(&["top.sv"]);
+        let Some(column) = line.find('@').map(|at| at + 1) else {
+            assert_eq!(
+                (run.status, run.stderr.as_str()),
+                (ACCEPTED, ""),
+                "{statement}"
+            );
+            continue;
+        };
+        assert_eq!(run.status, REJECTED, "{statement}: {}", run.stderr);
+        let start = format!("top.sv:3:{column}: error: `d` is a variable: a constant expression");
+        assert!(
+            run.lines().len() == 1 && run.stderr.starts_with(&start),
+            "{statement}: {}",
+            run.stderr
+        );
+    }
+}
+
 /// Empty braces that no unpacked array takes are an error of the design
 /// (IEEE 1800-2017 §10.10, §11.4.12; Annex A.8.1, footnote 35): each
 /// program parses, and the run is rejected with one error at the braces,

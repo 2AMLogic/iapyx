@@ -381,11 +381,13 @@ pub(super) enum Check {
     TargetOperand(ExprId),
     /// An expression a rule of the language reads as a value, typed again
     /// once the hierarchical names inside it resolve: what it takes to type
-    /// it, the type it is the source of an assignment to, if any, and the
-    /// code its errors are reported under.
+    /// it, the type it is the source of an assignment to, if any, whether it
+    /// is read as the constant bound of a select (§11.5.1), and the code its
+    /// errors are reported under.
     Value {
         retype: Retype,
         target: Option<DataType>,
+        constant: bool,
         code: Code,
     },
     /// Check a select's type and any constant requirement after its
@@ -2384,6 +2386,7 @@ impl Elaborator<'_> {
             Check::Value {
                 retype,
                 target,
+                constant,
                 code,
             } => {
                 let loc = self.loc(&retype.value);
@@ -2391,7 +2394,14 @@ impl Elaborator<'_> {
                     retype,
                     loc,
                     met,
-                    |evaluator, value| evaluator.type_in_target(value, target.as_ref()),
+                    |evaluator, value| {
+                        if constant {
+                            evaluator.check_constant_bound(value);
+                            DataType::Error
+                        } else {
+                            evaluator.type_in_target(value, target.as_ref())
+                        }
+                    },
                     code,
                 );
             }

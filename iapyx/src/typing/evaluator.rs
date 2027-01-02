@@ -958,6 +958,18 @@ impl<'a> Evaluator<'a> {
         self.type_with_array_target(expr, array).ty
     }
 
+    /// Reads `expr` as a bound of a part-select, or as the width of an
+    /// indexed one, which is a constant expression wherever the select is
+    /// written (IEEE 1800-2017 §11.5.1), and reports what is wrong with it
+    /// as the select of a value does.
+    pub(crate) fn check_constant_bound(&mut self, expr: &SyntaxNode) {
+        let met = self.diags.undetermined_met();
+        self.query(|this| this.range_bound(expr));
+        if self.diags.undetermined_met() != met {
+            self.check_parameter_reads(expr, None, true);
+        }
+    }
+
     /// Keep the expression's other properties for checks on assignment targets.
     pub(super) fn type_with_array_target(
         &mut self,
