@@ -12,6 +12,7 @@ use iapyx_value::Vec4;
 
 use super::expr::{binary_op, AssignmentKind};
 use super::hierarchical::{AwaitedVariable, DriveControl};
+use super::pattern_target::{pattern_written, PatternAssignment};
 use super::plan;
 use super::subroutine::CallSite;
 use super::{Ctx, Elaborator};
@@ -1422,6 +1423,9 @@ impl Elaborator<'_> {
             match &expr.kind {
                 ExprKind::Select { base, .. } => pending.push(*base),
                 ExprKind::Concat(parts) => pending.extend(parts.iter().rev().copied()),
+                ExprKind::PatternTarget { elements, .. } => {
+                    pending.extend(elements.iter().rev().map(|element| element.target));
+                }
                 _ => errors.extend(self.automatic_operand_error(
                     expr,
                     Code::Assignment,
@@ -1500,12 +1504,31 @@ impl Elaborator<'_> {
                 return self.unread_stmt(loc);
             }
         };
-        let lhs = self.lvalue_of(ctx, node);
+        let pattern = pattern_written(node);
+        let lhs = match &pattern {
+            Some(pattern) if stands_for.is_some() => {
+                self.refuse_operator_on_pattern(pattern);
+                return self.unread_stmt(loc);
+            }
+            Some(pattern) => self.lower_pattern_target(ctx, pattern),
+            None => self.lvalue_of(ctx, node),
+        };
         let rhs = match (stands_for, value) {
             (Some(op), value) => return self.stands_for(ctx, node, lhs, &operator, op, value),
             (None, Some(value)) => {
                 let rhs = self.lower_expr(ctx, &value);
-                self.check_assignment_type(ctx, AssignmentKind::Procedural, lhs, &value, rhs);
+                if let Some(target) = pattern {
+                    self.check_pattern_assignment(PatternAssignment {
+                        ctx,
+                        kind: AssignmentKind::Procedural,
+                        lhs,
+                        rhs,
+                        target,
+                        value,
+                    });
+                } else {
+                    self.check_assignment_type(ctx, AssignmentKind::Procedural, lhs, &value, rhs);
+                }
                 rhs
             }
             (None, None) => {
@@ -1533,6 +1556,10 @@ impl Elaborator<'_> {
                     ExprKind::Concat(_) => Some(
                         "a drive with a cycle delay writes one signal of a clocking block, not \
                          a concatenation (IEEE 1800 §14.16)",
+                    ),
+                    ExprKind::PatternTarget { .. } => Some(
+                        "a drive with a cycle delay writes one signal of a clocking block, not \
+                         an assignment pattern (IEEE 1800 §14.16)",
                     ),
                     ExprKind::Unsupported => None,
                     _ if self.is_reference(base) => None,
@@ -1586,6 +1613,10 @@ impl Elaborator<'_> {
         } else {
             BinaryOp::Sub
         };
+        if let Some(pattern) = pattern_written(node) {
+            self.refuse_operator_on_pattern(&pattern);
+            return self.unread_stmt(loc);
+        }
         let lhs = self.lvalue_of(ctx, node);
         self.stands_for(ctx, node, lhs, &operator, op, None)
     }

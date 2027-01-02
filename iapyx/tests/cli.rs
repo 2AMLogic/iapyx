@@ -90,7 +90,6 @@ fn a_design_without_an_error_is_accepted_and_nothing_is_printed() {
 #[test]
 fn an_array_query_in_an_omitted_default_uses_the_computed_dimension() {
     let sources = Sources::new("default-dimension");
-    let not_positive = Some("the dimension shall be a positive constant");
     let mut cases = Vec::new();
     let (a_is_read, x_is_read) = (Some("`a` is a variable"), Some("`x` is a variable"));
     for (call, evaluated) in [
@@ -118,14 +117,14 @@ fn an_array_query_in_an_omitted_default_uses_the_computed_dimension() {
         cases.push((format!("0 && {call}(2 - 2)"), a_is_read));
         cases.push((format!("$bits({call}(2 - 2))"), None));
     }
-    // A skipped operand binds the argument to check what the body reads. An
-    // arm that the argument leaves reads no dimension.
+    // A skipped operand binds the argument to check what the body reads.
+    // Selecting dimension zero in the body gives 'x without a diagnostic.
     for call in ["in_body", "forward_in_body"] {
         cases.extend([
             (format!("0 && {call}(1 + 1)"), None),
             (format!("0 && {call}(2)"), None),
-            (format!("0 && {call}(2 - 2)"), not_positive),
-            (format!("0 && {call}(0)"), not_positive),
+            (format!("0 && {call}(2 - 2)"), None),
+            (format!("0 && {call}(0)"), None),
         ]);
     }
     cases.push(("0 && guarded_in_body(2 - 2)".to_owned(), None));

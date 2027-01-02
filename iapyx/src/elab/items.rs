@@ -10,6 +10,7 @@ use iapyx_syntax::SyntaxNode;
 use super::array::{self, whole, PortShape};
 use super::expr::AssignmentKind;
 use super::hierarchical::Check;
+use super::pattern_target::PatternAssignment;
 use super::plan::ArrayElement;
 use super::{Ctx, DefId, Elaborator, ImplicitNets, PortExpression};
 use crate::body_rules::{self, Body};
@@ -20,6 +21,7 @@ use crate::design::{
     Process, ProcessKind, Section, Select, StmtId, Strength, VectorKind,
 };
 use crate::typing::data_type::DataType;
+use crate::typing::pattern_target::PatternTarget;
 use crate::typing::scope::identifier_key;
 
 /// Output and bidirectional terminals take net destinations (§28).
@@ -58,11 +60,27 @@ impl Elaborator<'_> {
                 fold_selects: true,
                 ..ctx
             };
-            let lhs = self.assignment_target(destination, &target);
+            let pattern = PatternTarget::cast(&target).is_some();
+            let lhs = if pattern {
+                self.lower_pattern_target(destination, &target)
+            } else {
+                self.assignment_target(destination, &target)
+            };
             let rhs = match ast::exprs(&pair).next() {
                 Some(value) => {
                     let rhs = self.lower_expr(ctx, &value);
-                    self.check_assignment_type(ctx, AssignmentKind::Net, lhs, &value, rhs);
+                    if pattern {
+                        self.check_pattern_assignment(PatternAssignment {
+                            ctx,
+                            kind: AssignmentKind::Net,
+                            lhs,
+                            rhs,
+                            target,
+                            value,
+                        });
+                    } else {
+                        self.check_assignment_type(ctx, AssignmentKind::Net, lhs, &value, rhs);
+                    }
                     rhs
                 }
                 None => {

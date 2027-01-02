@@ -9,5 +9,3 @@
   or has no bit-stream type, one that cannot take its element, has another
   number of bits or would drop some of them, and a value the type before the
   pattern cannot take.
-  Elaboration reports a pattern target in a process or a continuous
-  assignment as not elaborated yet, at the pattern.

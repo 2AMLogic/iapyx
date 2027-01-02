@@ -476,34 +476,34 @@ fn a_memory_keeps_its_element_type_and_unpacked_range() {
     );
     assert_eq!(typed(&scope, "mem"), bound("mem"));
     assert!(!bound("mem").is_integral());
-    for (expression, expected) in [
-        ("$size(mem)", 4),
-        ("$bits(mem)", 32),
-        ("$dimensions(mem)", 2),
-        ("$unpacked_dimensions(mem)", 1),
-        ("$left(mem)", 0),
-        ("$right(mem)", 3),
-        ("$low(mem)", 0),
-        ("$high(mem)", 3),
-        ("$increment(mem)", -1),
-        ("$left(mem, 2)", 7),
-        ("$right(mem, 2)", 0),
-        ("$size(mem, 2)", 8),
-        ("$bits(mem[0])", 8),
-        ("$size(grid)", 2),
-        ("$size(grid, 2)", 3),
-        ("$size(grid, 3)", 4),
-        ("$dimensions(grid)", 3),
-        ("$bits(grid)", 24),
-        ("$left(ages)", 4),
-        ("$right(ages)", 7),
-        ("$size(ages)", 4),
-        ("$bits(ages)", 128),
-        ("$left(bus)", 3),
-        ("$right(bus)", 0),
-        ("$increment(bus)", 1),
-        ("$size(word)", 5),
-        ("$bits(word)", 20),
+    for (expression, expected, ty) in [
+        ("$size(mem)", 4, DataType::integer()),
+        ("$bits(mem)", 32, DataType::int()),
+        ("$dimensions(mem)", 2, DataType::int()),
+        ("$unpacked_dimensions(mem)", 1, DataType::int()),
+        ("$left(mem)", 0, DataType::integer()),
+        ("$right(mem)", 3, DataType::integer()),
+        ("$low(mem)", 0, DataType::integer()),
+        ("$high(mem)", 3, DataType::integer()),
+        ("$increment(mem)", -1, DataType::integer()),
+        ("$left(mem, 2)", 7, DataType::integer()),
+        ("$right(mem, 2)", 0, DataType::integer()),
+        ("$size(mem, 2)", 8, DataType::integer()),
+        ("$bits(mem[0])", 8, DataType::int()),
+        ("$size(grid)", 2, DataType::integer()),
+        ("$size(grid, 2)", 3, DataType::integer()),
+        ("$size(grid, 3)", 4, DataType::integer()),
+        ("$dimensions(grid)", 3, DataType::int()),
+        ("$bits(grid)", 24, DataType::int()),
+        ("$left(ages)", 4, DataType::integer()),
+        ("$right(ages)", 7, DataType::integer()),
+        ("$size(ages)", 4, DataType::integer()),
+        ("$bits(ages)", 128, DataType::int()),
+        ("$left(bus)", 3, DataType::integer()),
+        ("$right(bus)", 0, DataType::integer()),
+        ("$increment(bus)", 1, DataType::integer()),
+        ("$size(word)", 5, DataType::integer()),
+        ("$bits(word)", 20, DataType::int()),
     ] {
         assert_eq!(
             eval_sv(&queries, expression).to_i128(),
@@ -512,7 +512,7 @@ fn a_memory_keeps_its_element_type_and_unpacked_range() {
         );
         assert_eq!(
             typed_sv(&queries, expression),
-            DataType::int(),
+            ty,
             "the type of `{expression}`"
         );
     }

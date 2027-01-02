@@ -628,6 +628,7 @@ impl Elaborator<'_> {
             | ExprKind::Scope(_)
             | ExprKind::Clockvar(_)
             | ExprKind::ClockingEvent(_)
+            | ExprKind::PatternTarget { .. }
             | ExprKind::Omitted
             | ExprKind::Unsupported => {}
             ExprKind::Ref(object) => return Ok(of_type(design.object(*object).ty)),
