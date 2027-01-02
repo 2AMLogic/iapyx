@@ -17,7 +17,7 @@ pub(super) use hierarchy::const_fn::{
     Declaration, ExpressionResult, Formals, Lowered, Site,
 };
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 
 use iapyx_syntax::ast::{self, AstNode, Item};
@@ -142,7 +142,7 @@ pub struct Definition {
     /// The items of the body, in order.
     pub items: Vec<Item>,
     /// Portless modules that may need an implicit instance (§23.4).
-    implicit_candidates: std::collections::HashSet<String>,
+    implicit_candidates: HashSet<String>,
     pub(super) time_scale: Option<TimeScale>,
     pub(super) time_diagnostics: Vec<Diagnostic>,
 }
@@ -263,8 +263,7 @@ pub struct Scope {
     pub name: String,
     segment: ScopeSegment,
     pub kind: ScopeKind,
-    /// The element of an instance array the scope is; `None` for a root, a
-    /// gate or an instance that is not one, and for a generate block.
+    /// The element of an instance or gate array, if any.
     pub element: Option<ArrayElement>,
     pub parent: Option<usize>,
     pub children: Vec<usize>,
@@ -281,10 +280,10 @@ pub struct Scope {
     /// The genvars declared directly in this scope.
     pub genvars: Vec<String>,
     /// Names declared directly in this scope, stored by their identifier keys.
-    pub declared_names: std::collections::HashSet<String>,
+    pub declared_names: HashSet<String>,
     /// Portless modules left without an explicit instantiation in this
     /// instance after selecting its generate branches (§23.4).
-    pub(crate) implicit_nested_modules: std::collections::HashSet<String>,
+    pub(crate) implicit_nested_modules: HashSet<String>,
     /// First use declaring each implicit scalar in this scope.
     implicit_nets: BTreeMap<String, Loc>,
     /// The processes (`initial`, `always`, `final`) declared directly in
@@ -297,6 +296,29 @@ pub struct Scope {
 }
 
 impl Scope {
+    fn new(segment: ScopeSegment, kind: ScopeKind, parent: Option<ScopeId>, file: usize) -> Self {
+        Self {
+            name: segment.local_name(),
+            segment,
+            kind,
+            element: None,
+            parent,
+            children: Vec::new(),
+            incomplete_generates: Vec::new(),
+            file,
+            params: Vec::new(),
+            specparams: Vec::new(),
+            genvars: Vec::new(),
+            declared_names: HashSet::new(),
+            implicit_nested_modules: HashSet::new(),
+            implicit_nets: BTreeMap::new(),
+            processes: Vec::new(),
+            items: Vec::new(),
+            instantiation: None,
+            node: None,
+        }
+    }
+
     /// The identifier of the scope before any array or loop index.
     pub(crate) fn identifier(&self) -> &str {
         &self.segment.identifier

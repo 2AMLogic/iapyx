@@ -446,6 +446,34 @@ fn the_tree_round_trips_the_source_exactly() {
 }
 
 #[test]
+fn a_trailing_semicolon_is_outside_the_definition() {
+    use Language::{SystemVerilog, Verilog2005};
+
+    for (language, definition) in [
+        (Verilog2005, "module m; endmodule"),
+        (SystemVerilog, "module m; endmodule : m"),
+        (SystemVerilog, "interface i; endinterface"),
+        (SystemVerilog, "program p; endprogram : p"),
+        (
+            Verilog2005,
+            "primitive inv(o, i); output o; input i; table 0 : 1; 1 : 0; endtable endprimitive",
+        ),
+        (
+            SystemVerilog,
+            "primitive inv(output o, input i); table 0 : 1; 1 : 0; endtable endprimitive : inv",
+        ),
+        (SystemVerilog, "config cfg; design m; endconfig : cfg"),
+    ] {
+        let source = format!("{definition}\n`default_nettype wire ;");
+        let parsed = language.parse(&source);
+        assert!(parsed.is_ok(), "{}", parsed.render("test.sv"));
+        let root = parsed.syntax();
+        assert_eq!(root.children().next().unwrap().text(), definition);
+        assert_eq!(root.text(), source);
+    }
+}
+
+#[test]
 fn the_child_at_an_offset_is_the_one_whose_range_holds_it() {
     let source = "// first\nmodule m #(parameter N = 2) (input [N-1:0] a);\n\
                   wire b = a[0]; assign b = (a);\nendmodule\nmodule n; endmodule\n";
@@ -976,6 +1004,92 @@ fn systemverilog_variable_output_names_keep_unpacked_dimensions() {
         .map(|dimension| dimension.text().to_string())
         .collect();
     assert_eq!(dimensions, ["[3:0]", "[1:0]"]);
+}
+
+#[test]
+fn a_trailing_declaration_comma_leaves_the_semicolon_for_its_caller() {
+    fn check(language: Language, source: &str, names: &[&str]) -> SyntaxNode {
+        let parsed = language.parse(source);
+        let root = parsed.syntax();
+        assert_eq!(root.text(), source);
+        assert!(!root.contains_error_node(), "{}", dump(&root));
+
+        // Only the semicolons after a trailing comma have a space before them.
+        let expected: Vec<_> = source
+            .match_indices(" ;")
+            .map(|(at, _)| TextRange::at(at + 1, 1))
+            .collect();
+        let mut reported = Vec::new();
+        for diagnostic in parsed.diagnostics() {
+            assert_eq!(diagnostic.message, "expected a declaration name after `,`");
+            reported.push(diagnostic.range);
+        }
+        assert_eq!(reported, expected, "{source}\n{}", parsed.render("t"));
+
+        // No empty declaration item stands for the missing name.
+        let items: Vec<_> = root.descendants().filter_map(ast::DeclItem::cast).collect();
+        let read: Vec<_> = items.iter().map(|item| item.name().unwrap()).collect();
+        assert_eq!(read, names, "{}", dump(&root));
+        root
+    }
+
+    let sv = check(
+        Language::SystemVerilog,
+        "module t;
+          int a, ;
+          int b = 1, ;
+          wire w, ;
+          initial begin int c, ; c = 1; end
+          initial for (int i = 0, ; i < 2; i++) a = i;
+        endmodule",
+        &["a", "b", "w", "c", "i"],
+    );
+    let values: Vec<_> = sv
+        .descendants()
+        .filter_map(ast::DeclItem::cast)
+        .filter_map(|item| item.value())
+        .collect();
+    assert_eq!(
+        values.iter().map(SyntaxNode::text).collect::<Vec<_>>(),
+        ["1", "0"]
+    );
+    let loop_stmt = ast::ForStmt::cast(sv.descendant(FOR_STMT).unwrap()).unwrap();
+    let spec = loop_stmt.spec().unwrap();
+    assert_eq!(spec.child_node(EXPR).unwrap().text(), "i < 2");
+    assert_eq!(spec.child_node(BLOCKING_ASSIGN).unwrap().text(), "i++");
+    assert_eq!(loop_stmt.body().unwrap().text(), "a = i;");
+
+    let v = check(
+        Language::Verilog2005,
+        "module t;
+          reg a, ;
+          wire w, ;
+          integer i, ;
+          initial begin : blk reg c, ; c = 1; end
+        endmodule",
+        &["a", "w", "i", "c"],
+    );
+    for root in [sv, v] {
+        assert_eq!(root.descendant(BLOCKING_ASSIGN).unwrap().text(), "c = 1;");
+    }
+
+    check(
+        Language::SystemVerilog,
+        "module t; int a, b, /*missing*/ ; endmodule",
+        &["a", "b"],
+    );
+    check(
+        Language::SystemVerilog,
+        "typedef struct packed { int a, ; bit b; } s_t;",
+        &["a", "b"],
+    );
+    for language in [Language::Verilog2005, Language::SystemVerilog] {
+        check(
+            language,
+            "module t(a); input a, ; wire b; endmodule",
+            &["a", "b"],
+        );
+    }
 }
 
 #[test]
@@ -1554,6 +1668,53 @@ endmodule";
     let par = ast::ParBlock::cast(parse.syntax().descendant(PAR_BLOCK).unwrap()).unwrap();
     assert_eq!(par.name(), Some("par"));
     assert_eq!(par.statements().count(), 1);
+}
+
+/// Each branch of an `if` is a statement or a null statement (IEEE
+/// 1364-2005 §9.4, Annex A.6.6): a lone `;` holds its position, so the
+/// statement after `else` is the else branch, and a branch that is not
+/// written is not a null statement.
+#[test]
+fn a_null_branch_of_an_if_holds_its_position() {
+    let shape = |branch: Option<Stmt>| match branch {
+        None => "absent".to_owned(),
+        Some(branch) => match branch.kind() {
+            StmtKind::Null => format!("null `{}`", branch.syntax().text()),
+            StmtKind::If(_) => "if".to_owned(),
+            _ => branch.syntax().text().to_owned(),
+        },
+    };
+    for (written, then_branch, else_branch) in [
+        ("if (c) ; else f = 9;", "null `;`", "f = 9;"),
+        ("if (c) f = 9; else ;", "f = 9;", "null `;`"),
+        ("if (c) ;", "null `;`", "absent"),
+        ("if (c) f = 9;", "f = 9;", "absent"),
+        ("if (c) ; else ;", "null `;`", "null `;`"),
+        ("if (c) begin end else f = 9;", "begin end", "f = 9;"),
+        (
+            "if (c) (* keep *) ; else f = 9;",
+            "null `(* keep *) ;`",
+            "f = 9;",
+        ),
+        ("if (a) if (b) ; else f = 9;", "if", "absent"),
+    ] {
+        let source = format!("module m; initial {written} endmodule");
+        let parse = ok(&source);
+        let conditional = ast::IfStmt::cast(parse.syntax().descendant(IF_STMT).unwrap()).unwrap();
+        assert_eq!(shape(conditional.then_branch()), then_branch, "{written}");
+        assert_eq!(shape(conditional.else_branch()), else_branch, "{written}");
+    }
+    // The `else` belongs to the nearest `if`, whose first branch is the `;`.
+    let parse = ok("module m; initial if (a) if (b) ; else f = 9; endmodule");
+    let inner = parse
+        .syntax()
+        .descendants()
+        .filter_map(ast::IfStmt::cast)
+        .nth(1)
+        .unwrap();
+    assert_eq!(inner.condition().unwrap().text(), "b");
+    assert_eq!(shape(inner.then_branch()), "null `;`");
+    assert_eq!(shape(inner.else_branch()), "f = 9;");
 }
 
 #[test]
@@ -3753,6 +3914,17 @@ endprimitive
     assert!(primitive.initial().is_some());
     assert_eq!(primitive.entries().count(), 1);
     assert_eq!(parse.syntax().text(), source);
+    // Only SystemVerilog allows a label after `endprimitive` (A.5.1).
+    let labeled = format!("{source}: p");
+    assert!(!Language::Verilog2005.parse(&labeled).is_ok());
+    let parsed = Language::SystemVerilog.parse(&labeled);
+    assert!(parsed.is_ok(), "{}", parsed.render("test.sv"));
+    let primitive = ast::UdpDecl::cast(parsed.syntax().child_node(UDP_DECL).unwrap()).unwrap();
+    let ports: Vec<_> = primitive
+        .listed_ports()
+        .map(|n| n.text().to_owned())
+        .collect();
+    assert_eq!(ports, ["q", "a", "b"]);
     // `output reg` in the declaration, an attribute before one, and an
     // escaped identifier in the list.
     ok("primitive p (\\q$ , a); output reg \\q$ ; (* k *) input a; table 0 : 0; endtable endprimitive");

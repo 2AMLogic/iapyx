@@ -2412,10 +2412,45 @@ impl EdgeDescriptor {
     }
 }
 
+/// The declared name, if present, before the port list of a primitive or
+/// the semicolon of a configuration. A port or closing label cannot supply
+/// a missing name.
+fn name_before(node: &SyntaxNode, end: SyntaxKind) -> Option<&str> {
+    let name = node
+        .children_with_tokens()
+        .take_while(|child| child.kind() != end)
+        .filter_map(SyntaxElement::into_node)
+        .find(|node| node.kind() == NAME)?;
+    Some(node.text_at(name.first_token()?.text_range()))
+}
+
+/// The `NAME` following the closing keyword of a declaration or generate
+/// block. Only direct children count, so a nested declaration keeps its
+/// own label.
+pub fn end_label(node: &SyntaxNode, end: SyntaxKind) -> Option<SyntaxNode> {
+    node.children_with_tokens()
+        .skip_while(|child| child.kind() != end)
+        .filter_map(SyntaxElement::into_node)
+        .find(|node| node.kind() == NAME)
+}
+
 impl UdpDecl {
     /// The primitive's name.
     pub fn name(&self) -> Option<&str> {
-        name_of(&self.0)
+        name_before(&self.0, LPAREN)
+    }
+
+    /// Bare port names in the header (A.5.1), in terminal order. An ANSI
+    /// header has declarations instead. The name after `endprimitive` is
+    /// a label, outside the parentheses.
+    pub fn listed_ports(&self) -> impl Iterator<Item = SyntaxNode> + use<> {
+        self.0
+            .children_with_tokens()
+            .skip_while(|child| child.kind() != LPAREN)
+            // Even if the closing parenthesis is missing, stop at the body.
+            .take_while(|child| !matches!(child.kind(), RPAREN | UDP_BODY))
+            .filter_map(SyntaxElement::into_node)
+            .filter(|node| node.kind() == NAME)
     }
 
     /// The port declarations: for the ANSI header, each an `output [reg]
@@ -2456,16 +2491,7 @@ impl ConfigDecl {
     /// The configuration's name, when it has one: the name before the
     /// first `;`, not a label after `endconfig`.
     pub fn name(&self) -> Option<&str> {
-        let name = self
-            .0
-            .children_with_tokens()
-            .take_while(|element| element.kind() != SEMI)
-            .filter_map(|element| match element {
-                SyntaxElement::Node(node) if node.kind() == NAME => Some(node),
-                _ => None,
-            })
-            .next()?;
-        Some(self.0.text_at(name.first_token()?.text_range()))
+        name_before(&self.0, SEMI)
     }
 
     /// The clauses of the configuration.
@@ -2482,15 +2508,7 @@ impl ConfigDecl {
 
     /// The `: name` after `endconfig`, when there is one (IEEE 1800).
     pub fn end_label(&self) -> Option<&str> {
-        let label = self
-            .0
-            .children_with_tokens()
-            .skip_while(|element| element.kind() != KW_endconfig)
-            .filter_map(|element| match element {
-                SyntaxElement::Node(node) if node.kind() == NAME => Some(node),
-                _ => None,
-            })
-            .next()?;
+        let label = end_label(&self.0, KW_endconfig)?;
         Some(self.0.text_at(label.first_token()?.text_range()))
     }
 }
@@ -2931,14 +2949,22 @@ impl IfStmt {
         exprs(&self.0).next()
     }
 
-    /// The then branch.
+    /// The then branch, a null statement included.
     pub fn then_branch(&self) -> Option<Stmt> {
-        Stmt::cast(self.0.child_node(STMT)?)
+        self.branches().next()
     }
 
-    /// The else branch, when there is one.
+    /// The else branch, when there is one, a null statement included.
     pub fn else_branch(&self) -> Option<Stmt> {
-        self.0.child_nodes(STMT).nth(1).and_then(Stmt::cast)
+        self.branches().nth(1)
+    }
+
+    /// The branches in the order they are written. Each is a statement or a
+    /// null statement (IEEE 1364-2005 §9.4, Annex A.6.6; IEEE 1800-2017
+    /// §12.4), and the lone `;` of a null one holds its position: in
+    /// `if (c) ; else s`, `s` is the else branch.
+    fn branches(&self) -> impl Iterator<Item = Stmt> + use<> {
+        self.0.children().filter_map(stmt_or_null)
     }
 }
 

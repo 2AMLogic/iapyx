@@ -156,6 +156,7 @@ table, under a heading that names the row: `What is not elaborated` and
 - a cast to a real type reads the same way, and a string by its bytes, the unsigned constant it stands for (IEEE 1364-2005 §2.6.1; IEEE 1800 §6.24.1);
 - the typing layer's evaluator reads an unknown bit the same way (#524).
 - A cast to `real` or to `string` of an aggregate and a cast to `string` of a real are errors at the operand, and so is a value of the string type as the operand of a size cast, whose operand is an integral expression.
+- An explicit cast of an unpacked array or struct to a matching or equivalent type gives the value an assignment to that type would store (IEEE 1800 §6.22.2, §6.24.1). A `const'` cast preserves the operand's type and value. The evaluator reports bit-stream casts of unpacked arrays or structs and casts between kinds of array as not elaborated yet.
 - General process expression typing remains open.
 - The conversions of a `shortreal`, `$shortrealtobits` and `$bitstoshortreal`, are read by the typing layer's evaluator wherever a constant expression stands (IEEE 1800-2017 §20.4), an integral argument of the first rounded to single precision once. Neither reference reads them, so no differential case compares them; [Where the references disagree](#where-the-references-disagree) records what each does.
 - A unary and a binary operator (IEEE 1364-2005 §5.1; IEEE 1800 §11.4.2 to §11.4.10) is read by the typing layer's evaluator in each of those places as well, whole and with each operand of it (#517): the operands take the width and the signedness the context gives them (§11.8.2, Table 11-21), `!` reads the truth of a real, 0 for a NaN and an infinity and 1 for a zero real, and of a string (§11.4.9, Table 11-21), a string literal is the packed constant of its characters (§5.9), and two strings or a string and a string literal compare in lexicographic order (§6.16, Table 6-9).
@@ -201,6 +202,7 @@ table, under a heading that names the row: `What is not elaborated` and
 - `tests/elaboration_differential.rs::an_indexed_part_select_with_a_negative_width_is_rejected_as_verilator_rejects_it`
 - `tests/elaboration.rs::size_casts_are_read_by_the_typing_layer_where_a_constant_is_read`
 - `tests/elaboration.rs::casts_the_elaborator_did_not_read_are_read_by_the_typing_layer`
+- `tests/elaboration.rs::a_cast_to_an_equivalent_unpacked_type_is_read_where_a_constant_is_read`
 - `tests/elaboration.rs::casts_and_the_sign_functions_report_invalid_uses_as_the_typing_layer_does`
 - `tests/elaboration.rs::sign_functions_are_read_by_the_typing_layer_where_a_constant_is_read`
 - `tests/elaboration.rs::a_function_input_is_no_size_of_a_size_cast`
@@ -381,6 +383,10 @@ table, under a heading that names the row: `What is not elaborated` and
 - A dimension written after the name of a typedef makes the type an unpacked array of the type it writes (IEEE 1800-2017 §6.18, §7.4.2, #178), where it was reported as not elaborated yet: `typedef logic [W-1:0] mem_t [0:D-1];`, with a size or a range, several dimensions, and bounds that name a parameter, a genvar or a constant function, read in each instance and each generate block. The design holds the dimensions of the typedef after the packed dimensions of the type it writes, for a variable, a net, a port declared in the body, the result, an argument and a variable of a task or a function, and a variable of a block. A type parameter takes the type as its value, a parameter of the type is an array parameter, as [the parameters row](#parameters-localparams-overrides-and-defparam) gives, and `$bits` and the array queries read the type.
 - A dimension a declaration or another typedef writes stands before the dimensions of the unpacked array type it names (IEEE 1800-2017 §7.4.5): `mem_t ba [7:4];` is an array of four `mem_t`, `typedef mem_t two_t [2:0];` an array of three, and `T xs [1:0];` an array of two of the type an instance gives `T`. Verilator 5.054 reads each so. [Icarus Verilog 13.0 puts the dimensions of the type named first](elaboration-coverage/disagreements/178-a-dimension-written-with-an-unpacked-array-typedef.md), and refuses a port whose actual has the dimensions in the order of the standard.
 - In a typedef or a type parameter, [the type operator](elaboration-coverage/disagreements/178-type-operator-in-an-unpacked-array-typedef.md) preserves the bounds of a fixed unpacked array (§6.23). Given `typedef logic [3:0] row_t [2];` and `logic [3:0] a [2];`, the declaration `typedef type(row_t) grid_t [3];` gives three rows of two elements. Writing `row_t` or `type(a)` in place of `type(row_t)` gives the same type.
+- A declaration such as `var type(a) v` or `wire type(a[0]) w` takes the type of its operand (IEEE 1800-2017 §6.23). The typing layer reads the operand in each instance and generate block as it would in a typedef. A dimension written after the name precedes the unpacked dimensions of that type (§7.4.5). This applies to variables, nets, ports declared in a header or body, function results, task and function arguments, and block variables.
+- In a non-ANSI task or function, `input type(a) b;` sees an earlier local variable or named event `a` even when a module variable has the same name. A named event supplies its type and unpacked dimensions in module, block and subroutine scopes. Its value remains unavailable to constant expressions.
+- A call in `var type(f(index)) result;` supplies the declared return type of `f`. The arguments must match the signature. The body may use runtime functions such as `$random`. A replication count still requires a constant value. [Verilator agrees on the local event array and the runtime function result](elaboration-coverage/disagreements/178-the-type-operator-in-a-task-and-a-runtime-call.md).
+- Icarus Verilog 13.0 refuses the operator with a syntax error. Verilator 5.054 agrees with elaboration on [module declarations](elaboration-coverage/disagreements/178-the-type-operator-in-a-declaration.md), [ports, functions and generate blocks](elaboration-coverage/disagreements/178-the-type-operator-in-a-port-a-function-and-a-generate-block.md) and [local variables and named events](elaboration-coverage/disagreements/178-the-type-operator-with-a-local-and-an-event.md). [Verilator accepts a variable declared without `var`](elaboration-coverage/disagreements/178-a-variable-declared-by-the-type-operator-without-var.md). Elaboration requires `var` for a variable and [rejects a packed dimension after the operator, an unknown name or a call returning `void`](elaboration-coverage/disagreements/178-a-range-after-the-type-operator.md). A type the design cannot hold, such as `chandle`, an inline packed struct or a packed array of signed elements, is reported as unsupported at the operand. The object keeps the error type. The text of the standard was not opened for this change. The `var` rule follows the typing layer's reading of §6.23 (`docs/typing-coverage.md`), and the range rule follows Annex A.2.2.1 as Verilator reads it.
 - A range after the name of an unpacked array type makes no packed array and is an error at the type, in a declaration, a typedef, a parameter and the value of a type parameter, as both references refuse it (§7.4.1). A dimension of a typedef is a positive constant size or a constant range (§7.4.2); each is read for itself and reported where it is written. A bound that is a real or holds an unknown bit is an error at the bound, as Verilator 5.054 refuses it; [Icarus Verilog 13.0 reads the real rounded and the unknown as zero](elaboration-coverage/disagreements/178-a-bound-of-an-unpacked-array-typedef-that-is-no-known-integer.md).
 - The text of IEEE 1800-2017 was not opened for the unpacked array typedefs: §7.4.5 is cited as this change recalls its example of an array declared in stages with a typedef, and §7.4.2 follows the clause Verilator 5.054 prints, of IEEE 1800-2023, for a size that is not positive; confirm them.
 - A procedural data query keeps the packed dimensions after a typedef name (§7.4.1, §20.6, §20.7). For `typedef logic [3:0] t;`, the operand of `$bits(t[2:0])` has type `logic [2:0][3:0]`. The design cannot represent an unsigned packed array whose elements are signed, so elaboration reports that operand as unsupported.
@@ -438,6 +444,20 @@ table, under a heading that names the row: `What is not elaborated` and
 - `tests/elaboration_differential/typedefs_of_unpacked_array_types.rs::an_unpacked_array_typedef_is_the_type_of_a_parameter_and_of_a_subroutine`
 - `tests/elaboration_differential/typedefs_of_unpacked_array_types.rs::an_unpacked_array_typedef_is_refused_where_the_references_refuse_it`
 - `tests/elaboration_differential/typedefs_of_unpacked_array_types.rs::a_bound_of_an_unpacked_array_typedef_that_is_no_known_integer_is_refused_as_verilator_refuses_it`
+- `tests/elaboration.rs::a_declaration_typed_by_the_type_operator_takes_the_type_of_its_operand`
+- `tests/elaboration.rs::a_variable_declared_by_the_type_operator_writes_var_and_the_operator_takes_no_range`
+- `tests/elaboration.rs::the_type_operator_reports_an_unrepresentable_or_void_operand`
+- `tests/elaboration.rs::the_type_operator_in_a_non_ansi_argument_reads_the_body_scope`
+- `tests/elaboration.rs::the_type_operator_reads_events_in_module_and_block_scopes`
+- `tests/elaboration.rs::the_type_operator_in_a_non_ansi_argument_reads_local_events`
+- `tests/elaboration.rs::the_type_operator_reads_a_runtime_function_return_type`
+- `tests/elaboration.rs::the_type_operator_rejects_a_cycle_between_declarations`
+- `tests/elaboration_differential/declarations_typed_by_the_type_operator.rs::the_type_operator_reads_a_task_event_and_a_runtime_function_result`
+- `tests/elaboration_differential/declarations_typed_by_the_type_operator.rs::the_type_operator_reads_a_local_and_a_named_event`
+- `tests/elaboration_differential/declarations_typed_by_the_type_operator.rs::a_declaration_typed_by_the_type_operator_takes_the_type_of_its_operand`
+- `tests/elaboration_differential/declarations_typed_by_the_type_operator.rs::a_type_of_the_type_operator_follows_the_instance_and_the_generate_block`
+- `tests/elaboration_differential/declarations_typed_by_the_type_operator.rs::a_range_after_the_type_operator_and_an_operand_of_no_type_are_refused`
+- `tests/elaboration_differential/declarations_typed_by_the_type_operator.rs::a_variable_declared_by_the_type_operator_without_var_is_refused_where_verilator_reads_it`
 - `tests/elaboration_differential/packed_arrays_of_named_types.rs::a_packed_array_of_a_signed_named_type_is_read_by_the_references_and_reported`
 
 ### Implicit nets and `default_nettype`
@@ -447,6 +467,9 @@ table, under a heading that names the row: `What is not elaborated` and
 - `tests/elaboration_coverage.rs::implicit_nets`
 - `tests/elaboration.rs::implicit_nets_are_declared_where_a_connection_or_an_assignment_needs_one`
 - `tests/elaboration.rs::timescale_and_default_nettype_apply_from_where_they_stand`
+- `tests/elaboration.rs::a_default_nettype_inside_a_module_is_reported_and_changes_nothing`
+- `tests/elaboration.rs::a_default_nettype_inside_an_element_without_a_name_is_reported`
+- `tests/elaboration.rs::a_default_nettype_inside_a_primitive_is_reported_in_systemverilog_alone`
 - `tests/elaboration.rs::the_plan_and_connection_use_the_directives_of_their_compilation_unit`
 - `tests/elaboration.rs::an_operand_of_a_connection_or_of_a_driven_concatenation_declares_an_implicit_net`
 - `tests/elaboration.rs::every_use_of_an_implicit_net_names_the_one_net_of_the_default_type`
@@ -1478,6 +1501,7 @@ table, under a heading that names the row: `What is not elaborated` and
 - A user-defined primitive (IEEE 1364-2005 clause 8; IEEE 1800 clause 29) is held by the design, `Udp`, where its body was reported as not elaborated yet: the name of its output, which is the first port, whether that output is declared `reg`, which makes a sequential primitive, the names of its inputs in order, the first value its `initial` statement gives the output, and the rows of its table, each with a symbol per input, the current state of a sequential row and what the row gives the output, a level or `-` for no change. `Design::udps` lists the primitives, `Design::udp` gives the one a definition declares and `Design::udp_text` writes it back. An instance of one connects its terminals by position, with its delay and its drive strength, or by the primitive's own port names, `.o(o)` and `.o`, which the grammar of `udp_instance` does not write and both pinned references read.
 - The delay of an instance, its `delay2` (IEEE 1800 A.2.2.3, A.5.4), is held on the instance, `design::Instance::delay`, resolved in the instantiating scope, and is no parameter override, whether the parser read it as a delay or, `#(5)` and `#(3, 4)`, as the values of a parameter value assignment. It is one value, or the rise and fall values; `#()` gives none. Three values or more, a named entry, a data type and a second `#` are errors with the code `udp`, reported once for the statement. Where the references disagree on a form, five files named `1118-*` under `docs/elaboration-coverage/disagreements/` record it.
 - Both headers are read: `output [reg] name` and `input name` in the list of the header, and a list of port names followed by `output [reg] name ;`, `input name {, name} ;` and `reg name ;`, in any order.
+- In SystemVerilog the optional label after `endprimitive` must repeat the primitive's name (A.5.1). Only the header determines the order of its terminals.
 - The rules of the clause are errors with the code `udp`, where they stand, and a primitive a rule leaves without a known output or input is held by none; another is held with the rows that could be read. A rule is not a gap: the design stays complete and is not run for the errors.
   - A primitive has an output and at least one input: an empty list of ports, which Verilator 5.054 reads, and an output alone.
   - The output is the first port and the only one: a first port declared `input`, a second `output` and an `input reg`.
@@ -1501,6 +1525,7 @@ table, under a heading that names the row: `What is not elaborated` and
 - `tests/elaboration_coverage.rs::udps`
 - `tests/elaboration.rs::a_user_defined_primitive_is_held_with_its_ports_its_initial_value_and_its_table`
 - `tests/elaboration.rs::the_rules_of_a_user_defined_primitive_are_errors_with_the_code_udp`
+- `tests/elaboration_differential/user_defined_primitives.rs::user_defined_primitives_are_read_as_both_references_read_them`
 - `tests/elaboration.rs::the_rows_of_a_user_defined_primitive_that_disagree_are_errors_with_the_code_udp`
 - `tests/elaboration_differential/user_defined_primitives.rs::rows_that_disagree_are_read_by_both_references_and_reported_here`
 - `tests/elaboration.rs::udp_arrays_bind_terminals_in_the_instantiating_scope`
@@ -1808,6 +1833,7 @@ table, under a heading that names the row: `What is not elaborated` and
 **What is not elaborated**
 
 - A static cast in a process or a continuous assignment is held, `ExprKind::Cast` with the size, the signing, `const` or the type it writes (IEEE 1800 §6.24.1), a size read with the parameters of the instance. A cast to a type the design does not hold, including a typedef name, is reported as not elaborated yet. A cast of an unpacked array or struct to an integral type is also reported as not elaborated yet.
+- A constant expression can read a `const'` cast of an unpacked array or struct. In a process, the elaborator reports the cast as unsupported when it knows the operand's type immediately. A hierarchical name defers that check. With `int a[2], b[2];` in `top`, it reports `initial a = const'(b);` but accepts `initial a = const'(top.b);`.
 - Every other expression of IEEE 1800 in a process expression, `inside`, `matches`, patterns, streaming concatenation, `new`, tagged unions, postfix and `dist`, and `let`.
 - A constant expression reads a cast, `inside` and a streaming concatenation through the typing layer (the row of the expressions says where).
 

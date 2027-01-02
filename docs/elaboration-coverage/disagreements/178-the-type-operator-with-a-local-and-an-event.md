@@ -1,0 +1,3 @@
+| Construct | Icarus Verilog 13.0 | Verilator 5.054 | iapyx | Clause |
+|---|---|---|---|---|
+| A non-ANSI function argument `input type(a) b;` following a four-bit local `a` that hides an eight-bit module variable, and `var type(e) v;` and `var type(many) whole;` for `event e, many [2];` | refuses the type operator with `syntax error` and does not support event arrays | prints `top P=4 f=4 size=2 event=1` | matches Verilator for the constant and procedural calls, the array size and the comparison with `type(event)` | IEEE 1800-2017 §6.23, §13.4. Measured on 2027-01-02 in `tests/elaboration_differential/declarations_typed_by_the_type_operator.rs::the_type_operator_reads_a_local_and_a_named_event`. |

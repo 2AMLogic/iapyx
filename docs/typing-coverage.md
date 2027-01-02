@@ -448,6 +448,7 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - Constant functions: arguments, local variables, assignments, a whole array, an element of a fixed-size array at the index the declared range names, with a select inside the element, by a compound assignment or `++`, `if`, `case`, the loops, the function's name, calls of other constant functions, an element of an array read, and what such a function may not contain;
 - an index of a path in a statement the call does not run is checked for the names in it, and needs a constant value where the statement runs;
 - the name of a supported constant system function written in another case is reported in an index whether or not the statement runs, and a runtime system function in one is accepted where the statement does not run;
+- each branch of an `if` is a statement or a null statement (§9.4, Annex A.6.6; IEEE 1800-2017 §12.4), and a lone `;` holds the position of its branch: in `if (c) ; else s` nothing runs where `c` holds and `s` runs where it does not, `s` is checked and not run in the call that skips it, a null `else` branch is not a branch left out, and an `else` after a null branch belongs to the nearest `if`; Icarus Verilog 13.0 and Verilator 5.054 print the same values;
 - an index outside the declared range, or one with an `x` or a `z`, gives no element a value;
 - the rules of the body that need neither a type nor a scope, decided once for this reader and for elaboration: a `break` and a `continue` outside a loop and a `return` without a value are errors where they stand, in a statement that does not run and in a call that is not made;
 - a label before a statement names a block around it, and a `disable` of the name ends the statement, whatever its kind (IEEE 1800-2017 §9.3.5, §9.6.2);
@@ -473,6 +474,11 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - `tests/typing_sv.rs::an_index_of_a_statement_a_constant_call_runs_needs_a_constant_value`
 - `tests/typing_sv.rs::a_misspelt_system_function_in_an_index_is_reported_whether_or_not_the_statement_runs`
 - `tests/typing_sv.rs::a_runtime_system_function_in_an_index_of_an_untaken_statement_is_accepted`
+- `tests/elaboration.rs::a_null_first_branch_of_an_if_leaves_the_else_branch_of_a_constant_function`
+- `tests/elaboration.rs::a_written_null_branch_of_an_if_is_told_from_an_absent_else_in_a_constant_function`
+- `tests/elaboration.rs::the_branch_beside_a_null_branch_is_checked_where_a_constant_call_skips_it`
+- `tests/typing_sv.rs::a_runtime_system_function_beside_a_null_branch_is_excused_where_the_condition_leaves_it`
+- `tests/elaboration_differential/null_branches_of_an_if.rs::a_null_branch_of_an_if_in_a_constant_function_is_read_as_the_references_read_it`
 - `tests/typing_sv.rs::a_constant_function_reports_a_name_declared_twice_in_one_scope`
 - `tests/typing_sv.rs::a_disable_in_a_constant_function_ends_the_statement_its_label_names`
 - `tests/typing_sv.rs::a_label_in_a_constant_function_declares_its_name_in_the_scope_it_stands_in`
@@ -951,13 +957,18 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - a cast to a real type, which reads an integral value by its known bits and a string by its bytes;
 - a cast to `string`, which takes a string or integral operand with no unknown bit;
 - and `void'`, which reads its operand and gives no value, as a function declared `void` does, so a value of that type gives no other type a value;
-- a cast stands before the member, the method call or the select of a `primary`, `e_t'(2).name()` and `string'(S).len()` (Annex A.8.1), which are read as on any other value
+- a cast stands before the member, the method call or the select of a `primary`, `e_t'(2).name()` and `string'(S).len()` (Annex A.8.1), which are read as on any other value;
+- An explicit cast of an unpacked array or struct to a matching or equivalent type (§6.22.1, §6.22.2) gives the value an assignment to that type would store (§6.24.1). In `type(a)'(b)`, the destination type is that of `a`. `$left` and `$right` give its declared bounds. The parts keep their order as each is converted to its destination type.
+- Fixed-size arrays are equivalent when each dimension has the same length and the element types are equivalent, as `int` and `bit signed [31:0]` are. An unpacked struct is equivalent only to its own type. Queue bounds do not affect equivalence. A bounded destination drops elements past its bound (§7.10.5).
+- `const'` preserves an unpacked operand's type and value (§6.24.1). In `const'(c ? a : b)` the selected queue keeps all its elements even when the other arm has a smaller bound.
 - A fixed-size bit-stream cast (§6.24.3) from an integral value requires an equal number of bits in the target. Every array element and struct member must have a bit-stream type.
 
 **What is not done**
 
 - A `bit-stream cast from an integral value` to an unpacked array or struct (§6.24.3). For a fixed-size target of the same width, the evaluator reports the cast as unsupported and gives no value.
-- A `bit-stream cast` of an unpacked array or struct to an integral type (§6.24.3).
+- A `bit-stream cast` of an unpacked array or struct (§6.24.3), to an integral type or to an unpacked type that is not equivalent to its own, two elements as three among them, which is reported at the cast.
+- A cast `between kinds of array`, a fixed-size array as a queue or as a dynamic array, which an assignment makes (§7.6), reported at the cast as well.
+- A bit-stream cast of an integral value to a dynamically sized type, or of a string to an unpacked type, is refused as an error, a value that cannot be cast to the type, where §6.24.3 makes it a cast (#1520).
 
 **Implemented by**
 
@@ -970,6 +981,8 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - `member_of_value`
 - `select_of_value`
 - `Value::cast_to_real`
+- `DataType::equivalent_element`
+- `Value::convert_to`
 
 **Tests**
 
@@ -993,6 +1006,16 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - `tests/typing_differential.rs::size_casts_of_a_real_operand_match_verilator`
 - `tests/typing_sv.rs::a_void_cast_has_the_type_and_no_value`
 - `tests/typing_sv.rs::a_function_input_is_no_size_of_a_size_cast`
+- `tests/typing_sv.rs::a_cast_to_an_equivalent_unpacked_type_gives_what_an_assignment_gives`
+- `tests/typing_sv.rs::a_const_cast_preserves_the_selected_queue`
+- `tests/typing_sv.rs::a_cast_around_an_unread_bit_stream_cast_adds_no_report`
+- `tests/typing_sv.rs::nested_aggregate_casts_bound_operand_lookups`
+- `tests/typing_sv.rs::a_cast_of_an_unpacked_value_gives_a_pattern_in_its_operand_no_type`
+- `tests/elaboration.rs::a_cast_to_an_equivalent_unpacked_type_is_read_where_a_constant_is_read`
+- `tests/typing_differential.rs::casts_to_an_equivalent_unpacked_type_match_the_plain_assignment`
+- `tests/typing_differential.rs::a_const_cast_of_a_queue_conditional_matches_verilator`
+- `tests/typing_differential.rs::a_queue_cast_keeps_element_order_when_the_bound_and_ranges_change`
+- `tests/typing_differential.rs::the_references_refuse_a_cast_to_an_equivalent_unpacked_type`
 
 ### 1800-2017 §7.2
 
@@ -2018,7 +2041,7 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - an empty loop variable skips its dimension, fewer loop variables than dimensions iterate the first ones only, a header that names none runs the body not at all, over a dynamic array or a queue the body runs once for each element the array holds when the loop starts, and not at all over an empty one, and so do the loops over a dynamic array, a queue or the keys of an associative array in a later dimension, at the element the loop variables before them select when each loop starts, for as many levels as the array has and under a fixed-size, a dynamic, a queue or an associative dimension alike, a loop over a dimension that follows an empty loop variable being reported as unsupported at its loop variable;
 - a loop variable is an `int` of its loop alone, or of the index type of an associative array, and its value at the end of a pass gives the next index, more loop variables than dimensions are an error, and a second loop variable of one name is an error at the second, a loop variable that hides the receiver name is an error at that variable, receiver subscripts see the implicit loop variables, and the header is checked even in an untaken statement or call;
 - a pattern-matching case (§12.6, §12.6.1) reads its selector once. The first integral constant, wildcard (`.*`) or variable pattern (`.v`) that matches and whose optional `&&&` guard is true selects the statement. A variable takes the selector's type and value for that arm. Constant patterns compare as the items of a `case` do, at the width of the longest of the selector and the constant patterns and as unsigned when one is unsigned (§12.5), and the case keyword determines how they compare unknown bits. Icarus Verilog 13.0 and Verilator 5.054 reject this syntax before evaluation.
-- a `matches` in the condition of an `if` (§12.6.2), alone or as a term joined by `&&&`, takes the same patterns as a pattern-matching case. The terms are read in order up to the first that does not hold, and the variables of a pattern are read by the terms after it and by the first branch, where they hide a local of the same name; the `else` branch and the statements after do not see them. A constant that is the whole pattern compares as an item of a `case` does. Icarus Verilog 13.0 reports a syntax error for this condition.
+- a `matches` in the condition of an `if` (§12.6.2), alone or as a term joined by `&&&`, takes the same patterns as a pattern-matching case. The terms are read in order up to the first that does not hold, and the variables of a pattern are read by the terms after it and by the first branch, where they hide a local of the same name; the `else` branch and the statements after do not see them, a first branch that is a null statement included: in `if (c matches .t) ; else s`, `s` is the `else` branch. A constant that is the whole pattern compares as an item of a `case` does. Icarus Verilog 13.0 reports a syntax error for this condition.
 - the predicate of a conditional operator (§12.6.3) takes the same terms, a `matches` or terms joined by `&&&`, in any expression, a constant function's or a parameter's. The variables of a pattern are read by the later terms and the first branch alone. A predicate with a term that fails is false, the later terms not run; with none that fails and one that is ambiguous it is ambiguous, and the branches combine as §11.4.11 has them. Neither Icarus Verilog 13.0 nor Verilator 5.054 reads `&&&` here, so there is no differential test.
 - a structure pattern (§12.6) matches a packed or an unpacked struct member by member, nested to any depth: by position, one pattern for each member, or `member: pattern` in any order, the members left out ignored. A constant in it shall be integral and compares with its member alone, at the width of the longer of the two and as unsigned when one is unsigned, the case keyword's do-not-cares passed over. Each variable takes its member's type and value, and a name bound twice in one pattern is an error.
 - a `case`, a `casez` and a `casex` compare the selector with the expressions of the arms in order and run the first arm that matches: integral expressions at the width of the longest, and as unsigned when one is unsigned; as reals when a real is among them, an integral expression read on its own (§12.5);
@@ -2072,6 +2095,7 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - `tests/typing_sv.rs::misuses_of_a_matches_predicate_of_a_conditional_operator_are_errors`
 - `tests/typing_sv.rs::a_failed_matches_predicate_is_reported_once`
 - `tests/typing_sv.rs::misuses_of_a_matches_condition_are_errors`
+- `tests/typing_sv.rs::a_null_first_branch_of_a_matches_condition_leaves_the_else_branch`
 - `tests/typing_sv.rs::a_matches_condition_stands_in_recursive_and_skipped_calls`
 - `tests/typing_sv.rs::constant_functions_of_ieee_1800`
 - `tests/typing_sv.rs::calls_bind_actuals_to_formals_in_both_typing_modes`
@@ -5851,8 +5875,54 @@ structs and `real`. For `shortreal`, it warns that it promotes the type to
 width of `shortreal` (IEEE 1800-2017 §6.12 and §11.4.14.2). Measured on
 2026-12-31.
 
+### A cast of an unpacked array or struct to its own type
+
+A cast of an expression that is assignment compatible with the cast's type
+gives what a variable of that type holds once assigned the expression (IEEE
+1800-2017 §6.24.1), and an unpacked array or struct is assignment compatible
+with a type that matches its own or is equivalent to it (§6.22.2, §6.22.3).
+This crate reads such a cast where a constant expression stands. Both
+references reject the casts in the table below.
+
+| Construct, in a function | Icarus Verilog 13.0 | Verilator 5.054 | This crate |
+|---|---|---|---|
+| `a = type(a)'(b);` for `int b[2] = '{1, 2}; int a[2];` | refuses it: `syntax error`, `Malformed statement` | refuses it: `Operator CAST expects a numeric Cast expr operand, but it has data type 'int$[0:1]'` | `a` holds 1 and 2 |
+| `a = a_t'(b);` for `typedef int a_t[2];` and the same variables | refuses it: `Array b needs an array index here.` | refuses it with the same error and `Unsupported: static cast to 'int$[0:1]' from 'bit[31:0]'` | `a` holds 1 and 2 |
+| `a = s_t'(b);` for `typedef struct { int x; int y; } s_t; s_t b = '{3, 4}; s_t a;` | refuses the type: `sorry: Unpacked structs not supported.` | stops with `Internal Error: ../V3Width.cpp:3324: Unimplemented: Casting non-simple data type 'struct top.s_t'` | `a.x` is 3 and `a.y` is 4 |
+
+The values are those of the plain assignment, `a = b;`, which Verilator
+5.054 reads as this crate does: `12` and `34` for the first and the third
+row folded as `a[0] * 10 + a[1]` and `10 * a.x + a.y`, and 7 and 9 under the
+bounds `[0:1]` for an `int b[3:2] = '{7, 9}` assigned to an `int a[0:1]`.
+`tests/typing_differential.rs::casts_to_an_equivalent_unpacked_type_match_the_plain_assignment`
+runs the functions with the plain assignment in Verilator and compares them
+with the casts read here, and
+`tests/typing_differential.rs::the_references_refuse_a_cast_to_an_equivalent_unpacked_type`
+holds what each reference says of the first and the third row. Measured on
+2027-01-01.
+
+When the queue bound and the range of its elements both change, the cast
+and the plain assignment here still agree (§6.22.2, §6.24.1, §7.6).
+Given `int b[$][3:2] = '{'{7, 9}, '{4, 5}, '{1, 2}};` and `int a[$:1][0:1];`,
+both `a = type(a)'(b);` and `a = b;` keep the first two rows (§7.10.5)
+and put 7 at `a[0][0]` and 9 at `a[0][1]`. Verilator 5.054 keeps two rows
+on plain assignment but puts 9 first and 7 second. Icarus Verilog 13.0
+rejects the declarations. Measured on 2027-01-02 and checked for Verilator in
+`tests/typing_differential.rs::a_queue_cast_keeps_element_order_when_the_bound_and_ranges_change`.
+
+For `int a[$:1] = '{1};` and `int b[$] = '{7, 8, 9};`, assigning
+`const'(0 ? a : b)` to an unbounded queue keeps all three elements
+(§6.24.1). Verilator 5.054 agrees at run time. Icarus Verilog 13.0 rejects
+the `const'` syntax. Measured on 2027-01-02 and checked for Verilator in
+`tests/typing_differential.rs::a_const_cast_of_a_queue_conditional_matches_verilator`.
+
 ## How the table is kept true
 
+- On 2027-01-01,
+  `casts_to_an_equivalent_unpacked_type_match_the_plain_assignment` compared
+  four functions that cast an unpacked array or struct to a type equivalent
+  to its own against Verilator 5.054 running the plain assignment. All four
+  agreed. Both references reject the casts with explicit target types.
 - On 2027-01-01,
   `with_ranges_match_verilators_stream_of_the_elements_they_name` compared
   12 streams containing a `with` range against Verilator 5.054 streaming
