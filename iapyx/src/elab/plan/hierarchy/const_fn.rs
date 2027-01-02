@@ -1777,7 +1777,8 @@ pub(in crate::elab) fn lookup_resolved(
 }
 
 /// The diagnostics of one read through the typing layer, as elaboration
-/// reports them: an error of the language under `Code::Parameter`, a name a
+/// reports them: a runtime read in a packed bound under `Code::Range`,
+/// other errors of the language under `Code::Parameter`, a name a
 /// constant function declares twice under `Code::Duplicate` in the section
 /// of the typing layer, which tells it from what the hierarchy reports, a
 /// range after the type operator under `Code::Syntax`, an
@@ -1808,6 +1809,8 @@ fn reports(file: usize, evaluation: &Evaluation, diagnostics: &Diagnostics) -> V
             // two is reported.
             let code = if diagnostic.message == TYPE_OPERATOR_RANGE {
                 Code::Syntax
+            } else if diagnostics.is_select_bound_read(diagnostic) {
+                Code::Range
             } else {
                 Code::Parameter
             };

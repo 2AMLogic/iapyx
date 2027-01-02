@@ -11,6 +11,14 @@ use iapyx_syntax::diagnostics::render_all;
 use iapyx_syntax::text::{LineIndex, TextRange};
 use iapyx_syntax::Diagnostic;
 
+/// A failed request for a runtime value. A probe can discard this error,
+/// but a part-select that needs a constant must report it even in a callee.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RuntimeRead {
+    error: Diagnostic,
+    in_select_bound: bool,
+}
+
 /// The diagnostics of one elaboration.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Diagnostics {
@@ -20,7 +28,7 @@ pub struct Diagnostics {
     /// The parser already diagnosed an expression this evaluation needed.
     pub(crate) encountered_syntax_error: bool,
     /// Errors caused solely by requesting the value of a runtime expression.
-    runtime_value_errors: usize,
+    runtime_value_errors: Vec<RuntimeRead>,
     /// A runtime system call where the language requires a constant,
     /// even if the enclosing expression is only being probed.
     nonconstant_call: bool,
@@ -87,8 +95,28 @@ impl Diagnostics {
     }
 
     pub(super) fn runtime_value_error(&mut self, range: TextRange, message: String) {
-        self.error(range, message);
-        self.runtime_value_errors += 1;
+        let diagnostic = Diagnostic::error(range, message);
+        self.errors.push(diagnostic.clone());
+        self.runtime_value_errors.push(RuntimeRead {
+            error: diagnostic,
+            in_select_bound: false,
+        });
+    }
+
+    pub(super) fn runtime_reads(&self) -> usize {
+        self.runtime_value_errors.len()
+    }
+
+    pub(super) fn mark_select_bound_reads(&mut self, start: usize) {
+        for read in &mut self.runtime_value_errors[start..] {
+            read.in_select_bound = true;
+        }
+    }
+
+    pub(crate) fn is_select_bound_read(&self, error: &Diagnostic) -> bool {
+        self.runtime_value_errors
+            .iter()
+            .any(|read| read.in_select_bound && read.error == *error)
     }
 
     /// A required constant inside an optional fold (for example a slice
@@ -101,7 +129,7 @@ impl Diagnostics {
 
     /// Whether evaluation needed a value only available at run time.
     pub(crate) fn needs_runtime_value(&self) -> bool {
-        self.runtime_value_errors != 0 || self.nonconstant_call
+        !self.runtime_value_errors.is_empty() || self.nonconstant_call
     }
 
     /// An optional constant fold may fall back to type checking when its
@@ -110,7 +138,7 @@ impl Diagnostics {
         self.evaluation_limited
             || self.encountered_syntax_error
             || !self.unsupported.is_empty()
-            || self.errors.len() != self.runtime_value_errors
+            || self.errors.len() != self.runtime_value_errors.len()
     }
 
     /// Reports a construct iapyx does not read yet, in the words a reader
@@ -238,7 +266,8 @@ impl Diagnostics {
     pub fn extend(&mut self, mut other: Diagnostics) {
         self.evaluation_limited |= other.evaluation_limited;
         self.encountered_syntax_error |= other.encountered_syntax_error;
-        self.runtime_value_errors += other.runtime_value_errors;
+        self.runtime_value_errors
+            .append(&mut other.runtime_value_errors);
         self.nonconstant_call |= other.nonconstant_call;
         // Each evaluation fails independently, but two evaluations of the
         // same source read share a diagnostic in the combined list.

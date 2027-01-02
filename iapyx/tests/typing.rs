@@ -1538,6 +1538,44 @@ fn a_constant_function_local_keeps_its_unpacked_range() {
     );
 }
 
+/// A part-select needs the actual bound even for a long sum (§11.5.1).
+/// The last operand widens the first addition to four bits (§11.6.1).
+#[test]
+fn a_long_select_bound_takes_the_width_of_the_whole_sum() {
+    let scope = scope_of("localparam [7:0] V = 8'hff;");
+    let sum = format!("2'd3 + 2'd1{} + 4'd1", "+2'd0".repeat(256));
+    assert_eq!(
+        eval(&scope, &format!("V[{sum}:0]")),
+        Value::int(63, 6, Sign::Unsigned)
+    );
+    assert_eq!(
+        eval(&scope, &format!("V[1 +: {sum}]")),
+        Value::int(31, 5, Sign::Unsigned)
+    );
+    // The final unsigned operand makes the first two operands unsigned.
+    // A real operand instead leaves the integral sum at its own width.
+    for (bound, bits) in [
+        ("2'sb11 + 2'sb01 + 4'd0", 4),
+        ("$rtoi(2'd3 + 2'd1 + 2.25)", 2),
+        ("7 - 2 - 3", 2),
+    ] {
+        let ty = typed(&scope, &format!("V[0 +: {bound}]"));
+        assert_eq!(ty.bit_width(), Some(bits), "{bound}");
+    }
+}
+
+#[test]
+fn a_failed_read_in_a_select_bound_does_not_hide_later_operands() {
+    let scope = scope_of("reg [7:0] V; integer a, b;");
+    let mut diagnostics = Diagnostics::new();
+    typed_diags(&scope, "V[0 +: a + 1 + b]", &mut diagnostics);
+    let [first, last] = diagnostics.errors() else {
+        panic!("{diagnostics:?}");
+    };
+    assert!(first.message.starts_with("`a` is a variable"));
+    assert!(last.message.starts_with("`b` is a variable"));
+}
+
 /// A long chain of operators builds a tree as deep as it is long, past
 /// what the parser's own nesting limit sees; the evaluator reports it rather
 /// than overflowing the stack.

@@ -103,6 +103,8 @@ table, under a heading that names the row: `What is not elaborated` and
 - `tests/elaboration_coverage.rs::expressions`
 - `tests/elaboration.rs::every_statement_of_verilog_2005_lowers_to_a_tree`
 - `tests/elaboration.rs::every_reader_of_a_constant_expression_reads_a_select_through_the_typing_layer`
+- `tests/elaboration_differential/value_select_bounds.rs::only_the_bounds_and_width_require_a_constant_call`
+- `tests/elaboration_differential/value_select_bounds.rs::a_long_bound_or_width_still_requires_a_constant_operand`
 - `tests/elaboration.rs::a_select_after_a_concatenation_or_a_replication_is_lowered_in_a_process_expression`
 - `tests/elaboration.rs::a_second_select_and_a_select_of_an_lvalue_are_syntax_errors`
 - `tests/elaboration_differential/typed_process_expressions.rs::every_position_that_reads_a_value_refuses_an_invalid_concatenation_at_the_operand`
