@@ -709,6 +709,7 @@ table, under a heading that names the row: `What is not elaborated` and
 - A port with no default is reported under `.*`, and so is an implicit `.name` connection whose name is missing, the default written or not.
 - A port of a non-ANSI header written `.EXT(sig)` names the port apart from the object it binds: an instance connects the port as `EXT`, by order, by name and with `.*`, and the object is the `sig` the body declares with its direction and its net or variable declaration, as for any port of a header of names (IEEE 1364-2005 §12.3.2).
 - An explicit ANSI port `input .EXT(sig)` binds the `sig` the body declares as any net or variable, without a direction there (IEEE 1800 §23.2.2.1/2). An instance connects it as `EXT`, by order, by name and with `.*`. The parentheses take a name, a constant bit or part select, `input .LO(r[3:0])`, or a concatenation of these, each read with the parameters of the instance. Several ports can bind one object, which is `Inout` where some are inputs and some are outputs. An `inout` port binds a net and a `ref` port binds a variable. A name that is no net or variable of the module is an error at the port. [The record](elaboration-coverage/disagreements/178-an-explicit-port-of-an-ansi-header.md) has the refusals of both references.
+- External port names must be distinct. Each port keeps its own direction, and the object combines the directions of its valid bindings, including an ordinary ANSI declaration. A `ref` port can share the storage of a named event. A nonintegral member of a packed port concatenation is an error at the member in each instance where its type fails the check.
 - A port with an empty pair of parentheses, `.E()` in a header of names and `input .E()` in an ANSI-style one, connects to nothing inside the module (IEEE 1364-2005 §12.3.2; IEEE 1800 §23.2.2.1). An instance connects it by order or as `E`, and each element of an instance array keeps the actual whole. Both references refuse it, as [the record](elaboration-coverage/disagreements/178-a-port-with-an-empty-pair-of-parentheses.md) gives.
 - A bit or part select of a non-ANSI header port, `bus[1]`, `bus[3:0]` or `.SEL(bus[1])`, binds the port to that part of the object: the object is declared whole, and each instance reads the index or the bounds with its own parameters, as a range bound;
 - they shall be known integers within the range of the declaration, a part select shall run as the range does, and an indexed part select and a second select are errors, as both references refuse them.
@@ -777,6 +778,12 @@ table, under a heading that names the row: `What is not elaborated` and
 - `tests/elaboration_differential.rs::an_output_of_an_integer_or_a_time_type_is_read_as_the_references_read_it_in_verilog_2005`
 - `tests/elaboration.rs::an_explicit_ansi_port_binds_the_object_the_body_declares`
 - `tests/elaboration.rs::an_explicit_ansi_port_binds_a_part_and_a_concatenation`
+- `tests/elaboration.rs::explicit_ansi_ports_require_distinct_external_names`
+- `tests/elaboration.rs::explicit_ansi_port_concatenations_require_integral_members`
+- `tests/elaboration.rs::explicit_ansi_port_members_are_checked_in_each_instance`
+- `tests/elaboration.rs::explicit_ansi_ports_combine_their_directions_with_an_ordinary_port`
+- `tests/elaboration.rs::explicit_ansi_ref_ports_share_named_event_storage`
+- `tests/elaboration.rs::explicit_ansi_ports_reject_only_the_invalid_binding_of_a_shared_object`
 - `tests/elaboration.rs::an_explicit_ansi_port_that_binds_no_net_or_variable_is_reported`
 - `tests/elaboration.rs::an_ansi_port_named_apart_from_its_object_keeps_its_header_direction`
 - `tests/elaboration.rs::an_explicit_ansi_ref_port_leaves_a_same_named_body_variable_independent`

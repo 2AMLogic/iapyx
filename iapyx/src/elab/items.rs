@@ -16,8 +16,8 @@ use crate::body_rules::{self, Body};
 use crate::connections::{match_connections, Matched, Reached, Refusal};
 use crate::design::{
     Assign, Charge, Code, Connection, Construct, DefKind, Delay, Diagnostic, Direction, Drive,
-    Expr, ExprId, ExprKind, GateKind, Instance, InstanceId, Loc, NetProps, ObjKind, ObjectId, Port,
-    Process, ProcessKind, Section, Select, StmtId, Strength, VectorKind,
+    Expr, ExprId, ExprKind, GateKind, Instance, InstanceId, Loc, NetProps, ObjectId, Port, Process,
+    ProcessKind, Section, Select, StmtId, Strength, VectorKind,
 };
 use crate::typing::scope::identifier_key;
 
@@ -669,20 +669,31 @@ impl Elaborator<'_> {
     /// Bind in the child scope once its formal types include the instance's
     /// parameter values. Connection expressions already refer to parent objects.
     pub(super) fn bind_ports(&mut self, ctx: Ctx, def: DefId, ports: &[Port]) {
+        let mut refs = Vec::new();
         for (index, port) in ports.iter().enumerate() {
-            if let Some(written) = self.port_selects.get(&(def, index)).cloned() {
-                match written {
-                    PortExpression::Select(selects) => {
-                        self.bind_selected_port(ctx, index, port, &selects);
-                    }
-                    PortExpression::Concatenation {
-                        references,
-                        bindable,
-                    } => {
-                        self.bind_concatenated_port(ctx, index, port, &references, bindable);
-                    }
-                    PortExpression::Empty => {}
+            let written = self.port_selects.get(&(def, index)).cloned();
+            let by_ref = port.direction == Some(Direction::Ref);
+            if self
+                .bind_header_port(ctx, index, port, written.as_ref())
+                .is_none()
+            {
+                // A non-ANSI concatenation missing a direction still keeps
+                // its actual. Only a complete ref formal rejects it.
+                let ref_expression = by_ref
+                    && matches!(
+                        written,
+                        Some(
+                            PortExpression::Select(_)
+                                | PortExpression::Concatenation { bindable: true, .. }
+                        )
+                    );
+                if (ref_expression || self.explicit_ports.contains(&port.loc))
+                    && index < self.design().instance(ctx.instance).connections.len()
+                {
+                    self.builder.set_connection(ctx.instance, index, None);
                 }
+            } else if by_ref && written.is_none() && !port.object_name().is_empty() {
+                refs.push((index, port));
             }
         }
         self.split_array_ports(ctx, def, ports);
@@ -690,13 +701,7 @@ impl Elaborator<'_> {
         // after comparing the ultimate storage owners of all valid actuals.
         let mut owners = HashMap::new();
         let mut slots = Vec::new();
-        for (index, port) in ports.iter().enumerate() {
-            if self.port_selects.contains_key(&(def, index)) {
-                continue;
-            }
-            if port.direction != Some(Direction::Ref) || port.object_name().is_empty() {
-                continue;
-            }
+        for (index, port) in refs {
             let instance = self.design().instance(ctx.instance);
             // Roots have no parent connections, and a port whose actual was
             // reported has none.
@@ -760,7 +765,7 @@ impl Elaborator<'_> {
                 let actual = self.design().object(id);
                 let expected = self.design().r#type(formal.ty);
                 let supplied = self.design().r#type(actual.ty);
-                if formal.kind != ObjKind::Var || expected.is_error() || supplied.is_error() {
+                if !formal.kind.is_variable() || expected.is_error() || supplied.is_error() {
                     return None; // The declaration already reported the error.
                 }
                 if expected.equivalent(supplied) {

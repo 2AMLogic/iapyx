@@ -23235,6 +23235,160 @@ fn an_explicit_ansi_port_binds_a_part_and_a_concatenation() {
     }
 }
 
+#[test]
+fn explicit_ansi_ports_require_distinct_external_names() {
+    for header in [
+        "input .A(s), output .A(t)",
+        "input .A(s), output .\\A (t)",
+        "input A, output .A(t)",
+        "input .A(s), output A",
+        "input A, output A",
+    ] {
+        let source = format!(
+            "module leaf({header}); wire s, t; endmodule\n\
+             module top; wire A; leaf u(.A(A)), v(.*); endmodule"
+        );
+        let found = systemverilog(&source);
+        let [error] = found.diagnostics.as_slice() else {
+            panic!("{header}: {}", found.render());
+        };
+        assert_eq!(error.code, Code::Duplicate, "{header}");
+        let loc = error.loc.unwrap();
+        assert!((loc.start as usize) > source.find(',').unwrap(), "{header}");
+        assert!(source[loc.start as usize..loc.end as usize].contains('A'));
+        for path in ["top.u", "top.v"] {
+            assert_eq!(
+                connections(&found, path),
+                [Some("A".into()), None],
+                "{header}"
+            );
+        }
+    }
+}
+
+#[test]
+fn explicit_ansi_port_concatenations_require_integral_members() {
+    for direction in ["input", "output"] {
+        let source = format!(
+            "module leaf({direction} .C({{r,b}})); real r; logic b; endmodule\n\
+             module top; wire [1:0] w; leaf u(w), v(w); endmodule"
+        );
+        let found = systemverilog(&source);
+        let [error] = found.diagnostics.as_slice() else {
+            panic!("{direction}: {}", found.render());
+        };
+        assert_eq!(
+            error.message,
+            "an operand of a concatenation shall be integral, and this is a real"
+        );
+        let loc = error.loc.unwrap();
+        assert_eq!(&source[loc.start as usize..loc.end as usize], "r");
+        for path in ["top.u", "top.v"] {
+            assert_eq!(selects(&found, path), [None]);
+            assert_eq!(connections(&found, path), [None]);
+        }
+    }
+}
+
+#[test]
+fn explicit_ansi_port_members_are_checked_in_each_instance() {
+    let found = systemverilog(concat!(
+        "module leaf #(parameter type T = logic) (input .A(b), output .C({b,r}));\n",
+        "  logic b; T r; endmodule\n",
+        "module top; wire a; wire [1:0] w; leaf #(.T(real)) u(a, w); leaf v(a, w); endmodule\n",
+    ));
+    assert_eq!(
+        problems(&found, Severity::Error),
+        ["top.sv:1:68: an operand of a concatenation shall be integral, and this is a real"]
+    );
+    assert_eq!(selects(&found, "top.u"), [None, None]);
+    assert_eq!(selects(&found, "top.v"), [None, Some("{b, r}".into())]);
+    for (path, expected) in [("top.u.b", Direction::Input), ("top.v.b", Direction::Inout)] {
+        assert_eq!(
+            found.design.object(object(&found, path)).port,
+            Some(expected)
+        );
+    }
+}
+
+#[test]
+fn explicit_ansi_ports_combine_their_directions_with_an_ordinary_port() {
+    for header in ["input wire a, output .O(a)", "output .O(a), input wire a"] {
+        let found = systemverilog(&format!(
+            "module leaf({header}, input b); specify (b => a) = 1; endspecify endmodule"
+        ));
+        assert!(found.diagnostics.is_empty(), "{}", found.render());
+        assert_eq!(paths(&found, "leaf"), ["(b => a) = (1)"]);
+        let design = &found.design;
+        assert_eq!(
+            design.object(object(&found, "leaf.a")).port,
+            Some(Direction::Inout)
+        );
+        let def = design.instance(instance(&found, "leaf")).def;
+        for port in &design.def(def).ports {
+            let expected = if port.name == "O" {
+                Direction::Output
+            } else {
+                Direction::Input
+            };
+            assert_eq!(port.direction, Some(expected), "{}", port.name);
+        }
+    }
+}
+
+#[test]
+fn explicit_ansi_ref_ports_share_named_event_storage() {
+    let found = systemverilog(concat!(
+        "module leaf(ref .EXT(e)); event e; endmodule\n",
+        "module top; event tick; leaf u(tick); endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let formal = object(&found, "top.u.e");
+    assert_eq!(found.design.object(formal).kind, ObjKind::Event);
+    assert_eq!(found.design.object(formal).port, Some(Direction::Ref));
+    assert_eq!(
+        found.design.variable_storage(formal),
+        Some(object(&found, "top.tick"))
+    );
+    assert_eq!(connections(&found, "top.u"), [Some("tick".into())]);
+}
+
+#[test]
+fn explicit_ansi_ports_reject_only_the_invalid_binding_of_a_shared_object() {
+    let valid = "input .A({p[0],q})";
+    let invalid = "inout .B(p[1])";
+    for (header, good) in [
+        (format!("{valid}, {invalid}"), 0),
+        (format!("{invalid}, {valid}"), 1),
+    ] {
+        let found = systemverilog(&format!(
+            "module leaf({header}); logic [1:0] p; logic q; endmodule\n\
+             module top; wire [1:0] A; wire B; leaf u(.*), v(.*); endmodule"
+        ));
+        let [error] = found.diagnostics.as_slice() else {
+            panic!("{header}: {}", found.render());
+        };
+        assert_eq!(
+            error.message,
+            "the inout port `B` must bind a net, and `p` is a variable"
+        );
+        for path in ["top.u", "top.v"] {
+            let bound = selects(&found, path);
+            assert_eq!(
+                bound[good].as_deref(),
+                Some("{p[0], q}"),
+                "{header}: {path}"
+            );
+            assert_eq!(bound[1 - good], None, "{header}: {path}");
+            let actuals = connections(&found, path);
+            assert_eq!(actuals[good].as_deref(), Some("A"));
+            assert_eq!(actuals[1 - good], None);
+            let p = found.design.object(object(&found, &format!("{path}.p")));
+            assert_eq!(p.port, Some(Direction::Input));
+        }
+    }
+}
+
 /// What an explicit ANSI port cannot bind is an error at the port, and an
 /// expression elaboration does not read is reported under the ports.
 #[test]

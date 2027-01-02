@@ -938,11 +938,16 @@ impl Builder {
         self.design.instances[instance.index()].connections[port].expr = expr;
     }
 
-    /// Makes an object the body declares the object of a port, with the
-    /// direction the header gives it, `input .EXT(sig)` (IEEE 1800
-    /// §23.2.2.2).
-    pub fn set_port_direction(&mut self, object: ObjectId, direction: Direction) {
-        self.design.objects[object.index()].port = Some(direction);
+    /// Combines an explicit port's direction with those already given to
+    /// the object, including by an ordinary ANSI declaration. A reference
+    /// determines storage even when another port also uses the object.
+    pub fn add_port_direction(&mut self, object: ObjectId, direction: Direction) {
+        let port = &mut self.design.objects[object.index()].port;
+        *port = Some(match (*port, direction) {
+            (Some(Direction::Ref), _) | (_, Direction::Ref) => Direction::Ref,
+            (Some(previous), _) if previous != direction => Direction::Inout,
+            _ => direction,
+        });
     }
 
     /// Gives a port of one instance what the header binds it to besides

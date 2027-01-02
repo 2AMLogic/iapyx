@@ -191,10 +191,12 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   For an ANSI-style port written `input .EXT(sig)` (IEEE 1800 §23.2.2.1/2),
   the definition's port is `EXT`, `Port::object_name` is `sig`, and the
   body declares `sig` as any net or variable, without a direction.
-  `Object::port` of `sig` is the direction of its port: `Inout` where some
-  of the ports that bind it are inputs and some are outputs, and `Ref` where
-  one is a `ref`. A constant select or a concatenation in the parentheses is
-  held by `Design::port_select`, as in a header of names. Inside the module,
+  `Object::port` of `sig` combines the directions of the ports that bind it,
+  including an ordinary declaration in the header. It is `Inout` where some
+  are inputs and some are outputs, and `Ref` where one is a `ref`. Each
+  `Port` keeps its own direction. A constant select or a concatenation of
+  integral references in the parentheses is held by `Design::port_select`,
+  as in a header of names. Inside the module,
   a reference to `EXT` needs its own declaration. A bare port following this
   declaration inherits its input direction and default type.
   A `ref` port aliases a connected variable of equivalent type (IEEE

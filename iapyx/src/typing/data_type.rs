@@ -838,6 +838,14 @@ impl DataType {
         }
     }
 
+    /// A packed concatenation joins integral operands (IEEE 1800 §11.4.12).
+    /// A type already in error has its own diagnostic.
+    pub(crate) fn packed_concat_operand_error(&self) -> Option<String> {
+        (!self.is_integral() && *self != Self::Error).then(|| {
+            format!("an operand of a concatenation shall be integral, and this is a {self}")
+        })
+    }
+
     /// Type errors for an operand of a static cast to this type (IEEE 1800
     /// §6.24.1). A void call gives no value (§13.4.1). A string takes a
     /// string or an integral value (§6.16, §6.22.4). A real takes no

@@ -1461,16 +1461,10 @@ impl Evaluator<'_> {
             );
         }
         let evaluated = self.value_of_element(operand, at, want);
-        if !evaluated.ty.is_integral()
-            && !matches!(evaluated.ty, DataType::String | DataType::Error)
-        {
-            return self.error(
-                operand.text_range(),
-                format!(
-                    "an operand of a concatenation shall be integral, and this is a {}",
-                    evaluated.ty
-                ),
-            );
+        if evaluated.ty != DataType::String {
+            if let Some(message) = evaluated.ty.packed_concat_operand_error() {
+                return self.error(operand.text_range(), message);
+            }
         }
         evaluated
     }

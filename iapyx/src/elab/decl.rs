@@ -7,7 +7,7 @@
 //! the two views have to agree; a port of a header that declares its ports
 //! has one view.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use iapyx_syntax::ast::{self, AstNode, ModuleDecl, UnpackedDimension};
 use iapyx_syntax::SyntaxElement::{Node, Token};
@@ -448,7 +448,6 @@ impl Elaborator<'_> {
     /// their declarations gave, and reports a port nothing declares.
     pub(crate) fn finish_ports(&mut self, ctx: Ctx, def: DefId) {
         let ports: Vec<Port> = self.design().def(def).ports.clone();
-        self.finish_explicit_ports(ctx, &ports);
         for (index, port) in ports.iter().enumerate() {
             if self.explicit_ports.contains(&port.loc) {
                 continue;
@@ -491,73 +490,83 @@ impl Elaborator<'_> {
         self.builder.sort_scope(ctx.scope);
     }
 
-    /// Gives the objects the explicit ports of an ANSI-style header bind,
-    /// `input .EXT(sig)`, the direction of their ports (IEEE 1800
-    /// §23.2.2.2). The body declares each as it declares any net or
-    /// variable. A name it declares no net or variable for, a variable an
-    /// `inout` binds and a net a `ref` binds (§23.3.3) are errors at the
-    /// port.
-    fn finish_explicit_ports(&mut self, ctx: Ctx, ports: &[Port]) {
-        let mut bound: Vec<(ObjectId, Direction)> = Vec::new();
-        for port in ports {
-            let Some(direction) = port
-                .direction
-                .filter(|_| self.explicit_ports.contains(&port.loc))
-            else {
-                continue;
-            };
-            for name in port.objects() {
-                let Some(id) = self.design().lookup(ctx.scope, name) else {
-                    let kind = self
-                        .non_value(ctx.scope, name)
-                        .map(|kind| (ctx.scope, LexicalDeclaration::NonValue(kind)));
-                    self.missing_object(ctx, name, port.loc, kind);
-                    continue;
-                };
-                let called = &port.name;
-                let message = match (&self.design().object(id).kind, direction) {
-                    (ObjKind::Var, Direction::Inout) => {
-                        format!(
-                            "the inout port `{called}` must bind a net, and `{name}` is a variable"
-                        )
-                    }
-                    (ObjKind::Net(_), Direction::Ref) => {
-                        format!(
-                            "the ref port `{called}` must bind a variable, and `{name}` is a net"
-                        )
-                    }
-                    (ObjKind::Net(_) | ObjKind::Var, _) => {
-                        bound.push((id, direction));
-                        continue;
-                    }
-                    _ => format!(
-                        "the port `{called}` binds `{name}`, which is no net and no variable"
-                    ),
-                };
-                self.port_declaration_error(ctx, name, port.loc, message);
+    /// Bind one slot in this instance. Publish its directions only after
+    /// all references and selects have been checked. A rejected alias
+    /// must neither contribute a direction nor invalidate another slot.
+    pub(super) fn bind_header_port(
+        &mut self,
+        ctx: Ctx,
+        index: usize,
+        port: &Port,
+        written: Option<&PortExpression>,
+    ) -> Option<()> {
+        let explicit = port
+            .direction
+            .filter(|_| self.explicit_ports.contains(&port.loc));
+        match written {
+            Some(PortExpression::Concatenation {
+                references,
+                bindable,
+            }) => {
+                let expression =
+                    self.concatenated_port(ctx, port, references, *bindable, explicit)?;
+                self.builder
+                    .bind_port_select(ctx.instance, index, expression);
+            }
+            Some(PortExpression::Empty) => {}
+            _ => {
+                let name = port.object_name();
+                if name.is_empty() || (explicit.is_none() && written.is_none()) {
+                    return Some(());
+                }
+                let object = self.header_port_object(ctx, port, name, explicit)?;
+                if let Some(PortExpression::Select(selects)) = written {
+                    let expression = self.selected_port(ctx, port, object, selects)?;
+                    self.builder
+                        .bind_port_select(ctx.instance, index, expression);
+                }
+                if let Some(direction) = explicit {
+                    self.builder.add_port_direction(object, direction);
+                }
             }
         }
-        let mut given: HashMap<ObjectId, Direction> = HashMap::new();
-        for (id, direction) in bound {
-            // A direction the header declares the object with stands, but
-            // for a `ref`, which makes the object another's storage.
-            if direction != Direction::Ref && self.design().object(id).port.is_some() {
-                continue;
+        Some(())
+    }
+
+    /// Resolve a reference and check an explicit ANSI port's direction
+    /// (IEEE 1800 §23.2.2.2, §23.3.3). A direction can be wrong for this
+    /// port without invalidating the object for any other port.
+    fn header_port_object(
+        &mut self,
+        ctx: Ctx,
+        port: &Port,
+        name: &str,
+        explicit: Option<Direction>,
+    ) -> Option<ObjectId> {
+        let object = self.design().lookup(ctx.scope, name);
+        let Some(direction) = explicit else {
+            return object;
+        };
+        let Some(id) = object else {
+            let kind = self
+                .non_value(ctx.scope, name)
+                .map(|kind| (ctx.scope, LexicalDeclaration::NonValue(kind)));
+            return self.missing_object(ctx, name, port.loc, kind);
+        };
+        let called = &port.name;
+        let kind = &self.design().object(id).kind;
+        let message = match (kind, direction) {
+            (_, Direction::Inout) if kind.is_variable() => {
+                format!("the inout port `{called}` must bind a net, and `{name}` is a variable")
             }
-            given
-                .entry(id)
-                .and_modify(|first| {
-                    *first = match (*first, direction) {
-                        (Direction::Ref, _) | (_, Direction::Ref) => Direction::Ref,
-                        (first, second) if first == second => first,
-                        _ => Direction::Inout,
-                    }
-                })
-                .or_insert(direction);
-        }
-        for (id, direction) in given {
-            self.builder.set_port_direction(id, direction);
-        }
+            (ObjKind::Net(_), Direction::Ref) => {
+                format!("the ref port `{called}` must bind a variable, and `{name}` is a net")
+            }
+            _ if kind.is_variable() || matches!(kind, ObjKind::Net(_)) => return Some(id),
+            _ => format!("the port `{called}` binds `{name}`, which is no net and no variable"),
+        };
+        self.error(Code::Port, port.loc, message);
+        None
     }
 
     /// Declares the object a port of a header that lists names binds,
@@ -610,35 +619,27 @@ impl Elaborator<'_> {
     /// Gives the instance the concatenation its port binds, `.CX({b, c})`
     /// or `{b, c[1]}` (IEEE 1364-2005 §12.3.2): each reference as an
     /// lvalue in the scope of the instance, a select of it as
-    /// [`Self::bind_selected_port`] reads one. The port binds nothing when
+    /// [`Self::selected_port`] reads one. The port binds nothing when
     /// a select of a reference is reported. A concatenation in a `ref`
     /// port is reported as a select in one is, and leaves the connection
     /// unbound.
-    pub(super) fn bind_concatenated_port(
+    fn concatenated_port(
         &mut self,
         ctx: Ctx,
-        index: usize,
         port: &Port,
         references: &[PortReference],
         bindable: bool,
-    ) {
+        explicit: Option<Direction>,
+    ) -> Option<ExprId> {
         if bindable && port.direction == Some(Direction::Ref) {
             self.unsupported(
                 Section::Ports,
                 port.loc,
                 "a concatenation in a ref port of the header",
             );
-            let connected = index < self.design().instance(ctx.instance).connections.len();
-            if let Some(first) = self
-                .design()
-                .lookup(ctx.scope, &port.members[0])
-                .filter(|_| connected)
-            {
-                self.builder.bind_ref_port(ctx.instance, index, first, None);
-            }
-            return;
+            return None;
         }
-        let explicit = self.explicit_ports.contains(&port.loc);
+        let mut objects = Vec::new();
         let mut parts = Vec::with_capacity(references.len());
         let mut complete = bindable;
         for (name, reference) in port.members.iter().zip(references) {
@@ -647,29 +648,37 @@ impl Elaborator<'_> {
             // A member binds only as the object of a port this instance
             // declared; a parameter or a conflicting declaration is not.
             let object = self
-                .design()
-                .lookup(ctx.scope, name)
+                .header_port_object(ctx, port, name, explicit)
                 .filter(|&id| {
                     let object = self.design().object(id);
-                    object.port.is_some() && !self.design().r#type(object.ty).is_error()
+                    (explicit.is_some() || object.port.is_some())
+                        && !self.design().r#type(object.ty).is_error()
                 })
                 .filter(|_| !self.port_conflicts.contains(&key));
             let Some(object) = object else {
                 complete = false;
                 continue;
             };
+            if explicit.is_some() {
+                objects.push(object);
+            }
             let loc = self.loc(path);
             let written = path.child_nodes(SELECT).collect::<Vec<_>>();
             if written.is_empty() {
+                if let Some(message) = self.object_type(object).packed_concat_operand_error() {
+                    self.error(Code::Port, loc, message);
+                    complete = false;
+                    continue;
+                }
                 parts.push(self.builder.add_expr(Expr {
                     kind: ExprKind::Ref(object),
                     loc,
                 }));
                 continue;
             }
-            if explicit && self.selects_beyond_reference(object, &written) {
+            if explicit.is_some() && self.selects_beyond_reference(object, &written) {
                 self.unread_port_expression(port);
-                return;
+                return None;
             }
             // Every select is read, so each bad one is reported.
             match self.port_select(ctx, name, object, &written, loc) {
@@ -678,49 +687,41 @@ impl Elaborator<'_> {
             }
         }
         if !complete {
-            return;
+            return None;
         }
-        let concatenation = self.builder.add_expr(Expr {
+        if let Some(direction) = explicit {
+            for object in objects {
+                self.builder.add_port_direction(object, direction);
+            }
+        }
+        Some(self.builder.add_expr(Expr {
             kind: ExprKind::Concat(parts.into_boxed_slice()),
             loc: port.loc,
-        });
-        self.builder
-            .bind_port_select(ctx.instance, index, concatenation);
+        }))
     }
 
     /// Binds the selected part after the instance has declared the whole object.
-    pub(super) fn bind_selected_port(
+    fn selected_port(
         &mut self,
         ctx: Ctx,
-        index: usize,
         port: &Port,
+        object: ObjectId,
         selects: &[SyntaxNode],
-    ) {
+    ) -> Option<ExprId> {
         let name = port.object_name();
         let explicit = self.explicit_ports.contains(&port.loc);
-        // `finish_explicit_ports` gave no direction to what it reported.
-        let Some(object) = self
-            .design()
-            .lookup(ctx.scope, name)
-            .filter(|&id| !explicit || self.design().object(id).port.is_some())
-        else {
-            return;
-        };
         if port.direction == Some(Direction::Ref) {
             self.unsupported(
                 Section::Ports,
                 port.loc,
                 &format!("a select of `{name}` in a ref port of the header"),
             );
-            if index < self.design().instance(ctx.instance).connections.len() {
-                self.builder
-                    .bind_ref_port(ctx.instance, index, object, None);
-            }
+            return None;
         } else if explicit && self.selects_beyond_reference(object, selects) {
             self.unread_port_expression(port);
-        } else if let Some(select) = self.port_select(ctx, name, object, selects, port.loc) {
-            self.builder.bind_port_select(ctx.instance, index, select);
+            return None;
         }
+        self.port_select(ctx, name, object, selects, port.loc)
     }
 
     fn unread_port_expression(&mut self, port: &Port) {

@@ -156,7 +156,11 @@ pub(crate) fn match_connections(
     let wildcard = wildcard.map(|index| {
         let mut implicit = Vec::new();
         for (port, name) in ports.iter().enumerate() {
-            if name.is_some_and(|name| !seen_names.contains(name)) {
+            // Recover a duplicate header name at its first slot, just as
+            // an explicit named connection does.
+            if name.is_some_and(|name| {
+                positions.get(name) == Some(&port) && !seen_names.contains(name)
+            }) {
                 implicit.push(port);
                 // A refused positional actual cannot displace an accepted .*.
                 if !matched[index].mixed || by_port[port].is_none() {

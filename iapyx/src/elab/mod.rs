@@ -1343,7 +1343,20 @@ impl DeclarationReader<'_> {
                 _ => {}
             }
         }
+        // Named connections and .* address the external names, even when
+        // several different ports bind the same object. Unnamed slots
+        // are reached by position alone (IEEE 1800 §23.3.2).
+        let mut external = HashMap::new();
         for port in &mut ports {
+            if !port.name.is_empty() {
+                let first = external
+                    .entry(identifier_key(&port.name))
+                    .or_insert(port.loc);
+                if *first != port.loc {
+                    self.diagnostics
+                        .push(duplicate_declaration(&port.name, port.loc, *first));
+                }
+            }
             // An explicit port of an ANSI-style header keeps its own
             // direction, whatever the body declares.
             if ansi && port.object.is_some() {
@@ -2258,14 +2271,7 @@ impl Elaborator<'_> {
     }
 
     fn duplicate_object(&mut self, name: &str, loc: Loc, first: Loc) {
-        self.report(
-            Diagnostic::error(
-                Code::Duplicate,
-                loc,
-                format!("`{name}` is declared twice in one scope"),
-            )
-            .with_note(first, "it was declared here".to_owned()),
-        );
+        self.report(duplicate_declaration(name, loc, first));
     }
 
     /// The object an undeclared name stands for in a port connection or
@@ -2939,6 +2945,15 @@ fn interface_port(decl: &ast::PortDecl) -> bool {
             || node
                 .child_node(DATA_TYPE)
                 .is_some_and(|ty| ty.child_node(PATH_EXPR).is_some()))
+}
+
+fn duplicate_declaration(name: &str, loc: Loc, first: Loc) -> Diagnostic {
+    Diagnostic::error(
+        Code::Duplicate,
+        loc,
+        format!("`{name}` is declared twice in one scope"),
+    )
+    .with_note(first, "it was declared here")
 }
 
 /// How a diagnostic names a port bound to a concatenation: its name,
