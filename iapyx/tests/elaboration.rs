@@ -6694,6 +6694,68 @@ fn a_constant_function_that_assigns_a_concatenation_gives_elaboration_its_value(
     }
 }
 
+/// The parameter a constant function gives through a concatenation it
+/// assigns declares the range of a net: the sum is read in the five bits of
+/// `{c, s}` (IEEE 1364-2005 §5.4.1, §9.2), so 9 + 8 keeps its carry.
+#[test]
+fn a_range_reads_the_carry_a_constant_function_assigns_to_a_concatenation() {
+    let text = "module top;
+           function automatic [4:0] add(input [3:0] a, input [3:0] b);
+             reg c; reg [3:0] s;
+             begin {c, s} = a + b; add = {c, s}; end
+           endfunction
+           localparam P = add(4'd9, 4'd8);
+           wire [P-1:0] result;
+         endmodule";
+    for (language, found) in both_languages(text) {
+        assert_eq!(lines(&found), [""; 0], "{language}");
+        assert_eq!(
+            top_parameter(&found, "P"),
+            Some(Const::int(17, 5, false)),
+            "{language}"
+        );
+        let result = found.design.object(object(&found, "top.result"));
+        assert_eq!(
+            found.design.r#type(result.ty).packed,
+            [Dim::new(16, 0)],
+            "{language}"
+        );
+    }
+}
+
+/// The result of a string method is no `variable_lvalue` (IEEE 1800-2017
+/// Annex A.8.2, A.8.5), so as an operand of a concatenation a constant
+/// function assigns it is one error that stands at the operand: where the
+/// write runs, where `if (0)` guards it and where the only call of the
+/// function is in the arm of a conditional that is not selected.
+#[test]
+fn a_string_method_in_a_concatenation_target_is_one_error_at_the_operand() {
+    for (operand, message) in [
+        ("s.len", "the assignment target shall be a variable"),
+        (
+            "s.toupper().len",
+            "what a concatenation assigns shall be a variable, a select of one or a \
+             concatenation of these",
+        ),
+    ] {
+        for (guard, value) in [("", "f()"), ("if (0) ", "f()"), ("", "1 ? 0 : f()")] {
+            let text = format!(
+                "module top;
+                   function automatic int f();
+                     string s;
+                     int i;
+                     {guard}{{{operand}, i}} = 3;
+                     return 1;
+                   endfunction
+                   localparam int P = {value};
+                 endmodule"
+            );
+            let found = systemverilog(&text);
+            assert_eq!(errors_at(&found), [(operand, message)], "{text}");
+        }
+    }
+}
+
 /// An optional fold of a port expression can fail even when its operand
 /// is constant. An array needs the actual width, so its evaluator reports
 /// the unsupported construct. A failed parameter has its own diagnostic.
