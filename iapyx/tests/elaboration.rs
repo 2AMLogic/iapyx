@@ -7217,8 +7217,7 @@ fn an_operator_expression_as_an_actual_of_an_instance_array_of_another_width_is_
 /// A terminal of an instance array that is an unpacked array is an error at
 /// the terminal, once for the array, and the terminal is left unconnected on
 /// every element (IEEE 1364-2005 clause 7, clause 8; IEEE 1800 §28.3.6,
-/// clause 29), where it was reported as not elaborated yet: both references
-/// refuse it. The other terminals of each element stay connected, and a
+/// clause 29). The other terminals of each element stay connected, and a
 /// module port still takes an element of an unpacked array in SystemVerilog.
 #[test]
 fn an_unpacked_array_as_a_terminal_of_an_instance_array_is_reported_once() {
@@ -7269,10 +7268,8 @@ fn an_unpacked_array_as_a_terminal_of_an_instance_array_is_reported_once() {
 /// error at the terminal with the code `connection`, and the terminal is
 /// left unconnected, in a single instance as in an array and in Verilog-2005
 /// as in SystemVerilog (IEEE 1364-2005 clause 7, clause 8; IEEE 1800
-/// §28.3.6, clause 29): both references refuse a whole array at a one-bit
-/// terminal, where a single instance read it without a diagnostic. The other
-/// terminals stay connected, and an element of the array, a real and a
-/// string are read as before.
+/// §28.3.6, clause 29). The other terminals stay connected, and an element
+/// of the array, a real and a string are read as before.
 #[test]
 fn an_unpacked_array_as_a_terminal_of_a_gate_or_a_primitive_is_an_error() {
     let text = format!(
@@ -7409,6 +7406,100 @@ endmodule\n"
             assert!(diagnostic.message.contains(&detail), "{}", found.render());
         }
     }
+}
+
+#[test]
+fn single_terminals_keep_the_folded_bounds_of_unpacked_slices() {
+    let text = format!(
+        "{PRIMITIVE_UD}module top;
+  localparam L = 2;
+  wire [3:0] d [0:3];
+  wire a, b, c, e, f, i, y;
+  buf g1(a, d[1:L]);
+  buf g2(b, d[1:1+1]);
+  buf g3(c, d[1+:L]);
+  buf g4(d[L:3], i);
+  ud u(e, d[L-:L]);
+  buf g5(f, top.d[1:L]);
+  buf valid(y, d[L][1:0]);
+endmodule\n"
+    );
+    for found in [plain(&text), systemverilog(&text)] {
+        assert_eq!(found.diagnostics.len(), 6, "{}", found.render());
+        for (diagnostic, (actual, dims)) in found.diagnostics.iter().zip([
+            ("d[1:L]", "[1:2]"),
+            ("d[1:1 + 1]", "[1:2]"),
+            ("d[1 +: L]", "[1:2]"),
+            ("d[L:3]", "[2:3]"),
+            ("d[L -: L]", "[1:2]"),
+            ("top.d[1:L]", "[1:2]"),
+        ]) {
+            let detail = format!("`{actual}` has `{dims}`");
+            assert_eq!(diagnostic.code, Code::Connection);
+            assert_eq!(diagnostic.severity, Severity::Error);
+            assert!(diagnostic.message.contains(&detail), "{}", found.render());
+        }
+        for (instance, output) in [
+            ("top.g1", "a"),
+            ("top.g2", "b"),
+            ("top.g3", "c"),
+            ("top.u", "e"),
+            ("top.g5", "f"),
+        ] {
+            assert_eq!(connected(&found, instance), [output, "<unconnected>"]);
+        }
+        assert_eq!(connected(&found, "top.g4"), ["<unconnected>", "i"]);
+        assert_eq!(connected(&found, "top.valid"), ["y", "d[L][1:0]"]);
+    }
+}
+
+#[test]
+fn an_unpacked_slice_with_unknown_bounds_is_still_an_array_at_a_terminal() {
+    let text = "module top;
+  localparam X = 1'bx;
+  wire [3:0] d [0:3][4:3];
+  wire y;
+  buf b(y, d[1:X]);
+endmodule\n";
+    for found in [plain(text), systemverilog(text)] {
+        assert_eq!(found.diagnostics.len(), 1, "{}", found.render());
+        let diagnostic = &found.diagnostics[0];
+        assert_eq!(diagnostic.code, Code::Connection);
+        assert_eq!(diagnostic.severity, Severity::Error);
+        assert!(
+            diagnostic.message.contains("`d[1:X]` has `[?:?][4:3]`"),
+            "{}",
+            found.render()
+        );
+        assert_eq!(connected(&found, "top.b"), ["y", "<unconnected>"]);
+    }
+}
+
+#[test]
+fn a_clockvar_at_a_terminal_keeps_the_sampled_array_dimensions() {
+    let found = systemverilog(
+        "module top;
+  logic clk;
+  logic [3:0] words [1:0];
+  clocking cb @(posedge clk);
+    input words;
+  endclocking
+  wire a, b;
+  buf whole(a, cb.words);
+  buf word(b, cb.words[0]);
+endmodule\n",
+    );
+    assert_eq!(found.diagnostics.len(), 1, "{}", found.render());
+    let diagnostic = &found.diagnostics[0];
+    assert_eq!(diagnostic.code, Code::Connection);
+    assert_eq!(diagnostic.severity, Severity::Error);
+    assert!(
+        diagnostic.message.contains("`cb.words` has `[1:0]`"),
+        "{}",
+        found.render()
+    );
+    assert_eq!(connected(&found, "top.whole"), ["a", "<unconnected>"]);
+    assert_eq!(connected(&found, "top.word"), ["b", "cb.words[0]"]);
 }
 
 #[test]

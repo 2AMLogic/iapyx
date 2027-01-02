@@ -267,9 +267,9 @@ pub(crate) struct Elaborator<'a> {
     /// plain name (IEEE 1364-2005 §12.3.2), by definition and by the index
     /// of the port among the definition's ports.
     port_selects: HashMap<(DefId, usize), PortExpression>,
-    /// Self-determined values of nonliteral operands in instance-array connections.
-    /// The design keeps the original expression when a port takes it whole.
-    array_constants: HashMap<ExprId, i128>,
+    /// Nonliteral select operands and replication counts folded in their
+    /// original scope. A connection keeps its expression for later checks.
+    folded_operands: HashMap<ExprId, i128>,
     /// Self-determined types of array operands whose layout is not in the
     /// design: operators, system functions and selects beyond a single vector.
     array_types: HashMap<ExprId, crate::typing::DataType>,
@@ -431,7 +431,7 @@ fn lower(
         port_data: HashMap::new(),
         port_conflicts: std::collections::HashSet::new(),
         port_selects: HashMap::new(),
-        array_constants: HashMap::new(),
+        folded_operands: HashMap::new(),
         array_types: HashMap::new(),
         zero_replications: std::collections::HashSet::new(),
         replications_alone: Vec::new(),

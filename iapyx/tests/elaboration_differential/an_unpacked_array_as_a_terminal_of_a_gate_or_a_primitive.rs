@@ -1,7 +1,7 @@
 //! Unpacked arrays at gate and primitive terminals (IEEE 1364-2005
 //! clauses 7 and 8, IEEE 1800 §28.3.6 and clause 29). The pinned references
-//! refuse whole arrays, partial words and slices at single gates. They
-//! differ on an array connected to an array of user-defined primitives.
+//! disagree on gate connections with one-bit elements and on an array
+//! connected to an array of user-defined primitives.
 
 use super::*;
 
@@ -25,6 +25,7 @@ fn an_unpacked_array_as_a_terminal_is_refused_as_the_references_refuse_it() {
     let references = references();
     let work = Scratch::new("iapyx-elab", "unpacked-terminal-refused");
     let words = "  wire [3:0] words [1:0];\n";
+    let slice = "  wire [3:0] d [0:3];\n  localparam L = 2;\n";
     let hierarchical = |instances| {
         format!(
             "module sub; wire [3:0] words [1:0]; endmodule\n{}",
@@ -109,6 +110,24 @@ fn an_unpacked_array_as_a_terminal_is_refused_as_the_references_refuse_it() {
             "unpacked aggregate and integral type",
         ),
         (
+            "a slice with a parameter bound at a gate",
+            program(slice, "buf s(o, d[1:L]);"),
+            "d[1:L]);",
+            no_dimension("gate", "buf", "d[1:L]", "[1:2]"),
+            "Array cannot be indexed by a range",
+            "Array cannot be indexed by a range",
+            "unpacked aggregate and integral type",
+        ),
+        (
+            "a slice with a parameter bound at a primitive",
+            program(slice, "udp1 u(o, d[1:L]);"),
+            "d[1:L]);",
+            no_dimension("primitive", "udp1", "d[1:L]", "[1:2]"),
+            "Array cannot be indexed by a range",
+            "Array cannot be indexed by a range",
+            "mismatch between port which is not an array, and expression which is an array",
+        ),
+        (
             "a whole array as an inner input of a single gate",
             program(
                 "  wire [3:0] words [1:0];\n  wire r = 1;\n",
@@ -175,6 +194,86 @@ fn an_unpacked_array_as_a_terminal_is_refused_as_the_references_refuse_it() {
                     !accepted && printed.contains(refused),
                     "{simulator} {version}, {language:?}: reads {name} otherwise than \
                      docs/elaboration-coverage.md records; make the record again: {printed}"
+                );
+            }
+        }
+    }
+}
+
+/// A single bit per element does not turn an unpacked array into a vector.
+/// Verilator's response to the input depends on whether the output is used.
+/// Icarus Verilog drives just one element of the output in SystemVerilog.
+#[test]
+fn one_bit_elements_at_gate_terminals_follow_the_recorded_references() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "one-bit-array-terminal");
+    let input = "wire words [1:0]; buf s[1:0](c, words); endmodule\n";
+    let output = "module top; wire a = 1; wire out [1:0]; buf s(out, a);
+  initial #1 $display(\"%b%b\", out[1], out[0]);
+endmodule\n";
+    let missing_index = "Array words needs an array index here";
+    for language in [Language::Verilog2005, Language::SystemVerilog] {
+        let output_error = match language {
+            Language::Verilog2005 => Some("Array out needs 1 indices, but got only 0"),
+            Language::SystemVerilog => None,
+        };
+        // Each reference either refuses the source with the given text
+        // or accepts it (None).
+        let cases = [
+            (
+                format!("module top; wire [1:0] c; {input}"),
+                "words);",
+                "words",
+                Some(missing_index),
+                None,
+            ),
+            (
+                format!("module top(output [1:0] c); {input}"),
+                "words);",
+                "words",
+                Some(missing_index),
+                Some("Non packed vertex has no 'width'"),
+            ),
+            (
+                output.to_owned(),
+                "out, a);",
+                "out",
+                output_error,
+                Some("Illegal assignment: types are not assignment compatible"),
+            ),
+        ];
+        for (index, (program, needle, name, icarus, verilator)) in cases.into_iter().enumerate() {
+            let found = errors_without_notes(&program, language).expect("the gate terminal");
+            assert_eq!(
+                found,
+                [(
+                    place(&program, needle),
+                    no_dimension("gate", "buf", name, "[1:0]")
+                )],
+                "{language:?}: {program}"
+            );
+            let source = work.path().join(format!("gate{index}.v"));
+            fs::write(&source, &program).expect("the source");
+            for (simulator, _, version) in &references {
+                // Only the SystemVerilog output case builds a model in Icarus.
+                if *simulator == "iverilog" && icarus.is_none() {
+                    let result =
+                        run_iverilog(&source, work.path(), index).expect("read the output");
+                    assert_eq!(result.trim(), "z1");
+                    continue;
+                }
+                let expected = if *simulator == "iverilog" {
+                    icarus
+                } else {
+                    verilator
+                };
+                let (accepted, printed) = read_by(simulator, language, &source);
+                assert!(
+                    match expected {
+                        Some(message) => !accepted && printed.contains(message),
+                        None => accepted,
+                    },
+                    "{simulator} {version}, {language:?}: {program} differs from the record: {printed}"
                 );
             }
         }

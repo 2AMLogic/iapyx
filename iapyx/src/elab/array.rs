@@ -336,7 +336,7 @@ impl Elaborator<'_> {
             .to_i128(),
             ExprKind::Const(Const::Fill(Bit::Zero)) => Some(0),
             ExprKind::Const(Const::Fill(Bit::One)) => Some(1),
-            _ => self.array_constants.get(&expr).copied(),
+            _ => self.folded_operands.get(&expr).copied(),
         }
     }
 
@@ -787,24 +787,38 @@ impl Elaborator<'_> {
     /// The unpacked dimensions `actual` keeps when it is a name, a word or
     /// a slice of an unpacked array, and `None` for a value of another type.
     /// A constant slice keeps its bounds even if reversed or out of range.
+    /// Unknown bounds leave the slice unpacked, with the same inner dimensions.
     /// A call, a concatenation and a conditional can each give
     /// an array (IEEE 1800 §5.9, §10.10, §11.4.11), and none of them is
     /// judged here.
     pub(super) fn array_dims_of(&self, actual: ExprId) -> Option<String> {
-        if !matches!(
-            self.design().expr(actual).kind,
-            ExprKind::Ref(_) | ExprKind::Select { .. }
-        ) {
-            return None;
-        }
-        let dims = match self.unpacked_actual(actual, ArrayUse::Terminal) {
-            Some(supplied) => supplied.ty.dims,
-            None => match self.stored_type(actual)? {
-                DataType::Array(array) if !array.dims.is_empty() => array.dims,
-                _ => return None,
-            },
+        let (base, unknown_bounds) = match self.design().expr(actual).kind {
+            ExprKind::Ref(_)
+            | ExprKind::Clockvar(_)
+            | ExprKind::Select {
+                select: Select::Bit(_),
+                ..
+            } => (actual, false),
+            ExprKind::Select { base, .. } => {
+                if let Some(slice) = self.unpacked_actual(actual, ArrayUse::Terminal) {
+                    let dims = slice.ty.dims;
+                    return Some(dims.iter().map(ArrayDimension::to_string).collect());
+                }
+                (base, true)
+            }
+            _ => return None,
         };
-        Some(dims.iter().map(ArrayDimension::to_string).collect())
+        let DataType::Array(array) = self.stored_type(base)? else {
+            return None;
+        };
+        let (outer, inner) = array.dims.split_first()?;
+        let mut dims = if unknown_bounds {
+            "[?:?]".to_owned()
+        } else {
+            outer.to_string()
+        };
+        dims.extend(inner.iter().map(ArrayDimension::to_string));
+        Some(dims)
     }
 
     /// Whether `actual` is known to give no unpacked array. A string
