@@ -71,7 +71,7 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 | 1364-2005, 1800-2017 | §12.2.1, §3.11; §A.1.3.1, §6.20.2, §6.20.3 | done |
 | 1364-2005, 1800-2017 | §12.3.3, §23.2.2.2–4 | done |
 | 1800-2017 | §6.20.2 | done |
-| 1800-2017 | §6.24 | done |
+| 1800-2017 | §6.24 | partial |
 | 1800-2017 | §7.2 | done |
 | 1800-2017 | §7.3 | done |
 | 1800-2017 | §7.4 | done |
@@ -952,10 +952,18 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - a cast to `string`, which takes a string or integral operand with no unknown bit;
 - and `void'`, which reads its operand and gives no value, as a function declared `void` does, so a value of that type gives no other type a value;
 - a cast stands before the member, the method call or the select of a `primary`, `e_t'(2).name()` and `string'(S).len()` (Annex A.8.1), which are read as on any other value
+- A fixed-size bit-stream cast (§6.24.3) from an integral value requires an equal number of bits in the target. Every array element and struct member must have a bit-stream type.
+
+**What is not done**
+
+- A `bit-stream cast from an integral value` to an unpacked array or struct (§6.24.3). For a fixed-size target of the same width, the evaluator reports the cast as unsupported and gives no value.
+- A `bit-stream cast` of an unpacked array or struct to an integral type (§6.24.3).
 
 **Implemented by**
 
 - `cast`
+- `is_bit_stream`
+- `stream_slice_bits`
 - `cast_type`
 - `cast_size_written`
 - `cast_width`
@@ -966,6 +974,10 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 **Tests**
 
 - `tests/typing_sv.rs::casts_convert_to_the_cast_type`
+- `tests/typing_sv.rs::bit_stream_casts_from_integral_values_to_unpacked_types_are_reported`
+- `tests/typing_sv.rs::invalid_casts_to_unpacked_types_are_language_errors`
+- `tests/typing_sv.rs::casting_an_aggregate_is_reported`
+- `tests/cli.rs::a_bit_stream_cast_to_an_unpacked_type_reports_only_the_cast`
 - `tests/typing_sv.rs::the_size_of_a_size_cast_is_a_constant_expression`
 - `tests/typing_sv.rs::a_string_cast_to_an_integral_type_keeps_its_low_bytes`
 - `tests/typing_sv.rs::a_cast_to_a_real_reads_the_known_bits_and_the_bytes_of_a_string`
@@ -2195,7 +2207,7 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 
 ## Totals
 
-60 rows: 53 done, 4 partial, 3 not started.
+60 rows: 52 done, 5 partial, 3 not started.
 
 ## Reference disagreements
 
