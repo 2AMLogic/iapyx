@@ -487,6 +487,9 @@ table, under a heading that names the row: `What is not elaborated` and
 - `tests/elaboration.rs::a_resetall_in_an_unterminated_module_preserves_both_defaults`
 - `tests/elaboration.rs::the_plan_and_connection_use_the_directives_of_their_compilation_unit`
 - `tests/elaboration.rs::an_operand_of_a_connection_or_of_a_driven_concatenation_declares_an_implicit_net`
+- `tests/elaboration.rs::default_nettype_none_refuses_each_undeclared_input_pattern_operand`
+- `tests/elaboration.rs::input_pattern_operands_declare_implicit_wires_for_reads_and_type_queries`
+- `tests/elaboration_differential/input_pattern.rs::an_input_pattern_reports_undeclared_operands_where_verilator_does`
 - `tests/elaboration.rs::a_streaming_target_declares_implicit_nets_for_reads_and_type_queries`
 - `tests/elaboration.rs::a_rejected_assignment_target_declares_no_nets_for_reads_or_type_queries`
 - `tests/elaboration.rs::a_streaming_target_distinguishes_keywords_from_escaped_identifiers`

@@ -119,9 +119,33 @@ impl Context<'_> {
         scope.implicit_nets.insert(key.to_owned(), at);
     }
 
-    /// Walk value operands, skipping names of callees, selected objects and
-    /// constant operands. The order within a connection matters too.
     fn implicit_operands(&mut self, node: &SyntaxNode, context: ImplicitNets) {
+        context.visit_names(
+            self,
+            node,
+            Self::declare_implicit,
+            |cx, replication, inner| {
+                let at = replication.syntax();
+                let local = const_fn::type_in_building(cx, at, |evaluator| {
+                    Ok(evaluator.allows_runtime_count(inner))
+                });
+                local.found == Some(true) || cx.awaits_hierarchical_string(at, inner)
+            },
+        );
+    }
+}
+
+impl ImplicitNets {
+    /// Visit the names eligible for implicit nets in source order, skipping
+    /// callees, selected objects and constant operands. Planning and lowering
+    /// each use their own type information to recognize string replications.
+    pub(in crate::elab) fn visit_names<C>(
+        self,
+        cx: &mut C,
+        node: &SyntaxNode,
+        visit: impl Fn(&mut C, &str, &SyntaxNode),
+        repeats_string: impl Fn(&mut C, &ast::Replication, &SyntaxNode) -> bool,
+    ) {
         if node.contains_error_node() {
             return;
         }
@@ -129,17 +153,17 @@ impl Context<'_> {
         // children in source order without consuming one frame per operator.
         let mut pending = vec![node.clone()];
         while let Some(node) = pending.pop() {
-            if context.operand(node.kind()) == ImplicitNets::None {
+            if self.operand(node.kind()) == Self::None {
                 continue;
             }
             let start = pending.len();
             match node.kind() {
                 PATH_EXPR => {
                     if let Some(name) = expr::implicit_name(&node) {
-                        self.declare_implicit(name, &node);
+                        visit(cx, name, &node);
                     }
                 }
-                STREAM_CONCAT if context == ImplicitNets::Target => {
+                STREAM_CONCAT if self == Self::Target => {
                     crate::names::assigned_net_names(&node, &mut pending);
                 }
                 CALL => {
@@ -153,12 +177,7 @@ impl Context<'_> {
                         // Only a string replication can introduce a net in its
                         // count. Lowering diagnoses any invalid operand types.
                         if node.language().is_systemverilog()
-                            && (const_fn::type_in_building(self, &node, |evaluator| {
-                                Ok(evaluator.allows_runtime_count(inner.syntax()))
-                            })
-                            .found
-                                == Some(true)
-                                || self.awaits_hierarchical_string(&node, inner.syntax()))
+                            && repeats_string(cx, &replication, inner.syntax())
                         {
                             pending.extend(replication.count());
                         }
@@ -176,7 +195,7 @@ impl Context<'_> {
                 }
                 _ => {}
             }
-            if context == ImplicitNets::Input {
+            if self == Self::Input {
                 for select in expr::value_selects(&node) {
                     let mut bounds = ast::exprs(&select);
                     let indexed = select
