@@ -1517,6 +1517,9 @@ fn a_bit_stream_cast_checks_known_widths_without_reading_operands() {
         "{STREAM_TARGETS} string s; shortint h; int i; byte a[4]; byte more[]; int words[]; \
          byte list[$]; byte down[7:4]; localparam shortint pair[1] = '{{1}}; \
          bit [23:0] triple[1]; int j; \
+         typedef struct {{ shortint header; string data; }} packet_t; \
+         packet_t packets[$]; packet_t four[4]; byte most[$:1]; byte pairs[2][$:0]; \
+         byte rows[2][$]; typedef byte one_t[1]; typedef byte two_t[2]; \
          localparam int LAST = 3; \
          typedef byte triple_t[3]; typedef bit [3:0] nibbles_t[3]; \
          typedef bit [3:0] many_nibbles_t[]; \
@@ -1567,6 +1570,17 @@ fn a_bit_stream_cast_checks_known_widths_without_reading_operands() {
         "b_t'({>>{32'h1234, list with [-1-:i]}})",
         // Two shortints fill the target. Reading the range checks its bounds.
         "b_t'({>>{pair with [i+:2]}})",
+        // One header and an empty string, or no more than that and a byte.
+        "two_t'({>>{packets}})",
+        "two_t'({>>{four with [0+:i]}})",
+        "triple_t'({>>{8'h0, four with [0+:i]}})",
+        "b_t'({>>{four with [0:i]}})",
+        // Either arm of a conditional can give the queue.
+        "b_t'({>>{i ? most : list}})",
+        "b_t'({>>{i ? list : most}})",
+        "b_t'({>>{const'(i ? most : list)}})",
+        "b_t'({>>{i ? pairs : rows}})",
+        "two_t'({>>{i ? most : most}})",
     ] {
         let mut diagnostics = Diagnostics::new();
         // The cast writes its type, which an operator around it reads.
@@ -1631,6 +1645,15 @@ fn a_bit_stream_cast_checks_known_widths_without_reading_operands() {
         "b_t'({>>{pair with [0+:i], triple with [0+:j]}})",
         "w_t'({>>{8'h0, a with [2+:i]}})",
         "w_t'({>>{8'h0, words, a with [2+:i]}})",
+        // A string comes with the header of its element.
+        "one_t'({>>{packets}})",
+        "one_t'({>>{four with [0+:i]}})",
+        "one_t'({>>{{>>{four with [0+:i]}}}})",
+        "one_t'({>>{four with [0:i]}})",
+        "two_t'({>>{8'h0, packets}})",
+        // Neither arm holds enough, or the cast discards what is past it.
+        "b_t'({>>{i ? most : most}})",
+        "b_t'({>>{type(most)'(i ? most : list)}})",
     ] {
         let mut diagnostics = Diagnostics::new();
         assert_eq!(

@@ -462,6 +462,89 @@ endmodule\n"
     }
 }
 
+/// What a struct holds in a dynamically sized member comes with its fixed
+/// members: no selected element gives no bit, and each one gives its header
+/// (§11.4.14.4, §6.24.3).
+#[test]
+fn a_bit_stream_cast_counts_a_payload_only_beside_its_header() {
+    let sources = Sources::new("bit-stream-cast-payload");
+    let selected = "p with [0+:i]";
+    for (payload, operand, bytes, fits) in [
+        ("string data", selected, 1, false),
+        ("string data", "{>>{p with [0+:i]}}", 1, false),
+        ("string data", "q with [0+:i]", 1, false),
+        ("string data", selected, 2, true),
+        ("string data", selected, 3, true),
+        ("string data", "q with [0+:i]", 2, true),
+        // One element holds one `int` at most, beside its two bytes.
+        ("int data[$:0]", selected, 4, true),
+        ("int data[$:0]", selected, 6, true),
+        ("longint data[$:0]", selected, 18, false),
+        ("longint data[$:0]", selected, 20, true),
+    ] {
+        let source = format!(
+            "module top;
+  typedef byte b_t[{bytes}];
+  function automatic int f(int i);
+    typedef struct {{ shortint header; {payload}; }} pkt_t;
+    pkt_t p[4], q[$];
+    return $bits(b_t'({{>>{{{operand}}}}}));
+  endfunction
+  localparam int P = f(0);
+endmodule\n"
+        );
+        if fits {
+            sources.write("cast.sv", &source);
+            assert_only_the_cast_is_unsupported(&sources, "cast.sv", "6:18");
+        } else {
+            assert_only_the_cast_is_rejected(&sources, &source, "6:18");
+        }
+    }
+}
+
+/// A conditional has the type of its first arm and the value of either, so
+/// a queue it gives can be longer than the bound of that type (§11.4.11).
+/// A cast to the type of an arm discards the excess (§7.10.5).
+#[test]
+fn a_bit_stream_cast_counts_the_queue_of_either_arm() {
+    let sources = Sources::new("bit-stream-cast-arms");
+    for (operand, fits) in [
+        ("0 ? A : B", true),
+        ("1 ? B : A", true),
+        ("1 ? A : B", false),
+        ("0 ? B : A", false),
+        ("0 ? A : C", false),
+        ("0 ? A : 0 ? C : B", true),
+        ("0 ? (1 ? A : C) : B", true),
+        ("(A : 0 ? A : B : A)", true),
+        ("0 ? D : E", true),
+        ("const'(0 ? A : B)", true),
+        ("const'(1 ? B : A)", true),
+        ("const'(1 ? A : B)", false),
+        ("type(A)'(0 ? A : B)", false),
+        ("const'(type(A)'(0 ? A : B))", false),
+    ] {
+        let source = format!(
+            "module top;
+  function automatic int f();
+    typedef struct {{ byte header[3]; byte data[]; }} b_t;
+    byte A[$:1] = '{{1}}, B[$] = '{{7, 8, 9, 10}}, C[$:1] = '{{2}};
+    byte D[1][$:1] = '{{'{{1}}}}, E[1][$] = '{{'{{1, 2, 3}}}};
+    b_t b = b_t'({{>>{{{operand}}}}});
+    return b.data.size();
+  endfunction
+  localparam int P = f();
+endmodule\n"
+        );
+        if fits {
+            sources.write("cast.sv", &source);
+            assert_only_the_cast_is_unsupported(&sources, "cast.sv", "6:13");
+        } else {
+            assert_only_the_cast_is_rejected(&sources, &source, "6:13");
+        }
+    }
+}
+
 /// An indexed range starting outside the array can contribute zero elements.
 /// A nonzero count fails at the range before the cast can be reported.
 #[test]

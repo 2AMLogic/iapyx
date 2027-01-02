@@ -186,18 +186,21 @@ pub(crate) enum OperandState {
     /// and whose value was not read (§11.4.14), or that operand under a
     /// `with` range (§11.4.14.4). The vector type of the stream lacks it, so
     /// a cast or an enclosing stream takes what is known of the width here.
+    /// Also a conditional of unpacked values that was not read, where an arm
+    /// can hold more than the type of the conditional says (§11.4.11).
     OpenStream(Box<StreamWidth>),
 }
 
-/// A stream before its operands are read (§11.4.14). Each distinct element
-/// width can contribute zero through its own maximum count of elements.
-/// Keeping these counts separate preserves gaps between attainable widths.
+/// A stream before its operands are read (§11.4.14). Each part is an element
+/// and the most there can be of it, from none up. An element has a width of
+/// its own kind, so what a struct holds in a string or a queue adds to the
+/// stream only together with the fixed members of that struct.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct StreamWidth {
     pub least: u128,
-    /// Element width in bits to maximum count. An unbounded count is
-    /// represented by `u128::MAX`, enough to fill any representable width.
-    pub counts: BTreeMap<u128, u128>,
+    /// An unbounded count is represented by `u128::MAX`, enough to fill any
+    /// representable width.
+    pub parts: Vec<(StreamWidth, u128)>,
 }
 
 /// What an expression is: its self-determined type, and its value when it
@@ -246,6 +249,15 @@ impl Evaluated {
     /// the operands that remain, or an empty stream inside another.
     pub(crate) fn ignored(mut self) -> Self {
         self.state = OperandState::Ignored;
+        self
+    }
+
+    /// Records the width an unread value gives a stream, where the type does
+    /// not say it.
+    pub(super) fn streamed_as(mut self, width: Option<StreamWidth>) -> Self {
+        if let (None, Some(width)) = (&self.value, width) {
+            self.state = OperandState::OpenStream(Box::new(width));
+        }
         self
     }
 

@@ -969,6 +969,8 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - A string contributes eight bits per character. A streaming concatenation contributes the sum of its operand widths, including nested streams. An empty stream contributes zero bits.
 - A query that needs only the type checks the bodies of called functions without running them. For a dynamic outer dimension, `$size`, `$high` and `$right` need the value (§20.7). They check the cast against the actual operand width.
 - An unread stream operand adds whole elements to the known bits. A `with` range (§11.4.14.4) selects one element for one index or as many as its constant bounds or count specify. The declared bounds of a fixed array limit a variable count. Nested streams keep each element width and its count limit. For example, no combination of 16-bit and 24-bit elements can fill an 8-bit target.
+- What a struct holds in a dynamically sized member reaches the stream only beside the fixed members of the same element: a range of elements of `struct { shortint header; string data; }` gives no bits or at least 16.
+- A conditional of unpacked values has the type of its first arm and the value of either (§11.4.11), so before it is read a stream counts the larger queue bound of its arms. `const'` keeps that count, and a cast to a written type applies the bound of that type (§7.10.5).
 - When a constant value is required, the evaluator checks the operand for errors even if its type already gives the width. An operator that types the cast before it reads the value, as `?:` and `==` do, reports what the value shows.
 
 **What is not done**
@@ -1012,6 +1014,8 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - `tests/cli.rs::a_bit_stream_cast_of_a_dynamic_size_reports_only_the_cast`
 - `tests/cli.rs::a_bit_stream_cast_that_cannot_fit_is_rejected`
 - `tests/cli.rs::a_bit_stream_cast_counts_only_attainable_selection_widths`
+- `tests/cli.rs::a_bit_stream_cast_counts_a_payload_only_beside_its_header`
+- `tests/cli.rs::a_bit_stream_cast_counts_the_queue_of_either_arm`
 - `tests/cli.rs::a_bit_stream_cast_checks_the_selected_elements_of_a_with_range`
 - `tests/cli.rs::a_query_reads_a_bit_stream_cast_only_when_it_needs_the_length`
 - `tests/cli.rs::a_bit_stream_cast_in_a_type_query_checks_the_call_body`
