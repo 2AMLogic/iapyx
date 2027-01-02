@@ -217,14 +217,8 @@ impl Elaborator<'_> {
                 // destinations even though the write cannot be lowered yet
                 // (§6.10, §10.9, §11.4.14.3).
                 let driven = ctx.implicit_nets == ImplicitNets::Target;
-                if driven && matches!(kind, STREAM_CONCAT | ASSIGN_PATTERN | TYPED_ASSIGN_PATTERN) {
-                    let mut paths = Vec::new();
-                    crate::names::assigned_net_names(node, &mut paths);
-                    for path in paths {
-                        if let Some(name) = implicit_name(&path) {
-                            self.expression_object(ctx, name, self.loc(&path), true);
-                        }
-                    }
+                if matches!(kind, STREAM_CONCAT | ASSIGN_PATTERN | TYPED_ASSIGN_PATTERN) {
+                    self.declare_assigned_nets(ctx, node);
                 }
                 let (section, what) = unread_expression(kind, driven || ctx.destination);
                 self.unsupported(section, loc, what);

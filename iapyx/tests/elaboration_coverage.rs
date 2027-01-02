@@ -1046,6 +1046,34 @@ fn a_probe_that_elaborates_whole_is_not_reported_under_its_section() {
     assert!(found.design.is_complete());
 }
 
+/// What the row of the expressions of IEEE 1800 says of an assignment
+/// pattern as a target (§10.9): held over an unpacked array, in each kind of
+/// assignment, and reported under the section over a packed value.
+#[test]
+fn a_pattern_target_over_an_unpacked_array_is_held_and_one_over_a_packed_value_is_reported() {
+    let held = elaborate_probe(&SV(concat!(
+        "module top; typedef int a_t[2]; typedef logic n_t[2];\n",
+        "  int a, b, c[2]; wire p, q, r, s, w[2];\n",
+        "  initial begin '{a, b} = c; a_t'{a, b} = c; '{a, b} <= c; a_t'{a, b} <= c; end\n",
+        "  assign '{p, q} = w; assign n_t'{r, s} = w;\n",
+        "endmodule\n",
+    )));
+    assert!(held.diagnostics.is_empty(), "{}", held.render());
+    assert!(held.design.is_complete());
+
+    let reported = elaborate_probe(&SV(concat!(
+        "module top; typedef logic [1:0] v_t; logic a, b; v_t v;\n",
+        "  initial v_t'{a, b} = v;\n",
+        "endmodule\n",
+    )));
+    let [diagnostic] = &reported.diagnostics[..] else {
+        panic!("{}", reported.render())
+    };
+    assert_eq!(diagnostic.code, Code::Unsupported);
+    assert_eq!(diagnostic.section, Some(Section::SvExpressions));
+    assert!(!reported.design.is_complete());
+}
+
 /// The text of the statement of every procedural process of a design.
 fn bodies(found: &Elaborated) -> Vec<String> {
     let design = &found.design;

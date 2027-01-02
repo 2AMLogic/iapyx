@@ -36484,35 +36484,34 @@ fn streaming_slice_size_cannot_skip_a_nonconstant_read() {
     }
 }
 
-/// An assignment pattern as the target of an assignment, bare or after its
-/// type (IEEE 1800-2017 §10.9, Annex A.8.5), deconstructs the value into
-/// its members, which the design does not hold yet. Each write is reported
-/// once, as a pattern target, at the pattern: it is not dropped, and
-/// neither the braces nor the type before them are read as something else,
-/// a concatenation of bits or the call of a task.
+/// An assignment pattern in a target the design does not hold yet: in a
+/// `force`, as an operand of a concatenation or of an output port, over a
+/// packed value, and with a concatenation of its own (IEEE 1800-2017 §10.9,
+/// Annex A.8.5). Each write is reported once, as a pattern target, at the
+/// pattern: it is not dropped, and neither the braces nor the type before
+/// them are read as something else, a concatenation of bits or the call of
+/// a task.
 #[test]
 fn a_pattern_target_is_reported_where_it_stands_and_never_dropped() {
     let variables = "typedef int a_t[2]; int a, b; int c[2];";
-    let nets = "typedef logic [31:0] a_t [2]; wire [31:0] a, b; wire [31:0] c[2];";
     let pair = "typedef logic [1:0] pair_t; wire [2:0] c;";
     for (declarations, write, target) in [
-        (variables, "initial '{a, b} = c;", "'{a, b}"),
-        (variables, "initial a_t'{a, b} = c;", "a_t'{a, b}"),
-        (variables, "initial '{a, b} <= c;", "'{a, b}"),
-        (variables, "initial a_t'{a, b} <= c;", "a_t'{a, b}"),
-        (variables, "initial begin a_t'{b, a} = c; end", "a_t'{b, a}"),
-        (variables, "always @(c[0]) '{b, a} = c;", "'{b, a}"),
         (variables, "initial force a_t'{a, b} = c;", "a_t'{a, b}"),
-        (nets, "assign a_t'{a, b} = c;", "a_t'{a, b}"),
-        (nets, "assign '{a, b} = c;", "'{a, b}"),
+        (variables, "initial '{{a}, b} = c;", "'{{a}, b}"),
         // Later reads see the implicit nets declared by the target (§6.10).
         (
             "logic w[2];",
-            "assign '{a, b} = w; wire z = a & b;",
-            "'{a, b}",
+            "assign '{{a}, b} = w; wire z = a & b;",
+            "'{{a}, b}",
+        ),
+        // A packed value has elements too (§7.4.1).
+        (
+            pair,
+            "logic a, b; initial pair_t'{a, b} = c[1:0];",
+            "pair_t'{a, b}",
         ),
         (
-            "typedef logic row_t[2]; row_t w[1];",
+            "typedef logic [1:0] row_t; row_t w[1];",
             "assign type(w)'{row_t'{a, b}} = w; localparam N = $bits(a); wire z = a & b;",
             "type(w)'{row_t'{a, b}}",
         ),
@@ -36598,22 +36597,531 @@ fn a_pattern_target_is_reported_where_it_stands_and_never_dropped() {
         "{}",
         diagnostic.message
     );
-    // The statements of a function a process calls are lowered as those of
-    // the process are, and the two targets of one body are two reports.
-    let text = "module top;\n  typedef int a_t[2];\n  int v;\n  function automatic int f(input int n);\n    \
-                int a, b;\n    int c[2];\n    c[0] = n;\n    c[1] = n + 1;\n    a_t'{a, b} = c;\n    \
-                '{b, a} = c;\n    return 10*a+b;\n  endfunction\n  initial v = f(v);\nendmodule\n";
-    let found = systemverilog(text);
-    let reported: Vec<&str> = found
-        .diagnostics
-        .iter()
-        .map(|diagnostic| {
-            assert_eq!(diagnostic.code, Code::Unsupported, "{}", found.render());
-            let loc = diagnostic.loc.unwrap();
-            &text[loc.start as usize..loc.end as usize]
+}
+
+/// The writes to an assignment pattern a design holds, each as how it is
+/// assigned, the type taken apart and what each target takes, and the value
+/// on the right: `= int [5:4] '{a: 5, b: 4} c`.
+fn pattern_writes(found: &Elaborated) -> Vec<String> {
+    fn written(found: &Elaborated, id: ExprId) -> String {
+        let PatternTarget { ty, elements } = &expr(found, id).kind else {
+            return found.design.expr_text(id);
+        };
+        let targets: Vec<String> = elements
+            .iter()
+            .map(|one| format!("{}: {}", written(found, one.target), one.index))
+            .collect();
+        format!("{} '{{{}}}", found.design.r#type(*ty), targets.join(", "))
+    }
+    let mut assignments = Vec::new();
+    for stmt in found.design.stmts() {
+        if let StmtKind::Assign {
+            blocking, lhs, rhs, ..
+        } = stmt.kind
+        {
+            assignments.push((if blocking { "=" } else { "<=" }, lhs, rhs));
+        }
+    }
+    for process in found.design.processes() {
+        if let ProcessKind::Continuous { assigns, .. } = &process.kind {
+            assignments.extend(assigns.iter().map(|one| ("assign", one.lhs, one.rhs)));
+        }
+    }
+    assignments
+        .into_iter()
+        .filter(|(_, lhs, _)| matches!(expr(found, *lhs).kind, PatternTarget { .. }))
+        .map(|(how, lhs, rhs)| {
+            format!(
+                "{how} {} {}",
+                written(found, lhs),
+                found.design.expr_text(rhs)
+            )
         })
+        .collect()
+}
+
+/// A write to an assignment pattern is one assignment of the whole value,
+/// with the targets in the order written and the element each takes (IEEE
+/// 1800-2017 §10.9, Annex A.8.5): a bare pattern takes the elements of the
+/// value, in its own bounds, and one after a type those of the type, to
+/// which the value is assigned by position (§7.6).
+#[test]
+fn a_pattern_target_holds_its_targets_and_the_elements_they_take() {
+    for (write, expected) in [
+        ("initial '{a, b} = down;", "= int [5:4] '{a: 5, b: 4} down"),
+        ("initial '{a, b} = up;", "= int [4:5] '{a: 4, b: 5} up"),
+        ("initial '{b, a} = up;", "= int [4:5] '{b: 4, a: 5} up"),
+        (
+            "initial '{a, b} <= down;",
+            "<= int [5:4] '{a: 5, b: 4} down",
+        ),
+        ("initial '{a, b} <= up;", "<= int [4:5] '{a: 4, b: 5} up"),
+        (
+            "assign '{na, nb} = ndown;",
+            "assign logic [31:0] [5:4] '{na: 5, nb: 4} ndown",
+        ),
+        (
+            "assign '{na, nb} = nup;",
+            "assign logic [31:0] [4:5] '{na: 4, nb: 5} nup",
+        ),
+        // The bounds of the type written are those of the elements, and the
+        // value keeps its own.
+        (
+            "initial a_t'{a, b} = down;",
+            "= int [0:1] '{a: 0, b: 1} down",
+        ),
+        ("initial a_t'{a, b} = up;", "= int [0:1] '{a: 0, b: 1} up"),
+        ("initial r_t'{a, b} = up;", "= int [1:0] '{a: 1, b: 0} up"),
+        (
+            "initial a_t'{a, b} <= down;",
+            "<= int [0:1] '{a: 0, b: 1} down",
+        ),
+        (
+            "assign n_t'{na, nb} = ndown;",
+            "assign logic [31:0] [0:1] '{na: 0, nb: 1} ndown",
+        ),
+        // A continuous assignment drives variables too (§10.3.2).
+        (
+            "assign '{v, w[1]} = nup;",
+            "assign logic [31:0] [4:5] '{v: 4, w[1]: 5} nup",
+        ),
+        // The value and the targets are more than names.
+        (
+            "initial '{w[i], w[1]} = nup;",
+            "= logic [31:0] [4:5] '{w[i]: 4, w[1]: 5} nup",
+        ),
+        (
+            "initial '{a, b} = i ? up : down;",
+            "= int [4:5] '{a: 4, b: 5} i ? up : down",
+        ),
+        ("initial '{a, b} = #5 up;", "= int [4:5] '{a: 4, b: 5} up"),
+        (
+            "always_comb '{a, b} = m[1];",
+            "= int [1:0] '{a: 1, b: 0} m[1]",
+        ),
+        // A pattern and a whole array are targets of an array of arrays.
+        (
+            "initial '{'{a, b}, a_t'{up[4], up[5]}} = m;",
+            "= int [0:1] [1:0] '{int [1:0] '{a: 1, b: 0}: 0, int [0:1] '{up[4]: 0, up[5]: 1}: 1} m",
+        ),
+        (
+            "initial '{up, down} = m;",
+            "= int [0:1] [1:0] '{up: 0, down: 1} m",
+        ),
+        // A name through the hierarchy is known once it resolves.
+        (
+            "initial '{u.x, b} = u.c;",
+            "= int [7:8] '{u.x: 7, b: 8} u.c",
+        ),
+        (
+            "initial a_t'{a, u.x} <= up;",
+            "<= int [0:1] '{a: 0, u.x: 1} up",
+        ),
+        (
+            "assign '{na, u.n} = nup;",
+            "assign logic [31:0] [4:5] '{na: 4, u.n: 5} nup",
+        ),
+        (
+            "function automatic int f(); int p, q; '{p, q} = down; return p; endfunction \
+             initial a = f();",
+            "= int [5:4] '{p: 5, q: 4} down",
+        ),
+        (
+            "function automatic int f(); int p, q; a_t'{p, q} = down; return p; endfunction \
+             initial a = f();",
+            "= int [0:1] '{p: 0, q: 1} down",
+        ),
+        (
+            "task t(output int o); '{o, b} = up; endtask initial t(a);",
+            "= int [4:5] '{o: 4, b: 5} up",
+        ),
+        (
+            "initial for ('{a, b} = up; a < 0; ) ;",
+            "= int [4:5] '{a: 4, b: 5} up",
+        ),
+    ] {
+        let found = systemverilog(&format!(
+            "module leaf;\n  int x;\n  int c[7:8];\n  wire [31:0] n;\nendmodule\nmodule top;\n  \
+             typedef int a_t[2];\n  typedef int r_t[1:0];\n  typedef logic [31:0] n_t[2];\n  \
+             int a, b, i;\n  int down[5:4];\n  int up[4:5];\n  int m[0:1][1:0];\n  \
+             logic [31:0] v, w[2];\n  wire [31:0] na, nb;\n  wire [31:0] ndown[5:4];\n  \
+             wire [31:0] nup[4:5];\n  leaf u();\n  {write}\nendmodule\n"
+        ));
+        assert!(found.diagnostics.is_empty(), "{write}: {}", found.render());
+        assert!(found.design.is_complete(), "{write}");
+        assert_eq!(pattern_writes(&found), [expected], "{write}");
+    }
+}
+
+/// What the variables of a design hold as its one `initial` block of
+/// assignments runs, read from the lowered design alone.
+#[derive(Default)]
+struct PatternRun {
+    /// The value of each object, an array by its index.
+    held: BTreeMap<(String, Option<i64>), i64>,
+}
+
+impl PatternRun {
+    fn of(found: &Elaborated) -> Self {
+        let mut run = Self::default();
+        let mut later = Vec::new();
+        let (_, body) = procedural(found, "top", 0);
+        let StmtKind::Block { stmts, .. } = &stmt(found, body).kind else {
+            panic!("a block")
+        };
+        for &id in stmts.iter() {
+            let StmtKind::Assign {
+                blocking, lhs, rhs, ..
+            } = stmt(found, id).kind
+            else {
+                panic!("an assignment")
+            };
+            // The value is read here, whole, whenever it is written.
+            let value = run.read(found, rhs);
+            if blocking {
+                run.write(found, lhs, &value);
+            } else {
+                later.push((lhs, value));
+            }
+        }
+        for (lhs, value) in later {
+            run.write(found, lhs, &value);
+        }
+        run
+    }
+
+    fn number(found: &Elaborated, id: ExprId) -> i64 {
+        let Const(constant) = &expr(found, id).kind else {
+            panic!("a constant")
+        };
+        let bits = constant.bits().and_then(Vec4::to_u64).expect("a number");
+        i64::try_from(bits).unwrap()
+    }
+
+    /// The object a target names, with the index of its select.
+    fn place(found: &Elaborated, id: ExprId) -> (String, Option<i64>) {
+        match &expr(found, id).kind {
+            ExprKind::Select {
+                base,
+                select: Select::Bit(index),
+            } => (refers(found, *base), Some(Self::number(found, *index))),
+            _ => (refers(found, id), None),
+        }
+    }
+
+    /// A value as its elements, the one at the left bound first.
+    fn read(&self, found: &Elaborated, id: ExprId) -> Vec<i64> {
+        if let Const(_) = expr(found, id).kind {
+            return vec![Self::number(found, id)];
+        }
+        let (name, index) = Self::place(found, id);
+        let Ref(object) = expr(found, id).kind else {
+            return vec![self.held[&(name, index)]];
+        };
+        let ty = found.design.r#type(found.design.object(object).ty);
+        match ty.unpacked.as_slice() {
+            [] => vec![self.held[&(name, None)]],
+            [dim] => positions(*dim)
+                .into_iter()
+                .map(|index| self.held[&(name.clone(), Some(index))])
+                .collect(),
+            _ => panic!("an array of one dimension"),
+        }
+    }
+
+    fn write(&mut self, found: &Elaborated, lhs: ExprId, value: &[i64]) {
+        let PatternTarget { ty, elements } = &expr(found, lhs).kind else {
+            self.held.insert(Self::place(found, lhs), value[0]);
+            return;
+        };
+        let indices = positions(found.design.r#type(*ty).unpacked[0]);
+        for element in elements.iter() {
+            let position = indices.iter().position(|one| *one == element.index);
+            let taken = value[position.expect("an index of the type")];
+            self.held.insert(Self::place(found, element.target), taken);
+        }
+    }
+}
+
+/// The indices of a dimension from its left bound to its right.
+fn positions(dim: Dim) -> Vec<i64> {
+    if dim.left <= dim.right {
+        (dim.left..=dim.right).collect()
+    } else {
+        (dim.right..=dim.left).rev().collect()
+    }
+}
+
+/// The elements are those of one value of the whole right-hand side, read
+/// before any target is written (IEEE 1800-2017 §10.4.1, §10.9), and a
+/// nonblocking write keeps the value of the time the statement ran
+/// (§10.4.2).
+#[test]
+fn a_pattern_target_writes_from_one_value_of_its_source() {
+    for (writes, place, expected) in [
+        ("a_t'{c[1], c[0]} = c;", "c", [4, 3]),
+        ("'{c[1], c[0]} = c;", "c", [4, 3]),
+        ("a_t'{c[1], c[0]} <= c;", "c", [4, 3]),
+        ("a_t'{c[0], c[1]} = c;", "c", [3, 4]),
+        // The array is written between the statement and its update.
+        ("a_t'{d[0], d[1]} <= c; c[0] = 7; c[1] = 8;", "d", [3, 4]),
+        ("'{d[0], d[1]} <= c; c[0] = 7; c[1] = 8;", "d", [3, 4]),
+        ("c[0] = 7; a_t'{d[1], d[0]} = c; c[1] = 8;", "d", [4, 7]),
+        // By position, whatever the bounds: `r[1]` is the first of `r`.
+        ("r[1] = 5; r[0] = 6; a_t'{d[0], d[1]} = r;", "d", [5, 6]),
+        ("r[1] = 5; r[0] = 6; '{d[0], d[1]} = r;", "d", [5, 6]),
+    ] {
+        let found = systemverilog(&format!(
+            "module top;\n  typedef int a_t[2];\n  int c[2], d[2], r[1:0];\n  initial begin\n    \
+             c[0] = 3; c[1] = 4; {writes}\n  end\nendmodule\n"
+        ));
+        assert!(found.diagnostics.is_empty(), "{writes}: {}", found.render());
+        assert!(found.design.is_complete(), "{writes}");
+        let run = PatternRun::of(&found);
+        let held = [0, 1].map(|index| run.held[&(place.to_owned(), Some(index))]);
+        assert_eq!(held, expected, "{writes}");
+    }
+}
+
+/// The one error of a module around a write to a pattern target: its
+/// message, the text it stands at and its code.
+fn pattern_error(write: &str) -> (String, String, Code) {
+    let text = format!(
+        "module leaf;\n  int x;\n  byte z;\n  int c[2];\n  wire [31:0] n;\nendmodule\nmodule top;\n  \
+         typedef int a_t[2];\n  typedef logic [31:0] n_t[2];\n  localparam int K = 1;\n  \
+         int a, b;\n  int c[2];\n  int c3[3];\n  byte y;\n  real x;\n  event e;\n  \
+         longint l;\n  logic [31:0] v;\n  wire [31:0] na, nb;\n  wire [31:0] nc[2];\n  \
+         wire [31:0] n3[3];\n  wire [7:0] ny;\n  leaf u();\n  {write}\nendmodule\n"
+    );
+    let found = systemverilog(&text);
+    let [diagnostic] = found.diagnostics.as_slice() else {
+        panic!("{write}: {}", found.render())
+    };
+    let loc = diagnostic.loc.expect("a location");
+    (
+        diagnostic.message.clone(),
+        text[loc.start as usize..loc.end as usize].to_owned(),
+        diagnostic.code,
+    )
+}
+
+/// What §10.9 asks of a pattern target is reported in a process and in a
+/// continuous assignment as it is in a function body: at the pattern for
+/// its count, at the entry for a key or a replication, at the member for
+/// what it is or what it takes, and at the value for its type.
+#[test]
+fn a_pattern_target_in_error_is_reported_at_the_member_the_pattern_or_the_value() {
+    for (target, value, at, message) in [
+        ("'{}", "c", "'{}", "names none"),
+        ("a_t'{}", "c", "'{}", "names none"),
+        ("'{a}", "c", "'{a}", "names 1 target, and a value of type"),
+        ("a_t'{a, b, a}", "c", "'{a, b, a}", "names 3 targets"),
+        ("'{a, b}", "c3", "'{a, b}", "has 3 elements"),
+        ("'{0: a, 1: b}", "c", "0: a", "positional notation"),
+        ("a_t'{default: a}", "c", "default: a", "positional notation"),
+        ("'{2{a}}", "c", "2{a}", "a replication names none"),
+        ("'{a, 3}", "c", "3", "`3` is not a variable"),
+        ("a_t'{a, a + 1}", "c", "a + 1", "`a + 1` is not a variable"),
+        ("'{a, K}", "c", "K", "cannot be written"),
+        ("'{a, x}", "c", "x", "bit-stream type"),
+        ("a_t'{a, e}", "c", "e", "bit-stream type"),
+        ("'{a, c}", "c", "c", "the element it takes has type `int`"),
+        ("'{a, y}", "c", "y", "`y` has 8 bits"),
+        ("a_t'{a, y}", "c", "y", "`y` has 8 bits"),
+        ("'{l, b}", "c", "l", "`l` has 64 bits"),
+        ("'{a, b[7:0]}", "c", "b[7:0]", "`b[7:0]` has 8 bits"),
+        ("a_t'{a, b}", "c3", "c3", "the target has type"),
+        ("a_t'{a, b}", "5", "5", "the target has type"),
+        ("a_t'{a, b}", "a + b", "a + b", "the target has type"),
+        ("missing_t'{a, b}", "c", "missing_t", "`missing_t` is not"),
+        ("'{a, missing}", "c", "missing", "`missing`"),
+        // A name through the hierarchy is checked once it resolves.
+        ("'{a, u.z}", "c", "u.z", "`u.z` has 8 bits"),
+        ("'{a, y}", "u.c", "y", "`y` has 8 bits"),
+        ("a_t'{a, b}", "u.x", "u.x", "the target has type"),
+        ("'{a, b}", "u.none", "none", "declares no `none`"),
+    ] {
+        for (before, operator) in [
+            ("initial ", "="),
+            ("initial ", "<="),
+            ("initial if (0) ", "="),
+            ("assign ", "="),
+        ] {
+            let write = format!("{before}{target} {operator} {value};");
+            // A continuous assignment declares an undeclared name (§6.10),
+            // a scalar here.
+            let (at, message) = match (before, at) {
+                ("assign ", "missing") => (at, "`missing` has 1 bit"),
+                _ => (at, message),
+            };
+            let (found, location, code) = pattern_error(&write);
+            assert!(found.contains(message), "{write}: {found}");
+            assert_eq!(location, at, "{write}: {found}");
+            assert_ne!(code, Code::Unsupported, "{write}");
+        }
+    }
+    // The body of a function a process calls is read as the process is.
+    for (write, at, message) in [
+        ("a_t'{p, q} = c;", "q", "`q` has 8 bits"),
+        ("'{p} = c;", "'{p}", "names 1 target"),
+        ("a_t'{p, p} = c3;", "c3", "the target has type"),
+    ] {
+        let write = format!(
+            "function automatic int f(); int p; byte q; {write} return p; endfunction \
+             initial a = f();"
+        );
+        let (found, location, _) = pattern_error(&write);
+        assert!(found.contains(message), "{write}: {found}");
+        assert_eq!(location, at, "{write}: {found}");
+    }
+    for write in ["'{a, b} += c", "a_t'{a, b}++"] {
+        let (found, location, _) = pattern_error(&format!("initial {write};"));
+        assert!(
+            found.contains("takes `=` or `<=` alone"),
+            "{write}: {found}"
+        );
+        assert!(write.starts_with(&location), "{write}: {location}");
+    }
+    // What `$time` gives has the bits of its element and is no variable.
+    let (found, location, _) = pattern_error("time t[1]; initial '{$time} = t;");
+    assert!(found.contains("`$time` is not a variable"), "{found}");
+    assert_eq!(location, "$time");
+    // The parser says that the value is missing, and nothing adds to it.
+    let (found, ..) = pattern_error("initial '{a, b} = ;");
+    assert!(found.starts_with("expected an expression"), "{found}");
+    // Every member at fault is reported.
+    let found = systemverilog(
+        "module top;\n  int c[3];\n  byte y;\n  int a;\n  real x;\n  initial '{y, a, x} = c;\n\
+         endmodule\n",
+    );
+    let errors = problems(&found, Severity::Error);
+    assert_eq!(errors.len(), 2, "{errors:?}");
+    assert!(
+        errors[0].starts_with("top.sv:6:13: `y` has 8 bits"),
+        "{errors:?}"
+    );
+    assert!(
+        errors[1].starts_with("top.sv:6:19: `x` has type"),
+        "{errors:?}"
+    );
+}
+
+/// A pattern is a `net_lvalue` or a `variable_lvalue`, and so is each of its
+/// targets (IEEE 1800-2017 Annex A.8.5): a continuous assignment drives nets
+/// or variables and not both through one, and a process writes no net.
+#[test]
+fn a_pattern_target_mixes_no_nets_and_variables() {
+    for (write, at, message) in [
+        ("assign '{na, v} = nc;", "v", "`v` is a variable"),
+        ("assign n_t'{na, v} = nc;", "v", "`v` is a variable"),
+        ("assign '{v, na} = nc;", "v", "`v` is a variable"),
+        ("assign '{u.n, v} = nc;", "v", "`v` is a variable"),
+        ("assign '{na, ny} = nc;", "ny", "`ny` has 8 bits"),
+        ("initial '{na, v} = nc;", "na", "cannot assign to net `na`"),
+        (
+            "initial n_t'{v, na} <= nc;",
+            "na",
+            "cannot assign to net `na`",
+        ),
+        (
+            "initial '{v, u.n} = nc;",
+            "u.n",
+            "cannot assign to net `u.n`",
+        ),
+    ] {
+        let (found, location, code) = pattern_error(write);
+        assert!(found.contains(message), "{write}: {found}");
+        assert_eq!(location, at, "{write}: {found}");
+        assert_eq!(code, Code::Assignment, "{write}");
+    }
+}
+
+/// A simple name that nothing declares is an implicit scalar net in a
+/// pattern that a continuous assignment writes (IEEE 1800-2017 §6.10,
+/// §10.9), and a later read is of the same net.
+#[test]
+fn a_pattern_target_declares_the_implicit_nets_a_later_read_names() {
+    let found = systemverilog(
+        "module top;\n  typedef logic a_t[2];\n  typedef logic m_t[1][2];\n  wire c[2];\n  \
+         wire m[1][2];\n  assign '{a, b} = c;\n  assign a_t'{d, e} = c;\n  \
+         assign m_t'{'{f, g}} = m;\n  wire z = a & b & d & e & f & g;\nendmodule\n",
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete());
+    assert_eq!(
+        pattern_writes(&found),
+        [
+            "assign logic [0:1] '{a: 0, b: 1} c",
+            "assign logic [0:1] '{d: 0, e: 1} c",
+            "assign logic [0:0] [0:1] '{logic [0:1] '{f: 0, g: 1}: 0} m",
+        ]
+    );
+    let written: Vec<_> = assigns(&found, "top")
+        .into_iter()
+        .filter(|(lhs, _)| matches!(expr(&found, *lhs).kind, PatternTarget { .. }))
+        .flat_map(|(lhs, _)| operands(&found, lhs))
         .collect();
-    assert_eq!(reported, ["a_t'{a, b}", "'{b, a}"], "{}", found.render());
+    let names = ["a", "b", "d", "e", "f", "g"];
+    let nets = names.map(|name| object(&found, &format!("top.{name}")));
+    assert_eq!(written, nets);
+    for net in nets {
+        let net = found.design.object(net);
+        assert!(net.implicit, "{}", net.name);
+        assert_eq!(net.kind, ObjKind::Net(NetType::Wire), "{}", net.name);
+    }
+    let (_, read) = *assigns(&found, "top").last().expect("the read");
+    assert_eq!(operands(&found, read), nets);
+
+    let found = systemverilog(
+        "`default_nettype none\nmodule top;\n  wire logic c[2];\n  assign '{a, b} = c;\nendmodule\n",
+    );
+    assert_eq!(
+        problems(&found, Severity::Error).len(),
+        2,
+        "{}",
+        found.render()
+    );
+}
+
+/// A nonblocking write outlives the statement, so no target of a pattern is
+/// an automatic variable (IEEE 1800-2017 §6.21), and a pattern drives the
+/// signal of a clocking block as a concatenation does (§14.16).
+#[test]
+fn a_nonblocking_pattern_target_follows_the_rules_of_each_of_its_targets() {
+    let found = systemverilog(
+        "module automatic top;\n  int a;\n  int c[2];\n  initial begin : b\n    int k;\n    \
+         '{a, k} <= c;\n  end\nendmodule\n",
+    );
+    let errors = problems(&found, Severity::Error);
+    let [error] = errors.as_slice() else {
+        panic!("{}", found.render())
+    };
+    assert!(
+        error.starts_with("top.sv:6:10: `k` is an automatic variable"),
+        "{error}"
+    );
+    for (write, message) in [
+        ("'{cb.q, a} <= c;", None),
+        (
+            "'{cb.q, a} = c;",
+            Some("a nonblocking assignment alone writes"),
+        ),
+        ("'{cb.q, a} <= ##2 c;", Some("not an assignment pattern")),
+    ] {
+        let found = systemverilog(&format!(
+            "module top;\n  logic clk;\n  int a, q;\n  int c[2];\n  \
+             clocking cb @(posedge clk);\n    output q;\n  endclocking\n  initial {write}\n\
+             endmodule\n"
+        ));
+        let errors = problems(&found, Severity::Error);
+        match message {
+            None => assert!(errors.is_empty(), "{write}: {errors:?}"),
+            Some(message) => assert!(
+                errors.len() == 1 && errors[0].contains(message),
+                "{write}: {errors:?}"
+            ),
+        }
+    }
 }
 
 /// A constant function deconstructs a value through a pattern target in

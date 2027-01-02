@@ -18,6 +18,7 @@ pub mod decl;
 pub mod expr;
 mod hierarchical;
 pub mod items;
+mod pattern_target;
 mod pulse;
 pub(crate) mod reevaluate;
 mod select;
