@@ -17782,7 +17782,7 @@ fn a_qualified_statement_is_at_its_keyword_after_a_label_or_attributes() {
 #[test]
 fn every_construct_elaboration_does_not_read_is_reported_under_its_section() {
     let found = systemverilog(concat!(
-        "package pk; endpackage\n",
+        "package pk; int v; endpackage\n",
         "program pg; endprogram\n",
         "interface itf; endinterface\n",
         "class c; endclass\n",
@@ -17811,7 +17811,7 @@ fn every_construct_elaboration_does_not_read_is_reported_under_its_section() {
         "    case (x) inside 1: ; endcase\n",
         "    while (x) begin break; continue; end do x++; while (x); foreach (r[i]) ; return;\n",
         "    cb; ##2 ;\n",
-        "    x = u1.x; fnc(x); tsk(x);\n",
+        "    x = np::v; fnc(x); tsk(x);\n",
         "    begin : blk localparam lp = 1; end\n",
         "  end\n",
         "  initial #1ns x = 1;\n",
@@ -24162,57 +24162,45 @@ fn a_hierarchical_name_in_a_constant_expression_is_rejected_where_it_stands() {
     }
     // A method call on a constant of the scope and a member select of one
     // are no hierarchical names either, and neither is a name a package
-    // qualifies. The typing evaluator reports each where it stands: the
-    // member an unpacked array does not have as an error of the design
-    // (IEEE 1800-2017 §6.22.2: a member select names a member of a struct or
-    // a union), the name in another scope as not elaborated yet.
-    for (program, at, code, what) in [
-        (
-            concat!(
-                "package pkg;\n",
-                "  localparam K = 4;\n",
-                "endpackage\n",
-                "module top;\n",
-                "  localparam T = pkg::K;\n",
-                "endmodule\n",
-            ),
-            "top.sv:5:18",
-            Code::Unsupported,
-            "a name in another scope",
-        ),
-        (
-            concat!(
-                "module top;\n",
-                "  parameter int A[2] = '{1, 2};\n",
-                "  parameter X = A.x;\n",
-                "endmodule\n",
-            ),
-            "top.sv:3:19",
-            Code::Parameter,
-            "`x` is not a method of a value of type `int $ [0:1]`",
-        ),
-    ] {
-        let found = systemverilog(program);
-        let errors = problems(&found, Severity::Error);
-        assert!(
-            has(&errors, &format!("{at}: {what}")),
-            "{program}\n{}",
-            found.render()
-        );
-        assert!(
-            found
-                .diagnostics
-                .iter()
-                .any(|diagnostic| diagnostic.code == code && diagnostic.message.starts_with(what)),
-            "{program}\n{}",
-            found.render()
-        );
-        assert!(
-            !has(&errors, "is a hierarchical name"),
-            "{program}\n{}",
-            found.render()
-        );
-    }
+    // qualifies, whose value is that of the parameter (§26.3). The typing
+    // evaluator reports the member an unpacked array does not have where it
+    // stands, as an error of the design (IEEE 1800-2017 §6.22.2: a member
+    // select names a member of a struct or a union).
+    let found = systemverilog(concat!(
+        "package pkg;\n",
+        "  localparam K = 4;\n",
+        "endpackage\n",
+        "module top;\n",
+        "  localparam T = pkg::K;\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert_eq!(top_parameter(&found, "T"), Some(Const::int(4, 32, true)));
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  parameter int A[2] = '{1, 2};\n",
+        "  parameter X = A.x;\n",
+        "endmodule\n",
+    ));
+    let what = "`x` is not a method of a value of type `int $ [0:1]`";
+    let errors = problems(&found, Severity::Error);
+    assert!(
+        has(&errors, &format!("top.sv:3:19: {what}")),
+        "{}",
+        found.render()
+    );
+    assert!(
+        found.diagnostics.iter().any(|diagnostic| {
+            diagnostic.code == Code::Parameter && diagnostic.message.starts_with(what)
+        }),
+        "{}",
+        found.render()
+    );
+    assert!(
+        !has(&errors, "is a hierarchical name"),
+        "{}",
+        found.render()
+    );
     // A method of a string the typing evaluator reads, `atoi` (IEEE 1800-2017
     // §6.16.9), is read where a constant is: the leading digits of `"abc"`
     // are none, so the value is 0, and nothing is reported.
@@ -24860,21 +24848,33 @@ fn a_hierarchical_name_the_typing_evaluator_reaches_is_reported_as_one() {
     assert!(found.diagnostics.is_empty(), "{}", found.render());
     assert_eq!(top_parameter(&found, "N"), Some(Const::int(42, 32, true)));
 
-    // A name a package qualifies stays a construct not read yet, in the
-    // words of neither rule.
+    // A name a package qualifies is the parameter of the package (IEEE
+    // 1800-2017 §26.3).
     let packaged = format!("package pkg; localparam K = 4; endpackage\n{source}");
-    for expression in ["{pkg::K}", "f(pkg::K)", "1 ? 42 : f(pkg::K)"] {
+    for (expression, value) in [
+        ("{pkg::K}", Const::int(4, 32, false)),
+        ("f(pkg::K)", Const::int(4, 32, true)),
+        ("1 ? 42 : f(pkg::K)", Const::int(42, 32, true)),
+        ("0 ? 42 : f(pkg::K)", Const::int(4, 32, true)),
+    ] {
         let found = systemverilog(&packaged.replace("EXPR", expression));
-        let errors = problems(&found, Severity::Error);
         assert!(
-            has(&errors, "not elaborated yet"),
-            "{expression}: {errors:?}"
+            found.diagnostics.is_empty(),
+            "{expression}: {}",
+            found.render()
         );
-        assert!(
-            !errors
-                .iter()
-                .any(|error| error.contains("hierarchical") || error.contains("`error`")),
-            "{expression}: {errors:?}"
+        assert_eq!(top_parameter(&found, "N"), Some(value), "{expression}");
+    }
+    for expression in ["{pkg::L}", "f(pkg::L)", "1 ? 42 : f(pkg::L)"] {
+        let program = packaged.replace("EXPR", expression);
+        let found = systemverilog(&program);
+        assert_eq!(
+            problems(&found, Severity::Error),
+            [format!(
+                "{}: the package `pkg` declares no `L` a name can refer to (IEEE 1800 §26.3)",
+                at(&program, "pkg::L")
+            )],
+            "{expression}"
         );
     }
 }
@@ -56814,7 +56814,11 @@ fn a_hierarchical_name_through_what_is_not_elaborated_is_reported_as_unread() {
             names,
         ),
         ("module top; wire a = p::v; endmodule\n", "p::v", names),
-        ("module top; import p::*; wire a = c.v; endmodule\n", "c.v", names),
+        (
+            "package p; int c; endpackage\nmodule top; import p::*; wire a = c.v; endmodule\n",
+            "c.v",
+            Some(Section::Packages),
+        ),
         (
             "typedef struct packed { logic f; } s_t;\nmodule top; s_t s; wire a = s.f; endmodule\n",
             "s.f",
@@ -57129,14 +57133,10 @@ fn a_bare_value_of_an_instance_is_ordered_and_one_that_is_no_number_is_reported(
              \x20 sub {written} u1 ();\n\
              endmodule\n"
         ));
-        let mut expected = vec![
-            "top.sv:1:1: a package declaration (IEEE 1800 clause 26) is not elaborated yet"
-                .to_owned(),
-        ];
-        expected.push(format!("top.sv:6:7: `{written}` {NOT_READ} `{repaired}`"));
+        let expected = [format!("top.sv:6:7: `{written}` {NOT_READ} `{repaired}`")];
         assert_eq!(errors_of(&found), expected, "{written}: {}", found.render());
         // An error of the language, not a construct left to read.
-        assert_eq!(found.diagnostics[1].code, Code::Parameter, "{written}");
+        assert_eq!(found.diagnostics[0].code, Code::Parameter, "{written}");
     }
 
     // A module without a parameter, and a type parameter given a value:
@@ -63346,4 +63346,219 @@ fn the_type_operator_rejects_a_cycle_between_declarations() {
         let obj = found.design.object(object(&found, name));
         assert!(found.design.r#type(obj.ty).is_error(), "{name}");
     }
+}
+
+/// The errors of `program`, each with its place.
+fn package_errors(program: &str) -> Vec<String> {
+    problems(&systemverilog(program), Severity::Error)
+}
+
+/// A package can import from one before it and publish what it imports
+/// (IEEE 1800-2017 §26.6): a name by `export p::x`, every name it uses by
+/// `export p::*` or `export *::*`. A name it only imports is its own.
+#[test]
+fn a_package_publishes_what_it_exports_of_what_it_imports() {
+    const A: &str = "package a; localparam X = 1, Z = 9; endpackage\n";
+    for (body, read, value) in [
+        ("import a::X; export a::X;", "X", Some(1)),
+        ("import a::*; export a::X;", "X", Some(1)),
+        ("import a::*; export a::*; localparam Y = X;", "X", Some(1)),
+        ("import a::*; export *::*; localparam Y = X;", "X", Some(1)),
+        ("import a::Z; export *::*;", "Z", Some(9)),
+        // A wildcard import imports the names the package uses alone.
+        ("import a::*; export *::*; localparam Y = X;", "Z", None),
+        ("import a::*; export a::*;", "X", None),
+        ("import a::X;", "X", None),
+        ("import a::*; localparam Y = X;", "X", None),
+    ] {
+        for top in [
+            format!("module top; localparam P = b::{read}; endmodule\n"),
+            format!("module top; import b::*; localparam P = {read}; endmodule\n"),
+        ] {
+            let program = format!("{A}package b; {body} endpackage\n{top}");
+            let found = systemverilog(&program);
+            match value {
+                Some(value) => {
+                    assert!(found.diagnostics.is_empty(), "{program}{}", found.render());
+                    assert_eq!(
+                        top_parameter(&found, "P"),
+                        Some(Const::int(value, 32, true)),
+                        "{program}"
+                    );
+                }
+                None => {
+                    let message = if top.contains("import") {
+                        format!("`{read}` is not a name this scope knows")
+                    } else {
+                        format!("the package `b` declares no `{read}` a name can refer to (IEEE 1800 §26.3)")
+                    };
+                    let errors = package_errors(&program);
+                    assert_eq!(errors.len(), 1, "{program}{errors:?}");
+                    assert!(has(&errors, &message), "{program}{errors:?}");
+                }
+            }
+        }
+    }
+    assert_eq!(
+        package_errors(&format!(
+            "{A}package b; export a::X; endpackage\nmodule top; endmodule\n"
+        )),
+        [
+            "top.sv:2:19: cannot export `a::X`: the package imports no such name from there \
+             (IEEE 1800 §26.6)"
+        ]
+    );
+}
+
+/// An import supplies its names from where it stands on, in the scope it
+/// stands in and the scopes inside (IEEE 1800-2017 §26.3): a module header,
+/// a module body, a generate block or the compilation unit.
+#[test]
+fn an_import_supplies_its_names_from_where_it_stands() {
+    const P: &str = "package p; localparam N = 3; typedef logic [N-1:0] t; endpackage\n";
+    for (program, expected) in [
+        (
+            "module top; localparam A = N; import p::*; endmodule\n",
+            "top.sv:2:28: `N` is not a name this scope knows",
+        ),
+        ("module top; import p::N; t x; endmodule\n", "top.sv:2:26: "),
+        (
+            "module top; if (1) begin : g import p::*; end localparam A = N; endmodule\n",
+            "top.sv:2:62: `N` is not a name this scope knows",
+        ),
+        (
+            "module top; localparam A = N; endmodule\nimport p::*;\n",
+            "top.sv:2:28: `N` is not a name this scope knows",
+        ),
+    ] {
+        let errors = package_errors(&format!("{P}{program}"));
+        assert_eq!(errors.len(), 1, "{program}{errors:?}");
+        assert!(errors[0].starts_with(expected), "{program}{errors:?}");
+    }
+    for program in [
+        "module top import p::*; #(parameter A = N) (input t x); localparam B = $bits(x); endmodule\n",
+        "import p::*;\nmodule top; localparam A = N; t x; localparam B = $bits(x); endmodule\n",
+        "module top; import p::N, p::t; localparam A = N; t x; localparam B = $bits(x); endmodule\n",
+        "module top; localparam A = p::N; p::t x; localparam B = $bits(x); endmodule\n",
+    ] {
+        let found = systemverilog(&format!("{P}{program}"));
+        assert!(found.diagnostics.is_empty(), "{program}{}", found.render());
+        assert!(found.design.is_complete(), "{program}");
+        for name in ["A", "B"] {
+            let Some(Const::Int { value, .. }) = top_parameter(&found, name) else {
+                panic!("{program}: {name}");
+            };
+            assert_eq!(value.to_u64(), Some(3), "{program}: {name}");
+        }
+    }
+}
+
+/// A process reads a parameter of a package as the constant it is, and no
+/// object of the design stands for it. An imported name is no net an
+/// expression declares (IEEE 1800-2017 §6.10).
+#[test]
+fn a_parameter_of_a_package_is_a_constant_of_a_process() {
+    let found = systemverilog(concat!(
+        "package p; localparam logic [3:0] K = 4'b1010; endpackage\n",
+        "module leaf(input [3:0] a); endmodule\n",
+        "module top;\n",
+        "  import p::*;\n",
+        "  logic [3:0] a; logic b;\n",
+        "  leaf u(K);\n",
+        "  assign b = p::K[1];\n",
+        "  initial a = K;\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete(), "{}", found.render());
+    let names: Vec<_> = found
+        .design
+        .objects()
+        .iter()
+        .map(|object| object.name.as_str())
+        .collect();
+    assert!(!names.contains(&"K"), "{names:?}");
+}
+
+/// What of a package elaboration does not read is reported under its
+/// section: where it is declared, and where a name of it is used.
+#[test]
+fn what_of_a_package_is_not_elaborated_is_reported() {
+    for (package, module, places) in [
+        (
+            "typedef enum {A, B} e;",
+            "localparam P = p::B;",
+            vec![
+                "top.sv:1:20: a typedef of a struct, a union, an enum",
+                "top.sv:2:28: a name in another scope",
+            ],
+        ),
+        (
+            "int v;",
+            "initial p::v = 1;",
+            vec!["top.sv:1:12: a variable of a package", "top.sv:2:21: "],
+        ),
+        (
+            "int v;",
+            "import p::*; initial v = 1;",
+            vec!["top.sv:1:12: a variable of a package", "top.sv:2:34: "],
+        ),
+        (
+            "task t; endtask",
+            "initial p::t();",
+            vec!["top.sv:1:12: a task of a package", "top.sv:2:21: "],
+        ),
+        (
+            "function automatic int f(int n); return n; endfunction",
+            "int n; initial n = p::f(n);",
+            vec!["top.sv:2:32: a call of a task or a function through a scope, `p.f`"],
+        ),
+        (
+            "function automatic int f(int n); return n; endfunction",
+            "import p::*; int n; initial n = f(n);",
+            vec!["top.sv:2:45: a call of `f`, declared in a package, as the design runs"],
+        ),
+    ] {
+        let program = format!("package p; {package} endpackage\nmodule top; {module} endmodule\n");
+        let found = systemverilog(&program);
+        let errors = problems(&found, Severity::Error);
+        assert_eq!(errors.len(), places.len(), "{program}{errors:#?}");
+        for (error, place) in errors.iter().zip(&places) {
+            assert!(error.starts_with(place), "{program}{errors:#?}");
+            assert!(
+                error.contains("is not elaborated yet"),
+                "{program}{errors:#?}"
+            );
+        }
+        assert!(!found.design.is_complete(), "{program}");
+    }
+}
+
+/// An error in the body of a function of a package is in the file of the
+/// package, not in that of the module whose constant calls it.
+#[test]
+fn an_error_of_a_function_of_a_package_is_in_the_file_of_the_package() {
+    let file = |name: &str, text: &str| {
+        SourceFile::with_source(
+            Language::SystemVerilog.parse(text),
+            SourceUnit::file(name, Arc::from(text)),
+        )
+    };
+    let found = elaborate(
+        vec![
+            file(
+                "pkg.sv",
+                "package p;\n  function automatic int f(int n);\n    return nope;\n  \
+                 endfunction\nendpackage\n",
+            ),
+            file("top.sv", "module top; localparam P = p::f(1); endmodule\n"),
+        ],
+        None,
+    );
+    assert_eq!(
+        errors_of(&found),
+        ["pkg.sv:3:12: `nope` is not a name this scope knows"],
+        "{}",
+        found.render()
+    );
 }

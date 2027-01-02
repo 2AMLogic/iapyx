@@ -18,6 +18,7 @@ pub mod decl;
 pub mod expr;
 mod hierarchical;
 pub mod items;
+mod packages;
 mod pattern_target;
 mod pulse;
 pub(crate) mod reevaluate;
@@ -876,10 +877,7 @@ impl Elaborator<'_> {
                     self.unsupported(Section::Config, loc, "a configuration");
                 }
                 INTERFACE_DECL => self.add_module(node),
-                PACKAGE_DECL => {
-                    let loc = self.loc(&node);
-                    self.unsupported(Section::Packages, loc, "a package declaration");
-                }
+                PACKAGE_DECL => self.package(&node),
                 PROGRAM_DECL => {
                     let loc = self.loc(&node);
                     self.unsupported(Section::Programs, loc, "the scheduling of a program block");
@@ -1548,7 +1546,8 @@ impl Elaborator<'_> {
     fn unit_item(&mut self, item: Item) {
         let loc = self.loc(item.syntax());
         match item {
-            Item::Timeunit(_) | Item::Error(_) => {}
+            // The plan reads what the definitions after an import name.
+            Item::Import(_) | Item::Timeunit(_) | Item::Error(_) => {}
             _ => self.unread_item(item, loc),
         }
     }
@@ -2479,6 +2478,20 @@ impl Elaborator<'_> {
                 }
                 ExprKind::Select { base, .. } => pending.push(*base),
                 ExprKind::Concat(parts) => pending.extend(parts.iter().rev().copied()),
+                // A parameter of a package is read as its value. A name can
+                // be nothing else here.
+                ExprKind::Const(_) => {
+                    let (loc, name) = (expr.loc, self.design().sources().text(expr.loc));
+                    let name = name.unwrap_or_default();
+                    if name
+                        .starts_with(|first: char| first.is_alphabetic() || "_\\".contains(first))
+                    {
+                        let message =
+                            format!("`{name}` is a parameter of a package and cannot be written");
+                        self.error(Code::Assignment, loc, message);
+                        writable = false;
+                    }
+                }
                 // Checked when its object is known.
                 _ => self.write_reference(id),
             }
@@ -2607,6 +2620,7 @@ impl Elaborator<'_> {
             | Item::Task(_)
             | Item::Event(_)
             | Item::Timeunit(_)
+            | Item::Import(_)
             | Item::Generate(_)
             | Item::GenerateConstruct(_)
             | Item::Genvar(_) => {}
@@ -2810,7 +2824,6 @@ impl Elaborator<'_> {
                 (Section::AggregateTypes, "a forward typedef")
             }
             Item::Typedef(_) => (Section::AggregateTypes, "a typedef"),
-            Item::Import(_) => (Section::Packages, "an import declaration"),
             Item::Export(_) => (Section::Packages, "an export declaration"),
             Item::Nettype(_) => (Section::Nets, "a nettype declaration"),
             Item::Let(_) => (Section::SvExpressions, "a let declaration"),

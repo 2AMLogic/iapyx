@@ -18,7 +18,9 @@ use crate::typing::evaluator::SkippedReads;
 use crate::typing::methods::{dotted_method_name, writing_method, ArrayMethod, EnumMethod};
 use crate::typing::pattern_target::PatternTarget;
 use crate::typing::reductions::{children_in_scope, iterator_expression, IteratorClause};
-use crate::typing::scope::{identifier_key, Binding, ConstantName, FunctionScope, Resolver};
+use crate::typing::scope::{
+    identifier_key, qualified, Binding, ConstantName, FunctionScope, Resolver,
+};
 
 pub(super) enum BodyError {
     Invalid(TextRange, String),
@@ -1541,7 +1543,21 @@ fn call_children(
     };
     let name = callee.name().unwrap_or_default();
     let args = call.args();
-    if callee.segments().nth(1).is_some() {
+    // `pkg::f(...)` calls the function of the package (§26.3). A path with
+    // more names calls a method on what the package declares.
+    let packaged = qualified(callee.syntax())
+        .filter(|_| callee.segments().count() == 2)
+        .and_then(|(package, name)| scope.function(&[package, name]));
+    if let Some(function) = packaged {
+        record_call(
+            function,
+            args.as_ref(),
+            call.syntax(),
+            access,
+            in_operand(operands, call.syntax()),
+            calls,
+        )?;
+    } else if callee.segments().nth(1).is_some() {
         let access = path_access(callee.syntax(), access, scope);
         // A method that writes the string it is called on assigns to what
         // precedes it in the callee, as the left-hand side of an assignment
@@ -1761,10 +1777,42 @@ fn check_path(
     scope: &dyn Resolver,
     at_site: bool,
 ) -> Result<(), BodyError> {
+    if let Some(checked) = check_packaged(node, access, scope) {
+        return checked;
+    }
     let Some(name) = node.child_text(PATH_NAME) else {
         return Ok(());
     };
     check_name(node, name, local(locals, name), access, scope, at_site)
+}
+
+/// [`check_path`] for a path that starts `pkg::name` (IEEE 1800-2017 §26.3),
+/// which no name of the function or of the scope hides. `None` for any other
+/// path, and where the scope knows no such package.
+fn check_packaged(
+    node: &SyntaxNode,
+    access: Access,
+    scope: &dyn Resolver,
+) -> Option<Result<(), BodyError>> {
+    let (package, name) = qualified(node)?;
+    let range = node.text_range();
+    if let Some(message) = scope.qualified_name_error(node) {
+        return Some(Err(BodyError::Invalid(range, message)));
+    }
+    let written = || format!("{package}::{name}");
+    Some(Err(match scope.lookup(&[package, name])? {
+        _ if access == Access::Write => {
+            BodyError::Invalid(range, super::invalid_target(&written()))
+        }
+        Binding::Function(_) => BodyError::Invalid(
+            range,
+            format!("`{}` names a function: call it with parentheses", written()),
+        ),
+        Binding::Value { ty, value: None } if access.reads_value() && ty != DataType::Error => {
+            BodyError::VariableRead(range, crate::typing::expr::variable_read(&written()))
+        }
+        _ => return Some(Ok(())),
+    }))
 }
 
 /// [`check_path`] for the name of a data type: it names a type, so a block
@@ -1779,6 +1827,9 @@ fn check_type_name(
     scope: &dyn Resolver,
     at_site: bool,
 ) -> Result<(), BodyError> {
+    if let Some(checked) = check_packaged(node, access, scope) {
+        return checked;
+    }
     let Some(name) = node.child_text(PATH_NAME) else {
         return Ok(());
     };

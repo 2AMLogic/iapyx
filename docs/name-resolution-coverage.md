@@ -808,7 +808,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 
 **What is not resolved**
 
-- An index whose constant expression the elaboration plan cannot read is not compared: one that is not constant, which Icarus Verilog 13.0 and Verilator 5.054 refuse, and one naming a parameter of a package or of `$unit`.
+- An index whose constant expression the elaboration plan cannot read is not compared: one that is not constant, which Icarus Verilog 13.0 and Verilator 5.054 refuse, and one naming a parameter of `$unit`.
 - An index of a loop generate block that the plan cannot read selects no iteration, so an array the loop repeats with another extent in each iteration is not compared after it.
 
 **Read by**
@@ -1155,7 +1155,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 
 **What is not resolved**
 
-- A dimension whose constant expression the elaboration plan cannot read, one naming a parameter of a package or of `$unit`, is not compared, nor is a bound of a range select that the plan cannot read.
+- A dimension whose constant expression the elaboration plan cannot read, one naming a parameter of `$unit`, is not compared, nor is a bound of a range select that the plan cannot read.
 
 **Read by**
 
@@ -3385,7 +3385,7 @@ name of the hierarchy. A hierarchical actual with a range, `.p(s.a[5:2])`,
 Verilator 5.054 refuses within the extent too, `Interface port 'ib' is not
 connected to interface/modport pin expression`, as it refuses a hierarchical
 actual with an index. A bound whose value the elaboration plan cannot read,
-`.p(a[pk::N:0])` with a parameter of a package and `.p(a[0:r])` with a
+`.p(a[N:0])` with a parameter `N` of `$unit` and `.p(a[0:r])` with a
 variable, is not compared, as a dimension of the actual is not. A range
 select on a loop generate block, `g[0:2]`, names no array and is reported
 as a name of what is not an interface, and a range on a scalar instance,

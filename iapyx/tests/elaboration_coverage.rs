@@ -406,7 +406,10 @@ fn probes() -> BTreeMap<&'static str, Probe> {
         ),
         (
             "packages",
-            SV_UNREAD("package pk; export pk::*; endpackage\nmodule top; import pk::*; wire w; endmodule\n"),
+            SV_UNREAD(concat!(
+                "package pk; localparam int N = 3; int v; task t; endtask endpackage\n",
+                "module top; import pk::*; wire [N:0] w; initial v = pk::N; endmodule\n",
+            )),
         ),
         (
             "interfaces",

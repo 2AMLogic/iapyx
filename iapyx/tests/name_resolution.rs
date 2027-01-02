@@ -4788,13 +4788,23 @@ fn an_index_of_a_loop_generate_block_is_compared_in_each_instance_and_iteration(
 #[test]
 fn an_index_the_elaboration_plan_cannot_read_is_not_compared() {
     // The value of an index and the extent of what it selects come from
-    // the elaboration plan, which reads the parameters of an instance and
-    // not those of a package.
-    clean(&resolve(concat!(
-        "package pkg; parameter N = 2, I = 1; endpackage\n",
-        "module top; import pkg::*; child u[N-1:0](); wire y = u[I].z; wire w = u[5].z; endmodule\n",
-        "module child; wire z; endmodule",
-    )));
+    // the elaboration plan, which reads the parameters of an instance and of
+    // a package and not those of `$unit`.
+    let program = |parameters: &str, imported: &str| {
+        resolve(&format!(
+            "{parameters}\n\
+             module top; {imported}child u[N-1:0](); wire y = u[I].z; wire w = u[5].z; endmodule\n\
+             module child; wire z; endmodule"
+        ))
+    };
+    clean(&program("parameter N = 2, I = 1;", ""));
+    one_error(
+        &program(
+            "package pkg; parameter N = 2, I = 1; endpackage",
+            "import pkg::*; ",
+        ),
+        &["index 5 of instance array `u` is out of range: its elements are indexed from 0 to 1 (u[5].z)"],
+    );
     // An index that is not a constant expression gives the plan no value
     // either; the references refuse it, and no rule here reports it.
     clean(&resolve(
@@ -5424,25 +5434,27 @@ fn an_interface_port_array_checks_known_bounds_in_each_dimension() {
 #[test]
 fn an_index_of_an_array_of_interface_ports_the_plan_cannot_read_is_not_compared() {
     // The value of the index and the bounds of the dimension come from the
-    // elaboration plan, which reads the parameters of an instance and not
-    // those of a package or of `$unit`.
-    for (prefix, imported, top) in [
-        (
+    // elaboration plan, which reads the parameters of an instance and of a
+    // package and not those of `$unit`.
+    let program = |prefix: &str, imported: &str| {
+        resolve(&format!(
+            "interface bus; wire x; endinterface\n{prefix}\
+             module leaf {imported}(interface p[N]); wire w = p[I].x; endmodule\n\
+             module top; bus a[2](); leaf u(.p(a)); endmodule"
+        ))
+    };
+    clean(&program("parameter I = 2, N = 2;\n", ""));
+    one_error(
+        &program(
             "package pkg; parameter I = 2, N = 2; endpackage\n",
             "import pkg::*; ",
-            "module top; bus a[2](); leaf u(.p(a)); endmodule",
         ),
-        (
-            "parameter I = 2, N = 2;\n",
-            "",
-            "module top; bus a[2](); leaf u(.p(a)); endmodule",
-        ),
-    ] {
-        clean(&resolve(&format!(
-            "interface bus; wire x; endinterface\n{prefix}\
-             module leaf {imported}(interface p[N]); wire w = p[I].x; endmodule\n{top}"
-        )));
-    }
+        &["index 2 of interface port array `p` is out of range: its elements are indexed from 0 to 1 (p[I].x)"],
+    );
+    clean(&program(
+        "package pkg; parameter I = 1, N = 2; endpackage\n",
+        "import pkg::*; ",
+    ));
 }
 
 // An interface port declares `{ unpacked_dimension }` (IEEE 1800 A.1.3), and
@@ -11369,11 +11381,10 @@ fn an_indexed_range_on_an_interface_actual_checks_width_without_known_bounds() {
 
 #[test]
 fn a_range_select_with_an_unevaluated_operand_still_checks_its_known_endpoint() {
-    // `cfg::LO` is 2 and `cfg::ONE` is 1, but the plan gives neither a value
-    // here; the literal alone proves the first four connections invalid.
+    // `LO` is 2 and `ONE` is 1, but the plan reads no parameter of `$unit`; the literal alone proves the first four connections invalid.
     let connect = |dimension: &str, port: &str, select: &str| {
         format!(
-            "package cfg; parameter int LO = 2; parameter int ONE = 1; endpackage\n\
+            "parameter int LO = 2; parameter int ONE = 1;\n\
              interface bus; endinterface\n\
              module leaf(bus p{port}); endmodule\n\
              module top;\n\
@@ -11383,10 +11394,10 @@ fn a_range_select_with_an_unevaluated_operand_still_checks_its_known_endpoint() 
         )
     };
     for (dimension, port, select) in [
-        ("[3:0]", "[4]", "[5:cfg::LO]"),
-        ("[0:3]", "[4]", "[cfg::LO:5]"),
-        ("[0:3]", "[1]", "[5+:cfg::ONE]"),
-        ("[0:3]", "[1]", "[5-:cfg::ONE]"),
+        ("[3:0]", "[4]", "[5:LO]"),
+        ("[0:3]", "[4]", "[LO:5]"),
+        ("[0:3]", "[1]", "[5+:ONE]"),
+        ("[0:3]", "[1]", "[5-:ONE]"),
     ] {
         one_error_at(
             &connect(dimension, port, select),
@@ -11398,7 +11409,7 @@ fn a_range_select_with_an_unevaluated_operand_still_checks_its_known_endpoint() 
         );
     }
     // The known endpoint is legal, so nothing proves the connection invalid.
-    clean(&resolve(&connect("[3:0]", "[2]", "[3:cfg::LO]")));
+    clean(&resolve(&connect("[3:0]", "[2]", "[3:LO]")));
 }
 
 #[test]
@@ -11532,17 +11543,26 @@ fn a_range_select_on_an_interface_actual_is_compared_in_each_instance_and_iterat
         "module top; sub s(); leaf u(.p(s.a[3:0])); endmodule\n",
     )));
     // A bound whose value the elaboration plan cannot read is not compared:
-    // one naming a parameter of a package and one that is not constant.
-    for (prefix, connection) in [
-        (
-            "package pk; parameter N = 3; endpackage\nimport pk::*;\n",
-            ".p(a[pk::N:0])",
-        ),
-        ("int r;\n", ".p(a[0:r])"),
-    ] {
-        clean(&resolve(&format!(
+    // one naming a parameter of `$unit` and one that is not constant. A
+    // parameter of a package is read.
+    let connected = |prefix: &str, connection: &str| {
+        resolve(&format!(
             "{prefix}interface bus; wire x; endinterface\nmodule leaf(bus p[2]); wire w = p[0].x; endmodule\nmodule top; bus a[2](); leaf u({connection}); endmodule\n"
-        )));
+        ))
+    };
+    clean(&connected("parameter N = 3;\n", ".p(a[N:0])"));
+    clean(&connected("int r;\n", ".p(a[0:r])"));
+    for select in ["[pk::N:0]", "[N:0]"] {
+        one_error(
+            &connected(
+                "package pk; parameter N = 3; endpackage\nimport pk::*;\n",
+                &format!(".p(a{select})"),
+            ),
+            &[&format!(
+                "index 3 of the range select `{select}` of instance array `a` is out of range: \
+                 its elements are indexed from 0 to 1 (a{select})"
+            )],
+        );
     }
     // A range past the dimension is reported before the size it selects is
     // compared with the port, and a range on a scalar instance keeps its
@@ -11574,23 +11594,31 @@ fn a_range_select_on_an_interface_actual_is_compared_in_each_instance_and_iterat
 #[test]
 fn a_dimension_the_elaboration_plan_cannot_read_is_not_compared() {
     // The value of a dimension comes from the elaboration plan, which reads
-    // the parameters of an instance and not those of a package or of `$unit`.
-    for (prefix, top) in [
-        (
-            "package pkg; parameter N = 3; endpackage\n",
-            "module top; import pkg::*; bus a[N](); leaf u(.p(a)); endmodule",
-        ),
-        (
-            "parameter N = 3;\n",
-            "module top; bus a[N](); leaf u(.p(a)); endmodule",
-        ),
-    ] {
-        let design = resolve(&format!(
+    // the parameters of an instance and of a package and not those of
+    // `$unit`.
+    let program = |prefix: &str, top: &str| {
+        resolve(&format!(
             "{prefix}interface bus; wire x; endinterface\n\
              module leaf(interface p[2]); wire w = p[0].x; endmodule\n{top}"
-        ));
-        clean(&design);
+        ))
+    };
+    clean(&program(
+        "parameter N = 3;\n",
+        "module top; bus a[N](); leaf u(.p(a)); endmodule",
+    ));
+    for top in [
+        "module top; import pkg::*; bus a[N](); leaf u(.p(a)); endmodule",
+        "module top; bus a[pkg::N](); leaf u(.p(a)); endmodule",
+    ] {
+        one_error(
+            &program("package pkg; parameter N = 3; endpackage\n", top),
+            &["`a` is an array of 3 elements; the port `p` of `leaf` is an array of interface ports with 2 elements (a)"],
+        );
     }
+    clean(&program(
+        "package pkg; parameter N = 2; endpackage\n",
+        "module top; import pkg::*; bus a[N](); leaf u(.p(a)); endmodule",
+    ));
 }
 
 #[test]
@@ -22209,15 +22237,36 @@ fn a_declared_interface_instance_uses_its_active_generate_scopes() {
 #[test]
 fn an_unevaluable_generate_control_reports_its_location() {
     let source = "module child; wire z = missing.q; endmodule
-                  package p; parameter ON = 1; endpackage
-                  module top; if (p::ON) child c(); endmodule";
+                  parameter ON = 1;
+                  module top; if (ON) child c(); endmodule";
     let design = resolve(source);
     one_error(&design, &["cannot determine the active generate scopes"]);
     let range = design.diagnostics()[0].range;
     assert_eq!(
         source[range.start.as_usize()..range.end.as_usize()].trim(),
-        "p::ON"
+        "ON"
     );
+}
+
+#[test]
+fn a_parameter_of_a_package_controls_a_generate_construct() {
+    for (on, condition, imported) in [
+        (1, "p::ON", ""),
+        (1, "ON", "import p::*; "),
+        (0, "p::ON", ""),
+        (0, "ON", "import p::ON; "),
+    ] {
+        let design = resolve(&format!(
+            "package p; parameter ON = {on}; endpackage
+             module child; wire z = missing.q; endmodule
+             module top; {imported}if ({condition}) child c(); endmodule"
+        ));
+        if on == 1 {
+            one_error(&design, &["`missing` is not declared", "(missing.q)"]);
+        } else {
+            clean(&design);
+        }
+    }
 }
 
 #[test]

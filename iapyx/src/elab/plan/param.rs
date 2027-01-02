@@ -520,12 +520,15 @@ fn named_type(
     owner: Owner,
 ) -> Option<Value> {
     let path = data_type.child_node(PATH_EXPR)?;
-    // A class-scoped or a package-scoped name is not resolved yet.
     let name = path.child_text(PATH_NAME);
-    let (Some(name), true) = (name, is_one_name(&path)) else {
-        return Some(owner.qualified_name(cx, at));
+    let package = packaged_name(&path);
+    let name = match (name, package) {
+        (Some(name), None) if is_one_name(&path) => super::simple_name(name),
+        // `pkg::name`: the lookup reads the package from the path.
+        (_, Some(name)) => super::simple_name(name),
+        // A class-scoped name is not resolved yet.
+        _ => return Some(owner.qualified_name(cx, at)),
     };
-    let name = super::simple_name(name);
     let ranged = data_type.child_node(DIMENSION).is_some();
     Some(match cx.lookup_at(&name, &path) {
         // A range after the name makes a packed array of the type.
@@ -544,8 +547,19 @@ fn named_type(
             );
             Value::Error
         }
+        None if package.is_some() => owner.qualified_name(cx, at),
         None => owner.unresolved_name(cx, at),
     })
+}
+
+/// The name after `pkg::` in a path that is that name alone, with no select
+/// after it (IEEE 1800-2017 §26.3).
+fn packaged_name(path: &SyntaxNode) -> Option<&str> {
+    let (_, name) = super::qualified(path)?;
+    (path.kind() == PATH_EXPR
+        && path.child_nodes(PATH_NAME).count() == 2
+        && path.child_node(SELECT).is_none())
+    .then_some(name)
 }
 
 /// The type an instance gives a type parameter as the name of a type with a
@@ -555,13 +569,15 @@ fn named_type(
 /// is no range is reported as the dimension it is not. `None` for any other
 /// expression, and for a name that is no type.
 fn ranged_type_name(cx: &mut impl Expressions, path: &SyntaxNode) -> Option<Value> {
-    let selected = path.kind() == PATH_EXPR
-        && path.child_nodes(PATH_NAME).count() == 1
-        && path.child_node(SELECT).is_some();
-    if !selected {
+    if path.kind() != PATH_EXPR || path.child_node(SELECT).is_none() {
         return None;
     }
-    let name = super::simple_name(path.child_text(PATH_NAME)?);
+    let name = match (path.child_nodes(PATH_NAME).count(), super::qualified(path)) {
+        (1, _) => path.child_text(PATH_NAME)?,
+        (2, Some((_, name))) => name,
+        _ => return None,
+    };
+    let name = super::simple_name(name);
     Some(match cx.lookup_at(&name, path)? {
         Value::Type(_) => match packed_array_of_named(cx, path) {
             Ok(Some(ty)) => Value::Type(ty),
@@ -891,6 +907,13 @@ fn evaluate_value(
             _ => {
                 if let Some(array) = ranged_type_name(cx, &inner) {
                     return plain(array);
+                }
+                // `pkg::T` names a type as `T` does (§26.3).
+                if let Some(name) = packaged_name(&inner) {
+                    let name = super::simple_name(name);
+                    if let Some(Value::Type(ty)) = cx.lookup_at(&name, &inner) {
+                        return plain(Value::Type(ty));
+                    }
                 }
                 // The name of another type parameter is the type it names.
                 let found = cx.expression(node, None).value;

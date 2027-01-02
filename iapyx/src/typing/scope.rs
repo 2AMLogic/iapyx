@@ -21,15 +21,35 @@ use crate::typing::data_type::DataType;
 use crate::typing::diagnostics::Diagnostics;
 use crate::typing::value::Value;
 
+/// The `pkg` and the `name` of a path that starts `pkg::name`.
+pub(crate) fn qualified(path: &SyntaxNode) -> Option<(&str, &str)> {
+    let mut parts = path.children_with_tokens().filter(|part| !part.is_trivia());
+    let first = parts
+        .next()
+        .filter(|part| part.kind() == SyntaxKind::PATH_NAME)?;
+    parts
+        .next()
+        .filter(|part| part.kind() == SyntaxKind::COLON2)?;
+    let second = parts
+        .next()
+        .filter(|part| part.kind() == SyntaxKind::PATH_NAME)?;
+    Some((
+        path.text_at(first.text_range()),
+        path.text_at(second.text_range()),
+    ))
+}
+
 /// A dot after a name with no value binding crosses a scope boundary
 /// (§23.7). Keep the complete path, including selects, in the diagnostic.
 pub(crate) fn hierarchical_name_error(
     path: &SyntaxNode,
     is_hierarchical_receiver: impl FnOnce(&str) -> bool,
 ) -> Option<String> {
-    if !path
+    // After `pkg::name` a dot selects a member of what the package declares.
+    let separator = path
         .children_with_tokens()
-        .any(|child| child.kind() == SyntaxKind::DOT)
+        .find(|child| matches!(child.kind(), SyntaxKind::DOT | SyntaxKind::COLON2));
+    if separator.is_none_or(|first| first.kind() != SyntaxKind::DOT)
         || !is_hierarchical_receiver(identifier_key(path.child_text(SyntaxKind::PATH_NAME)?))
     {
         return None;
@@ -304,6 +324,20 @@ pub trait Resolver {
         false
     }
 
+    /// Whether the design declares a package `name`, so that a path of two
+    /// names that starts with it is looked up in the package (§26.3). A flat
+    /// scope knows no package.
+    fn is_package(&self, name: &str) -> bool {
+        self.enclosing().is_some_and(|outer| outer.is_package(name))
+    }
+
+    /// The error of a name qualified with `::` that no lookup found, where
+    /// the scope knows what the qualifier is. `None` for a qualifier it does
+    /// not know.
+    fn qualified_name_error(&self, path: &SyntaxNode) -> Option<String> {
+        self.enclosing()?.qualified_name_error(path)
+    }
+
     /// The function `path` names. A scope where a value shadows a function's
     /// name, as a constant function's own name does inside its body,
     /// answers with the function rather than the value.
@@ -490,6 +524,10 @@ impl Resolver for FunctionBindings<'_> {
 
     fn is_const_variable(&self, name: &str) -> bool {
         self.names.is_const_variable(name)
+    }
+
+    fn qualified_name_error(&self, path: &SyntaxNode) -> Option<String> {
+        self.module.qualified_name_error(path)
     }
 
     fn delay_corner(&self) -> DelayCorner {

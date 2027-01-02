@@ -2342,15 +2342,17 @@ impl Elaborator<'_> {
     }
 
     /// Whether a name nothing in the hierarchy declares may come from what
-    /// is around the module it is written in: an import (IEEE 1800 §23.7) or
-    /// an item of the compilation unit, neither of which is elaborated.
+    /// is around the use: an import in a block or in a subroutine (IEEE 1800
+    /// §23.7) or an item of the compilation unit, neither of which is
+    /// elaborated. The plan reads the other imports.
     fn is_open(&self, scope: ScopeId, segment: &Segment) -> bool {
         let instance = self.design().scope(scope).instance;
         let imports = self.module_of(instance).is_some_and(|module| {
             module
                 .syntax()
                 .descendants()
-                .any(|node| node.kind() == IMPORT_DECL)
+                .filter(|node| !matches!(node.kind(), MODULE_ITEM | MODULE_HEADER))
+                .any(|node| node.child_node(IMPORT_DECL).is_some())
         });
         let key = identifier_key(&segment.name);
         imports
@@ -2360,9 +2362,8 @@ impl Elaborator<'_> {
                 .child_nodes(MODULE_ITEM)
                 .any(|item| {
                     item.descendants().any(|node| {
-                        node.kind() == IMPORT_DECL
-                            || node.kind() == NAME
-                                && node.first_token_text().map(identifier_key) == Some(key)
+                        node.kind() == NAME
+                            && node.first_token_text().map(identifier_key) == Some(key)
                     })
                 })
     }
@@ -2823,6 +2824,7 @@ fn is_unread_item(item: &Item) -> bool {
             | Item::GenerateConstruct(_)
             | Item::Specify(_)
             | Item::Timeunit(_)
+            | Item::Import(_)
             | Item::ExternHeader(_)
             | Item::Module(_)
             | Item::Interface(_)

@@ -6,8 +6,10 @@ pub mod value;
 
 mod blocks;
 mod hierarchy;
+mod packages;
 mod timing;
 
+pub(super) use crate::typing::scope::qualified;
 pub(super) use blocks::block_names;
 pub(super) use hierarchy::const_fn::{
     argument_types, data_type, declared_parameter_type, elaborated_type, expression_annotated,
@@ -110,6 +112,9 @@ pub enum DefinitionKind {
     Program,
     /// A user-defined primitive (IEEE 1364-2005 clause 8).
     Primitive,
+    /// A package (IEEE 1800-2017 clause 26). It is instantiated nowhere:
+    /// the plan holds one scope for each, outside the instance tree.
+    Package,
 }
 
 /// A module, interface, program or primitive the design declares.
@@ -141,6 +146,8 @@ pub struct Definition {
     pub(super) port_diagnostics: Vec<Diagnostic>,
     /// The items of the body, in order.
     pub items: Vec<Item>,
+    /// What the header and the body import from packages.
+    imports: Vec<ast::ImportItem>,
     pub(crate) node: iapyx_syntax::SyntaxNode,
     /// Local definitions belong to the declaring body, outside the
     /// compilation-unit definitions namespace (§3.13, §23.4, §24.3, §25.3).
@@ -178,6 +185,8 @@ pub enum ScopeKind {
     Top,
     /// An instance of a definition, one element of an instance array included.
     Instance { definition: usize },
+    /// A package, which stands outside the instance tree.
+    Package { definition: usize },
     /// A gate, switch or pull instance (IEEE 1364-2005 §7).
     Gate { kind: String },
     /// A generate block: named, or `genblk<n>` when it is not. A block of a
@@ -480,6 +489,7 @@ pub struct Plan {
     /// The time precisions the sources declare.
     pub time_precisions: Vec<Scale>,
     default_nettypes: Vec<super::NetTypeHistory>,
+    packages: packages::Packages,
 }
 
 /// Parses nothing and elaborates everything: the definitions of `files`, and
@@ -531,6 +541,7 @@ impl Plan {
             diagnostics: Vec::new(),
             time_precisions: Vec::new(),
             default_nettypes: Vec::new(),
+            packages: packages::Packages::default(),
         };
         let timing: Vec<_> = design
             .files
@@ -581,9 +592,12 @@ impl Plan {
                                 ));
                                 return None;
                             }
-                            ast::Description::Package(_)
-                            | ast::Description::Class(_)
-                            | ast::Description::Checker(_) => return None,
+                            ast::Description::Package(package) => {
+                                (DefinitionKind::Package, package.syntax())
+                            }
+                            ast::Description::Class(_) | ast::Description::Checker(_) => {
+                                return None
+                            }
                         };
                         Some((
                             file,
@@ -606,8 +620,10 @@ impl Plan {
         // through the same header, parameter and item readers.
         while let Some((file, name, kind, node, enclosing)) = entries.pop_front() {
             let id = design.definitions.len();
+            // Packages have a name space of their own (§3.13).
             let namespace = match enclosing {
                 Some(owner) => &mut design.definitions[owner].nested,
+                None if kind == DefinitionKind::Package => &mut design.packages.names,
                 None => &mut design.globals,
             };
             if let Some(&first) = namespace.get(&name) {
@@ -639,6 +655,7 @@ impl Plan {
                 header_ports: Default::default(),
                 port_diagnostics: Vec::new(),
                 items: Vec::new(),
+                imports: Vec::new(),
                 node: node.clone(),
                 enclosing,
                 nested: HashMap::new(),
@@ -666,6 +683,12 @@ impl Plan {
                     DefinitionKind::Interface => ast::InterfaceDecl::from_syntax(node.clone())
                         .items()
                         .collect(),
+                    DefinitionKind::Package => {
+                        design.packages.order.push(id);
+                        ast::PackageDecl::from_syntax(node.clone())
+                            .items()
+                            .collect()
+                    }
                     _ => ast::ModuleDecl::from_syntax(node.clone()).items().collect(),
                 };
                 let header = match kind {
@@ -673,6 +696,9 @@ impl Plan {
                     _ => ast::ModuleDecl::from_syntax(node).header(),
                 };
                 if let Some(header) = header {
+                    definition
+                        .imports
+                        .extend(header.imports().flat_map(|import| import.items()));
                     if let Some(params) = header.params() {
                         definition.has_parameter_ports = true;
                         for declared in param::collect(&params, true) {
@@ -726,8 +752,10 @@ impl Plan {
                         ast::GenerateKind::Item(Item::Param(decl)) => {
                             for mut declared in param::collect(&decl, false) {
                                 // With a parameter port list, a parameter of the body is a
-                                // localparam (IEEE 1800 §6.20.4).
-                                declared.local |= definition.has_parameter_ports;
+                                // localparam, and so is every parameter of a package
+                                // (IEEE 1800 §6.20.4).
+                                declared.local |= definition.has_parameter_ports
+                                    || kind == DefinitionKind::Package;
                                 push_param(
                                     &mut design.diagnostics,
                                     &mut definition,
@@ -735,6 +763,9 @@ impl Plan {
                                     file,
                                 );
                             }
+                        }
+                        ast::GenerateKind::Item(Item::Import(import)) => {
+                            definition.imports.extend(import.items());
                         }
                         // A typedef names its type in each instance, as a
                         // localparam type does (IEEE 1800-2017 §6.18).
@@ -824,6 +855,7 @@ impl Plan {
             }
             design.definitions.push(definition);
         }
+        design.collect_unit_imports();
         design
     }
 
@@ -1006,6 +1038,7 @@ fn kind_name(kind: DefinitionKind) -> &'static str {
         DefinitionKind::Interface => "interface",
         DefinitionKind::Program => "program",
         DefinitionKind::Primitive => "primitive",
+        DefinitionKind::Package => "package",
     }
 }
 
