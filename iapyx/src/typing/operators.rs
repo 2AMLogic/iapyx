@@ -1345,6 +1345,38 @@ impl Evaluator<'_> {
 
     // ---- concatenation and replication (§5.1.9, §5.1.10; §11.4.12) ----
 
+    /// An unpacked array target changes how the braces are read (§10.10).
+    /// A select after the braces leaves them self-determined.
+    pub(super) fn braces(
+        &mut self,
+        node: &SyntaxNode,
+        ctx: Context,
+        want: bool,
+        array: Option<ArrayTarget<'_>>,
+    ) -> Evaluated {
+        let target = array.filter(|_| Self::array_braces(node));
+        if let Some(ArrayTarget::Known { ty, origin }) = target {
+            return self.unpacked_concatenation(node, ty, origin, want);
+        }
+        if node.kind() == SyntaxKind::REPLICATION {
+            return self.replication(node, ctx, want);
+        }
+        let operands = operands_of(node);
+        if matches!(target, Some(ArrayTarget::Failed)) {
+            // A failed formal type cannot require vector sizing or an array
+            // length. Check the items independently.
+            for item in &operands {
+                self.value_of_element(item, SELF, false);
+            }
+            return Self::poison();
+        }
+        if operands.is_empty() && matches!(target, Some(ArrayTarget::Pending)) {
+            // The deferred assignment check decides these braces.
+            return Self::poison();
+        }
+        self.concat(node, &operands, ctx, want)
+    }
+
     /// `{i, ..., j}`: every operand is self-determined and sized; the width
     /// is their sum and the result unsigned (Table 5-22). An operand of the
     /// string type makes the whole a string (IEEE 1800-2017 §6.16): each
@@ -1355,11 +1387,13 @@ impl Evaluator<'_> {
     /// is an error when none does (§11.4.12.1). The one select after it
     /// (IEEE 1800-2017 Annex A.8.1) reads an unsigned vector (§11.4.12)
     /// or one byte of a string (§6.16).
-    pub(crate) fn concat(&mut self, concat: &SyntaxNode, ctx: Context, want: bool) -> Evaluated {
-        let node = concat;
-        let operands = operands_of(node);
-        // Array concatenations are handled by `eval_in` before reaching
-        // the vector and string rules here (§10.10.2, §11.4.12).
+    fn concat(
+        &mut self,
+        node: &SyntaxNode,
+        operands: &[SyntaxElement],
+        ctx: Context,
+        want: bool,
+    ) -> Evaluated {
         if operands.is_empty() {
             return self.error(node.text_range(), EMPTY_BRACES);
         }
@@ -1628,13 +1662,7 @@ impl Evaluator<'_> {
     /// the string type gives its characters `i` times over, as one string
     /// (IEEE 1800-2017 §6.16). A select reads the result as it reads a
     /// concatenation.
-    pub(crate) fn replication(
-        &mut self,
-        replication: &ast::Replication,
-        ctx: Context,
-        want: bool,
-    ) -> Evaluated {
-        let node = replication.syntax();
+    fn replication(&mut self, node: &SyntaxNode, ctx: Context, want: bool) -> Evaluated {
         let operands = operands_of(node);
         let [count, inner] = operands.as_slice() else {
             return self.error(
@@ -1665,7 +1693,7 @@ impl Evaluator<'_> {
         let inner = if literals && constant_count.is_none() {
             self.joined(&inner, Vec::new(), &literal_list, at, want)
         } else {
-            self.concat(&inner, at, want)
+            self.concat(&inner, &literal_list, at, want)
         };
         if inner.ty == DataType::Error {
             return Self::poison();

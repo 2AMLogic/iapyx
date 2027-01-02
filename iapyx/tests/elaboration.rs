@@ -50065,6 +50065,21 @@ fn a_continuous_assignment_of_a_long_binary_chain_elaborates_on_a_small_stack() 
     assert!(elaborated.is_ok(), "the chain did not elaborate");
 }
 
+/// The evaluator must reach its depth limit without overflowing the stack.
+/// The net's per-operand check then finds the empty braces (§10.10).
+#[test]
+fn a_long_binary_chain_reports_empty_braces_on_a_small_stack() {
+    on_small_stack(|| {
+        let head = "module top(input d, output q); assign q = ";
+        let text = format!("{head}{{}}{}; endmodule", "^d".repeat(256));
+        let found = systemverilog(&text);
+        assert_eq!(
+            found.render(),
+            format!("top.sv:1:{}: error: {EMPTY_BRACES}\n", head.len() + 1)
+        );
+    });
+}
+
 /// A chain keeps the grouping it is written with, and what elaboration does
 /// not read in it is reported in the order it is written.
 #[test]

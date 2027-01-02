@@ -1682,7 +1682,7 @@ impl Evaluator<'_> {
 
     /// The type the context of a tagged union expression gave it, the last
     /// one where it was given more than one.
-    pub(super) fn tagged_type(&self, node: &SyntaxNode) -> Option<DataType> {
+    fn tagged_type(&self, node: &SyntaxNode) -> Option<DataType> {
         self.tagged_targets
             .borrow()
             .iter()
@@ -1729,6 +1729,21 @@ impl Evaluator<'_> {
         };
         self.give_tagged_type(&needs, &ty);
         ty != DataType::Error
+    }
+
+    /// A tagged union expression needs the type its context gives it
+    /// (IEEE 1800-2017 §11.9).
+    pub(super) fn tagged_in_expression(
+        &mut self,
+        tagged: &ast::TaggedExpr,
+        ctx: Context,
+        want: bool,
+    ) -> Evaluated {
+        let Some(target) = self.tagged_type(tagged.syntax()) else {
+            return self.error(tagged.syntax().text_range(), UNTYPED_TAGGED);
+        };
+        let evaluated = self.tagged_value(tagged, Some(&target), want, PatternOrigin::Expression);
+        self.leaf(evaluated.ty, evaluated.value, ctx)
     }
 
     /// A tagged union expression, `tagged Member value`, in the tagged union
@@ -3363,7 +3378,7 @@ impl Evaluator<'_> {
 /// type is known from. The words hold where a reader passes no target too,
 /// as elaboration reads the initializer of an integral parameter in its
 /// width alone: a target of another type names no union either.
-pub(super) const UNTYPED_TAGGED: &str = "`tagged` makes a value of a tagged union, and nothing \
+const UNTYPED_TAGGED: &str = "`tagged` makes a value of a tagged union, and nothing \
      around it gives the type of the union: write it in a cast";
 
 /// An assignment pattern that nothing gives a type: it has no

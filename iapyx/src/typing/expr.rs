@@ -8,7 +8,7 @@ use iapyx_value::width::expression_sign;
 use iapyx_value::{Bit, Sign, Vec4};
 
 use crate::design::TimeUnit;
-use crate::typing::constructs::{MISPLACED_NEW, UNTYPED_TAGGED};
+use crate::typing::constructs::MISPLACED_NEW;
 use crate::typing::data_type::{
     ArrayDimension, ArrayType, DataType, ElementType, PackedArrayType, Range, StructType,
     VectorType,
@@ -17,14 +17,14 @@ use crate::typing::declaration::TYPE_AS_VALUE;
 use crate::typing::diagnostics::Diagnostics;
 use crate::typing::evaluator::{
     checked_width, ArrayTarget, Context, Evaluated, Evaluator, LookupSite, OperandState,
-    PatternOrigin, SharedRead, Unwrapped, ValueProbe, SELF,
+    SharedRead, Unwrapped, ValueProbe, SELF,
 };
 use crate::typing::literal;
 use crate::typing::methods::{
     bare_pop_name, dotted_method_name, getc_index, string_byte, EnumMethod, Method, MethodCall,
     GETC_INDEX_WIDTH,
 };
-use crate::typing::operators::{is_unbounded_endpoint, operands_of};
+use crate::typing::operators::is_unbounded_endpoint;
 use crate::typing::scope::{identifier_key, Binding, ConstantName};
 use crate::typing::value::Value;
 
@@ -792,6 +792,8 @@ impl Evaluator<'_> {
         value
     }
 
+    // Every level of an operator chain keeps this frame until its operands
+    // return. Keep temporaries specific to one expression kind in its helper.
     fn eval_node(
         &mut self,
         node: &SyntaxNode,
@@ -799,63 +801,19 @@ impl Evaluator<'_> {
         want: bool,
         array: Option<ArrayTarget<'_>>,
     ) -> Evaluated {
-        if let Some(target) = array.filter(|_| Self::array_braces(node)) {
-            match target {
-                ArrayTarget::Known { ty, origin } => {
-                    return self.unpacked_concatenation(node, ty, origin, want);
-                }
-                ArrayTarget::Failed if node.kind() == SyntaxKind::CONCAT => {
-                    // Check the items independently. A failed formal type
-                    // cannot require vector sizing or an array length.
-                    for item in operands_of(node) {
-                        self.value_of_element(&item, SELF, false);
-                    }
-                    return Self::poison();
-                }
-                ArrayTarget::Pending
-                    if node.kind() == SyntaxKind::CONCAT && operands_of(node).is_empty() =>
-                {
-                    // The deferred assignment check decides these braces.
-                    return Self::poison();
-                }
-                _ => {}
-            }
-        }
         let kind = ast::expr_kind(node.clone());
         match &kind {
             Some(ExprKind::Number(number)) => self.number(number, ctx, want),
-            // `$unit::P` (§3.12.1) and a resolved hierarchical path such
-            // as `$root.top.a` start with a system identifier but name data.
-            Some(ExprKind::Path(path))
-                if path.is_system()
-                    && path.name() != Some("$unit")
-                    && !self
-                        .hierarchical
-                        .iter()
-                        .any(|(node, _)| node == path.syntax()) =>
-            {
-                self.system_function(path, None, want)
-            }
             Some(ExprKind::Path(path)) => self.path(path, ctx, want),
             Some(ExprKind::Unary(unary)) => self.unary(unary, ctx, want),
             Some(ExprKind::Binary(binary)) => self.binary(binary, ctx, want),
             Some(ExprKind::Conditional(conditional)) => {
                 self.conditional(conditional, ctx, want, array)
             }
-            Some(ExprKind::Concat(concat)) => self.concat(concat.syntax(), ctx, want),
-            Some(ExprKind::Replication(replication)) => self.replication(replication, ctx, want),
-            Some(ExprKind::Call(call)) => match call
-                .callee()
-                .and_then(|callee| self.resolved_type(callee.syntax(), want))
-            {
-                Some(ty) => {
-                    if !want {
-                        self.check_resolved_inputs(call);
-                    }
-                    self.leaf(ty, None, ctx)
-                }
-                None => self.call(call, want),
-            },
+            Some(braces @ (ExprKind::Concat(_) | ExprKind::Replication(_))) => {
+                self.braces(braces.syntax(), ctx, want, array)
+            }
+            Some(ExprKind::Call(call)) => self.call_in_expression(call, ctx, want),
             Some(ExprKind::Member(member)) => self.member_of_value(member, ctx, want, false),
             Some(ExprKind::Select(select)) => self.select_of_value(select, ctx, want),
             Some(ExprKind::Paren(paren)) => match paren.inner() {
@@ -867,26 +825,9 @@ impl Evaluator<'_> {
             }
             Some(ExprKind::Cast(cast)) => self.cast(cast, want),
             Some(ExprKind::TypedPattern(typed)) => self.typed_pattern(typed, want),
-            // The type of a tagged union expression shall be known from its
-            // context (IEEE 1800-2017 §11.9). One that reaches here with
-            // none stands where nothing gives it: the design breaks the
-            // rule, which is an error and no gap of this crate.
-            Some(ExprKind::Tagged(tagged)) => match self.tagged_type(tagged.syntax()) {
-                Some(target) => {
-                    let evaluated =
-                        self.tagged_value(tagged, Some(&target), want, PatternOrigin::Expression);
-                    self.leaf(evaluated.ty, evaluated.value, ctx)
-                }
-                None => self.error(tagged.syntax().text_range(), UNTYPED_TAGGED),
-            },
+            Some(ExprKind::Tagged(tagged)) => self.tagged_in_expression(tagged, ctx, want),
             Some(ExprKind::Pattern(pattern)) => self.pattern_in_expression(pattern, ctx, want),
-            Some(ExprKind::Type(reference)) if self.in_type_reference => Evaluated {
-                is_type: true,
-                ..Evaluated::new(self.type_reference(reference.syntax()), None)
-            },
-            Some(ExprKind::Type(reference)) => {
-                self.error(reference.syntax().text_range(), TYPE_AS_VALUE)
-            }
+            Some(ExprKind::Type(reference)) => self.type_in_expression(reference.syntax()),
             Some(ExprKind::Inside(inside)) => self.inside(inside, want),
             Some(ExprKind::Streaming(streaming)) => self.streaming(streaming, want),
             Some(ExprKind::Macro(macro_item)) => self.unsupported(
@@ -914,6 +855,16 @@ impl Evaluator<'_> {
                 },
             ),
             None => self.unsupported(node.text_range(), "this expression"),
+        }
+    }
+
+    fn type_in_expression(&mut self, node: &SyntaxNode) -> Evaluated {
+        if !self.in_type_reference {
+            return self.error(node.text_range(), TYPE_AS_VALUE);
+        }
+        Evaluated {
+            is_type: true,
+            ..Evaluated::new(self.type_reference(node), None)
         }
     }
 
@@ -1334,6 +1285,19 @@ impl Evaluator<'_> {
         )
     }
 
+    fn call_in_expression(&mut self, call: &ast::Call, ctx: Context, want: bool) -> Evaluated {
+        let Some(ty) = call
+            .callee()
+            .and_then(|callee| self.resolved_type(callee.syntax(), want))
+        else {
+            return self.call(call, want);
+        };
+        if !want {
+            self.check_resolved_inputs(call);
+        }
+        self.leaf(ty, None, ctx)
+    }
+
     /// Elaboration resolved the callee in its instance. Check each
     /// supplied input in the caller's scope, as for a local function
     /// (IEEE 1800 §13.5.1). Binding handles the other directions.
@@ -1370,6 +1334,17 @@ impl Evaluator<'_> {
     /// A path: a name with its scope, its member selects and its bit, part
     /// and index selects.
     fn path(&mut self, path: &ast::PathExpr, ctx: Context, want: bool) -> Evaluated {
+        // `$unit::P` (§3.12.1) and a resolved hierarchical path such
+        // as `$root.top.a` start with a system identifier but name data.
+        if path.is_system()
+            && path.name() != Some("$unit")
+            && !self
+                .hierarchical
+                .iter()
+                .any(|(node, _)| node == path.syntax())
+        {
+            return self.system_function(path, None, want);
+        }
         self.read_path(path, ctx, want, None)
     }
 
