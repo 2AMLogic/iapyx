@@ -38056,6 +38056,20 @@ fn a_pattern_target_in_error_is_reported_at_the_member_the_pattern_or_the_value(
         let found = systemverilog(&untaken);
         assert!(found.diagnostics.is_empty(), "{write}: {}", found.render());
     }
+    // An index of a target is typed as a value of its own and again with
+    // the pattern, and what is wrong in it is one error.
+    for (write, at) in [
+        ("'{c[a + c3], b} = c;", "a + c3"),
+        ("'{c[a + c3], b} = u.c;", "a + c3"),
+        ("'{c[u.z + c3], b} = c;", "u.z + c3"),
+    ] {
+        let (found, location, _) = pattern_error(&format!("initial {write}"));
+        assert!(
+            found.contains("`+` needs integral or real operands"),
+            "{write}: {found}"
+        );
+        assert_eq!(location, at, "{write}: {found}");
+    }
     // The body of a function a process calls is read as the process is.
     for (write, at, message) in [
         ("a_t'{p, q} = c;", "q", "`q` has 8 bits"),
