@@ -651,6 +651,9 @@ pub(crate) struct Builder {
     /// For a use that needs the source-order rule of §6.10, the scope
     /// that would own the implicit net, or why the use cannot bind.
     pub(super) implicit_net_uses: BTreeMap<resolve::Use, Result<ScopeId, resolve::Miss>>,
+    /// The target instances where `default_nettype none` forbids this
+    /// connection from declaring an implicit net (§22.8, §23.11).
+    pub(super) forbidden_bound_nets: BTreeMap<resolve::Use, BTreeSet<InstanceId>>,
     /// The `bind` directives of the files (IEEE 1800 §23.11), in order.
     pub(super) binds: Vec<PendingBind>,
     /// Per-instance declarations for each bound name, keyed by the symbol
@@ -827,6 +830,7 @@ impl Builder {
             refused_outside: BTreeSet::new(),
             extern_methods: BTreeSet::new(),
             implicit_net_uses: BTreeMap::new(),
+            forbidden_bound_nets: BTreeMap::new(),
             binds: Vec::new(),
             bound: BTreeMap::new(),
             in_bind: InBind::None,

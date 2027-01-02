@@ -2139,14 +2139,17 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - where a module or interface name is found by that search as an instance as well, binding occurs only to that instance, and an unindexed instance array names the whole array.
 - The first form with a list, `bind scope : instance, ... instantiation ;`, binds only into the instances it lists, each of which shall be an instance of the target scope.
 - A bind target instance shall be an instance of a module or an interface.
-- The ports and the parameters of the instantiation are read from the viewpoint of the target: a name binds to what the target scope declares or imports and never to a declaration of the scope the directive is written in;
-- a hierarchical name is read from the target, in each instance of it, and for a directive that names target instances in those instances alone;
-- the order of declarations does not apply;
-- a wildcard import of the target is visible without the directive making it locally visible;
-- and the declarations of `$unit` are not seen, which is said at the name.
+- The actual ports and parameters refer to declarations and imports of the target scope. A declaration in the scope where the directive is written does not supply an actual.
+- A hierarchical name is read from each target instance. A directive that lists instances reads the name only in those instances.
+- Every declaration in the target body precedes the bound instantiation, wherever the directive is written.
+- A wildcard import of the target is visible without the directive making it locally visible.
+- The directive cannot see declarations of `$unit`. A reference to one is reported at the name.
 - A name of the connections that nothing declares in the target is an implicit net there (§6.10), since the instance is as if present at the very end of the target scope: `bind cpu sub s(q);` declares `cpu.q`, whatever the scope of the directive calls `q`. The same uses declare a net as in any connection, and a name that `$unit` declares is reported and declares none.
 - The net is in each instance the directive binds into and in no other, where a hierarchical name that looks for it is refused. Its type is the default in effect where the directive writes the name (§22.8), and `default_nettype none` there forbids it.
 - A name the target itself writes does not refer to that net: it is used before its declaration (§6.5), wherever the directive is written. A bound instance of the name of such a net clashes with it.
+- The target search precedes these nets. A net introduced by a connection cannot hide an upward instance from a directive in the target. A directive with no target instances reads no actuals.
+- Connections declare nets in source order in each target instance. A later net leaves an earlier connection under `default_nettype none` unresolved, and an earlier `.x` or `.*` that needs the net is a use before declaration (§6.5).
+- A select in a connection is classified in each target instance. In `d.data[i].f`, the index can declare a net where `data` is a value, even in a bound child, and must be constant where `data` is an instance array (§23.6).
 - A package is none of them: the package name space is apart from that of the compilation-unit scope (§3.13), so the directive names a package before `::` and reads a value, a type or a port connection through it (§26.3).
 - What the directive gives the parameters of the instance it binds is read before the names of the design are, so a hierarchical name reads a variable of that instance with the type the directive gives its type parameter wherever the name is written, before the directive as after it (§23.6).
 - The connections are checked as those of any instantiation (§23.3.2, §23.10), and a checker is bound as a checker is instantiated (§17.3), its instance not in the static instance tree.
@@ -2166,7 +2169,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - An indexed bind target, including an index on an enclosing path segment, reports the unsupported selection and places no child for that target.
 - Names in its selectors are resolved at the directive.
 - A user-defined type that overrides a type parameter is read in the target only, not also in the scope of the directive.
-- Verilator 5.054 accepts an undeclared name in the connections of a directive, and refuses it under `default_nettype none`, as the resolver does. It reads `c.q` where the target has one instance and refuses it where the target has two, and it accepts a read of `q` in the target itself. `bind_disagreements_with_verilator_follow_the_standard` in `tests/name_resolution_differential.rs` holds it to those verdicts.
+- Verilator 5.054 accepts an undeclared name in the connections of a directive, and refuses it under `default_nettype none`, as the resolver does. It reads `c.q` where the target has one instance and refuses it where the target has two. It accepts a read of `q` in the target itself and a shorthand connection before the net. It refuses an undeclared index of a value in a bound child. `bind_disagreements_with_verilator_follow_the_standard` in `tests/name_resolution_differential.rs` holds it to those verdicts.
 
 **Read by**
 
@@ -2179,6 +2182,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `declare_bound_instances`
 - `declare_bound_nets`
 - `bound_net`
+- `bound_actual`
 - `read_name`
 - `check_nested_binds`
 - `check_bind_parameters`
@@ -2219,6 +2223,13 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `tests/name_resolution.rs::repeated_bind_targets_place_each_child_once`
 - `tests/name_resolution.rs::an_indexed_bind_target_reports_the_select_without_placing_a_child`
 - `tests/name_resolution.rs::a_bound_checker_name_is_visible_only_in_its_targets`
+- `tests/name_resolution.rs::a_bind_target_is_not_hidden_by_a_bound_net`
+- `tests/name_resolution.rs::a_bind_instance_index_declares_no_net_in_either_order`
+- `tests/name_resolution.rs::a_bind_value_index_in_a_bound_child_declares_a_net`
+- `tests/name_resolution.rs::a_bind_index_can_select_a_value_in_only_one_target`
+- `tests/name_resolution.rs::a_bind_connection_forbidden_by_default_nettype_stays_unresolved`
+- `tests/name_resolution.rs::a_bind_shorthand_cannot_read_a_later_net`
+- `tests/name_resolution.rs::a_bind_to_a_scope_with_no_instances_reads_no_actuals`
 - `tests/name_resolution.rs::the_connections_of_a_bind_declare_implicit_nets_in_its_target`
 - `tests/name_resolution.rs::an_implicit_net_of_a_bind_is_in_the_instances_it_binds_into`
 - `tests/name_resolution.rs::an_implicit_net_of_a_bind_leaves_the_connections_of_another_instance_undeclared`
@@ -4328,6 +4339,8 @@ Verilator agrees with the resolver on these probes:
 | `bind cpu sub s(q), t(.x(~q))` where `cpu` declares no `q` | The instance is as at the very end of the target scope, so `q` is an implicit net (§23.11, §6.10). | Accept |
 | `bind cpu sub s(q)` where `cpu` declares no `q` and has one instance, `c`, and `top` reads `c.q`, and where `top` holds the directive and reads `q` | The net is declared in the target and not in the scope of the directive (§23.11, §6.10). | Accept; reject, `Can't find definition of variable: 'q'` |
 | The first of these under `default_nettype none` | No implicit net is declared (§22.8). | Reject, `Signal definition not found, and implicit disabled with` |
+| `bind cpu sub a1(q), b1(q);` with `default_nettype none` at `a1` and `wire` at `b1` | The second connection declares a net after the first was forbidden (§22.8). | Reject at `a1`, `implicit disabled with` |
+| `bind cpu sub s(q);` where only a disabled generate branch instantiates `cpu` | No instance reads the connection (§23.11). | Accept |
 | `bind cpu nosuch s(a)` | The instantiation names an element. | Reject, `Cannot find file containing module: 'nosuch'` |
 | An instance name that clashes with a variable of the target, and one two directives introduce | An instance name shall not clash with another name in the module name space of the target (§23.11). | Reject, `Instance has the same name as variable: 's'` and `Duplicate declaration of instance: 's'` |
 | `bind cpu1 fpu_props fpu_rules_1(a, b, c)` written in `top`, which instantiates `cpu` as `cpu1` and `cpu2` | The second form names the instance its name resolves to, and binds into that one (§23.11). | Accept |
@@ -4341,6 +4354,8 @@ standard:
 | `bind cpu sub s(q)` where `$unit` declares the variable `q`, and `bind cpu sub #(.U(t_t)) s()` where it declares the typedef `t_t` | "Declarations present or imported into $unit are not visible in the bind statement" (§23.11). | Accept |
 | `bind cpu sub s(q)` where `cpu` declares no `q` and has two instances, and `top` reads `c.q` | The net is declared in the target (§23.11, §6.10), where a hierarchical name reaches it. | Reject, `Can't find definition of 'q' in dotted variable/method: 'c.q'` |
 | `bind cpu sub s(q)` where `cpu` writes `assign y = q;` and declares no `q` | The net is at the very end of the target, so `q` is used before its declaration (§6.5). | Accept |
+| `bind cpu sub s(.x), t(x);` and the same with `s(.*)` | A shorthand connection declares no net and uses `x` before its declaration (§6.5, §6.10). | Accept |
+| `bind cpu dst d(); bind cpu sub s(d.data[i].f);` where `data` is a packed array of structures | The index selects a value, so the connection declares the net `i` (§6.10). | Reject, `Can't find definition of variable: 'i'` |
 | `bind prog sub s(a)` and `bind pk sub s(a)` for a program and a package | "A bind target scope shall be a module or an interface" (§23.11). | Accept |
 | `bind nosuch sub s(a)` and `bind v sub s(1)` for a variable `v` | An unknown target is reported at its name. The compilation-unit variable is visible there but cannot be a target instance (§23.8, §23.11). | Accept |
 | `bind bus sub s(a)` binding a module into an interface `bus` | The instantiation shall be an interface or a checker instantiation (Syntax 23-9). | Accept |

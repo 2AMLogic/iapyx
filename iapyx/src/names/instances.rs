@@ -6,7 +6,6 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use iapyx_syntax::SyntaxKind::{DECL_ITEM, INSTANTIATION, PATH_EXPR};
 
 use super::build::{BindForm, Builder};
-use super::resolve::ImplicitNetRules;
 use super::{
     path, ElementId, ElementKind, Instance, InstanceId, ScopeId, ScopeKind, SymbolId, SymbolKind,
     TextRange, ROOT,
@@ -89,7 +88,7 @@ impl Builder {
     /// The static instance tree under `$root`: every module, interface and
     /// program nothing else instantiates is a top-level instance, and each
     /// instance contains an instance per instantiation its element writes.
-    pub(super) fn build_instances(&mut self, nets: &ImplicitNetRules) {
+    pub(super) fn build_instances(&mut self) {
         // An element a `bind` directive instantiates is instantiated too
         // (§23.11), though its instances are placed once the tree stands.
         let instantiated: BTreeSet<ElementId> = self
@@ -149,7 +148,7 @@ impl Builder {
         }
         // The instances the `bind` directives declare go into the instances
         // their targets name, which exist from here on (§23.11).
-        self.place_bound_instances(&bodies, nets);
+        self.place_bound_instances(&bodies);
         self.order_instances();
         self.read_bound_instances();
     }

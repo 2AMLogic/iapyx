@@ -38,9 +38,9 @@ use iapyx_syntax::Language;
 use iapyx_syntax::SyntaxKind::*;
 
 use super::build::{
-    self, ArrayShape, BindForm, BindScope, BindTarget, BoundInstances, Builder, ClassArgument,
-    ClassBindings, Declared, HeldArgument, HeldAssignments, InBind, OutsideClass, PendingTarget,
-    PendingType, Placed, TypeActual, TypeName, TypeRef,
+    self, ArrayShape, BindForm, BindScope, BindTarget, Builder, ClassArgument, ClassBindings,
+    Declared, HeldArgument, HeldAssignments, InBind, OutsideClass, PendingTarget, PendingType,
+    Placed, TypeActual, TypeName, TypeRef,
 };
 use super::instances::{ActiveBody, Declaration};
 use super::path::{Link, Path, Segment};
@@ -54,7 +54,6 @@ use super::{
     SymbolId, Target, TextRange, ROOT,
 };
 use crate::connections::{match_connections, Matches, Reached, Wildcard};
-use crate::design::NetType;
 use crate::directives::NetTypeHistory;
 use crate::elab::plan::IndexRead;
 use crate::lvalue::destination_paths;
@@ -2172,6 +2171,15 @@ fn connected(connection: &ast::PortConnection) -> impl Iterator<Item = SyntaxNod
         .filter(|child| !matches!(child.kind(), NAME | ATTRIBUTE | ARG_LIST))
 }
 
+/// The expressions of all the connections, in declaration order.
+fn connection_values(instantiation: &SyntaxNode) -> impl Iterator<Item = SyntaxNode> + '_ {
+    instantiation
+        .child_nodes(INSTANCE)
+        .filter_map(|instance| ast::Instance::from_syntax(instance).connections())
+        .flat_map(|connections| connections.connections())
+        .flat_map(|connection| connected(&connection))
+}
+
 /// The name `path` writes when it can be that of an implicit net: one
 /// identifier, neither a system name nor a keyword, with no select.
 fn simple_name(path: &SyntaxNode) -> Option<String> {
@@ -2184,7 +2192,7 @@ fn simple_name(path: &SyntaxNode) -> Option<String> {
 
 /// What the files say of implicit nets (IEEE 1800 §6.10) before any is
 /// declared.
-pub(super) struct ImplicitNetRules {
+struct ImplicitNetRules {
     /// The `default_nettype` history of each file.
     defaults: Vec<NetTypeHistory>,
     /// The scope each construct is the scope of.
@@ -2786,7 +2794,10 @@ impl Builder {
         // The tree of the design stands before the instances the `bind`
         // directives declare are placed in it: a directive may name, as
         // the instance it binds into, any instance of the design (§23.11).
-        self.build_instances(&nets);
+        self.build_instances();
+        // A connection can name a child placed by another directive, but
+        // its end-of-scope net must never influence either target search.
+        self.declare_bound_nets(&nets);
         // A function can read its module's parameter before the ordinary name
         // walk reaches the instance supplying it. Resolve the overrides first.
         for (scope, file, element, inst) in parameterized {
@@ -3564,6 +3575,34 @@ impl Builder {
             .is_some_and(|name| name.declarations.values().any(|&id| id == symbol))
     }
 
+    /// The target's own declarations precede all the actuals. Among the
+    /// connections the source order of implicit nets still applies (§6.5,
+    /// §6.10), and a later declaration cannot repair a connection forbidden
+    /// at this site (§22.8).
+    fn bound_actual(
+        &self,
+        scope: ScopeId,
+        name: &str,
+        at: Use,
+        site: InstanceId,
+    ) -> Result<SymbolId, Miss> {
+        if self
+            .forbidden_bound_nets
+            .get(&at)
+            .is_some_and(|sites| sites.contains(&site))
+        {
+            return Err(Miss::ForbiddenNet);
+        }
+        let (symbol, _) = self.lookup_at(scope, name, None, Some(site))?;
+        let declaration = &self.symbols[symbol];
+        if self.scopes[declaration.scope].bound_nets.contains(&symbol)
+            && !at.follows(declaration.file, &declaration.node)
+        {
+            return Err(Miss::DeclaredLater(symbol));
+        }
+        Ok(symbol)
+    }
+
     /// The simple name `name` in each instance that reads it in `scope`, or
     /// in `site` alone. The lookup in one instance does not see what a `bind`
     /// directive declares in another (§23.11).
@@ -3571,17 +3610,23 @@ impl Builder {
         &mut self,
         scope: ScopeId,
         name: &str,
-        used: Option<Use>,
+        file: FileId,
+        node: &SyntaxNode,
         site: Option<InstanceId>,
     ) -> Read {
-        if self.bound_names(scope, name).next().is_none() {
+        let used = self.used(file, node);
+        let at = Use::at(file, node);
+        if self.bound_names(scope, name).next().is_none()
+            && !self.forbidden_bound_nets.contains_key(&at)
+        {
             return Read::Shared(self.lookup(scope, name, used));
         }
         let sites = self.reference_sites(scope, &site).to_vec();
-        let found: Vec<_> = sites
-            .into_iter()
-            .map(|site| (site, self.lookup_in(scope, name, used, Some(site))))
-            .collect();
+        let mut read = |site| match self.in_bind {
+            InBind::Target => self.bound_actual(scope, name, at, site),
+            _ => self.lookup_in(scope, name, used, Some(site)),
+        };
+        let found: Vec<_> = sites.into_iter().map(|site| (site, read(site))).collect();
         let shared = match found.first() {
             Some((_, first)) if found.iter().all(|(_, read)| read == first) => first.clone(),
             Some(_) => return Read::Each(found),
@@ -4004,20 +4049,6 @@ impl Builder {
         )
     }
 
-    /// `miss`, or that `default_nettype none` forbids the net the name would
-    /// declare. The names of a directive are read with no position, so the
-    /// lookup does not say it of them.
-    fn miss_of_net(&self, file: FileId, node: &SyntaxNode, miss: Miss) -> Miss {
-        match self.implicit_net_uses.get(&Use::at(file, node)) {
-            Some(Err(Miss::ForbiddenNet))
-                if self.in_bind == InBind::Target && matches!(miss, Miss::NotFound) =>
-            {
-                Miss::ForbiddenNet
-            }
-            _ => miss,
-        }
-    }
-
     /// Reports the instances in which `name`, written in the path `text`, is
     /// not found while other instances find it or miss it for another reason,
     /// once for each reason.
@@ -4031,7 +4062,6 @@ impl Builder {
     ) {
         let mut reasons: Vec<(Miss, Vec<InstanceId>)> = Vec::new();
         for (reader, miss) in missing {
-            let miss = self.miss_of_net(file, node, miss);
             match reasons.iter_mut().find(|(reason, _)| *reason == miss) {
                 Some((_, readers)) => readers.push(reader),
                 None => reasons.push((miss, vec![reader])),
@@ -4064,7 +4094,6 @@ impl Builder {
 
     fn miss(&mut self, file: FileId, node: &SyntaxNode, name: &str, miss: Miss) {
         let range = node.text_range();
-        let miss = self.miss_of_net(file, node, miss);
         match miss {
             Miss::NotFound => {
                 // A package is in a name space of its own (§3.13): it is
@@ -5339,6 +5368,11 @@ impl Builder {
     /// instances of the target scope. What a target instance denotes is
     /// read once the instance tree stands ([`Self::place_bound_instances`]).
     fn classify_binds(&mut self) {
+        // Directives are collected by enclosing scope. Put those written
+        // at compilation-unit level and inside elements in source order
+        // before their connections declare nets in a common target.
+        self.binds
+            .sort_by_key(|bind| Use::at(bind.file, &bind.node));
         for bind in 0..self.binds.len() {
             let scope = self.binds[bind].scope;
             if !self.bind_allowed_in(scope) {
@@ -5472,11 +5506,7 @@ impl Builder {
     /// written in an element that only a directive instantiates is placed
     /// once the instance it is written in exists, and one that no instance
     /// reads, as in a generate block that is not elaborated, binds nothing.
-    pub(super) fn place_bound_instances(
-        &mut self,
-        bodies: &BTreeMap<ElementId, ActiveBody>,
-        nets: &ImplicitNetRules,
-    ) {
+    pub(super) fn place_bound_instances(&mut self, bodies: &BTreeMap<ElementId, ActiveBody>) {
         // Before reordering, each scope's sites grow by appending new IDs.
         // A bound subtree can add readers even to a directive already read.
         let mut seen = vec![(0, BTreeSet::new()); self.binds.len()];
@@ -5511,7 +5541,6 @@ impl Builder {
                             &instantiation,
                             bodies,
                         );
-                        self.declare_bound_nets(bind, element, &parents, &instantiation, nets);
                     }
                 }
             }
@@ -5653,9 +5682,6 @@ impl Builder {
             let Some(name) = parsed.name() else {
                 continue;
             };
-            let at = instance
-                .child_node(NAME)
-                .map_or_else(|| instance.text_range(), |node| node.text_range());
             let name = identifier_key(name);
             let first = self.scopes[body].symbols.get(name).copied();
             let mut available = Vec::new();
@@ -5673,10 +5699,7 @@ impl Builder {
             }
             if let Some(other) = clash {
                 let what = self.symbols[other].kind.as_str();
-                let target = &self.elements[element].name;
-                self.error(file, at, format!(
-                    "`{name}` clashes with {what} in the module name space of `{target}`: a bind instantiation shall not introduce an instance name that clashes with another name there (§23.11)"
-                ));
+                self.bind_clash(element, file, &instance, name, what);
             }
             if available.is_empty() {
                 continue;
@@ -5717,110 +5740,155 @@ impl Builder {
         }
     }
 
-    /// Declares the implicit nets of the connections of the directive in
-    /// its target, in each instance of `parents`. A bound instance stands at
+    fn bind_clash(
+        &mut self,
+        element: ElementId,
+        file: FileId,
+        instance: &SyntaxNode,
+        name: &str,
+        what: &str,
+    ) {
+        let at = instance
+            .child_node(NAME)
+            .map_or_else(|| instance.text_range(), |node| node.text_range());
+        let target = &self.elements[element].name;
+        self.error(file, at, format!(
+            "`{name}` clashes with {what} in the module name space of `{target}`: a bind instantiation shall not introduce an instance name that clashes with another name there (§23.11)"
+        ));
+    }
+
+    /// Declares the implicit nets of the connections in each instance
+    /// the directive was placed in. A bound instance stands at
     /// the very end of the target scope (IEEE 1800 §23.11), so a name of its
     /// connections that nothing declares there is a net of that scope
     /// (§6.10), of the default net type in effect where the directive writes
     /// the name (§22.8). A name of `$unit` can be referenced from the target
     /// and declares no net, though the directive does not see it: the walk of
     /// the references reports it.
-    fn declare_bound_nets(
-        &mut self,
-        bind: usize,
-        element: ElementId,
-        parents: &[InstanceId],
-        instantiation: &SyntaxNode,
-        rules: &ImplicitNetRules,
-    ) {
-        let file = self.binds[bind].file;
-        let body = self.elements[element].scope;
-        let connections: Vec<SyntaxNode> = instantiation
-            .child_nodes(INSTANCE)
-            .filter_map(|instance| ast::Instance::from_syntax(instance).connections())
-            .flat_map(|connections| connections.connections())
-            .flat_map(|connection| connected(&connection))
-            .collect();
-        for written in connections {
-            self.in_bind = InBind::Target;
-            let names = self.names_used_in(body, file, written, rules);
-            self.in_bind = InBind::None;
-            for (read_in, path) in names {
-                let Some(name) = simple_name(&path) else {
-                    continue;
-                };
-                let first = self.scopes[body]
-                    .symbols
-                    .get(&name)
-                    .copied()
-                    .filter(|first| self.bound.contains_key(first));
-                let undeclared: Vec<InstanceId> = parents
-                    .iter()
-                    .copied()
-                    .filter(|&parent| {
-                        matches!(
-                            self.lookup_at(read_in, &name, None, Some(parent)),
-                            Err(Miss::NotFound)
-                        )
-                    })
-                    .collect();
-                if undeclared.is_empty() {
-                    continue;
+    fn declare_bound_nets(&mut self, rules: &ImplicitNetRules) {
+        let mut clashes = BTreeSet::new();
+        for bind in 0..self.binds.len() {
+            let directive = &self.binds[bind];
+            let Some(instantiation) = directive.node.child_node(INSTANTIATION) else {
+                continue;
+            };
+            let file = directive.file;
+            let connections: Vec<_> = connection_values(&instantiation).collect();
+            for (element, parents) in directive.placed.clone() {
+                let body = self.elements[element].scope;
+                for parent in parents {
+                    // Which indices are value expressions depends on the
+                    // children of this parent, even within one target scope.
+                    self.in_bind = InBind::Target;
+                    let names: Vec<_> = connections
+                        .iter()
+                        .flat_map(|written| {
+                            self.names_used_in(body, file, written.clone(), rules, Some(parent))
+                        })
+                        .collect();
+                    self.in_bind = InBind::None;
+                    for (read_in, path) in names {
+                        self.bound_net(
+                            bind,
+                            parent,
+                            read_in,
+                            path,
+                            &rules.defaults[file],
+                            &mut clashes,
+                        );
+                    }
                 }
-                let used = Use::at(file, &path);
-                let Some(net) = rules.defaults[file].at(used.start.as_u32()) else {
-                    self.implicit_net_uses.insert(used, Err(Miss::ForbiddenNet));
-                    continue;
-                };
-                let symbol = self.bound_net(body, file, &path, &name, net, first);
-                let bound = self
-                    .bound
-                    .get_mut(&first.unwrap_or(symbol))
-                    .expect("registered bound name");
-                bound
-                    .at
-                    .extend(undeclared.into_iter().map(|parent| (parent, symbol)));
             }
         }
     }
 
-    /// The implicit net the name `path` of a `bind` directive declares in
-    /// the scope `body` of its target: one declaration for every instance,
-    /// whenever the directive reaches it.
+    /// Apply §6.10 at one use in one target instance. All parents in which
+    /// this use declares a net share the same symbol.
     fn bound_net(
         &mut self,
-        body: ScopeId,
-        file: FileId,
-        path: &SyntaxNode,
-        name: &str,
-        net: NetType,
-        first: Option<SymbolId>,
-    ) -> SymbolId {
-        let key = (file, path.text_range());
-        if let Some(&id) = first.and_then(|id| self.bound.get(&id)?.declarations.get(&key)) {
-            return id;
+        bind: usize,
+        parent: InstanceId,
+        read_in: ScopeId,
+        path: SyntaxNode,
+        defaults: &NetTypeHistory,
+        clashes: &mut BTreeSet<SymbolId>,
+    ) {
+        let Some(name) = simple_name(&path) else {
+            return;
+        };
+        let directive = &self.binds[bind];
+        let file = directive.file;
+        let used = Use::at(file, &path);
+        let net = defaults.at(used.start.as_u32());
+        let element = self.instances[parent].element.expect("a bind target");
+        let body = self.elements[element].scope;
+        match self.lookup_at(read_in, &name, None, Some(parent)) {
+            Err(Miss::NotFound) => {}
+            // Placement has already installed later bound instances. An
+            // instance of a later directive clashes with this net. Report
+            // it once at the instance, even if several parents see it.
+            Ok((id, _)) if net.is_some() && self.is_bound_declaration(id) => {
+                let other = &self.symbols[id];
+                if other.scope != body
+                    || other.kind == SymbolKind::Net
+                    || (other.file, other.node.text_range().start)
+                        < (file, directive.node.text_range().end)
+                {
+                    return;
+                }
+                // An import or a compilation-unit name visible before the
+                // later instance would prevent the net in the first place.
+                let shared = self.scopes[body].symbols[&name];
+                let earlier = Tables {
+                    bound: &[(shared, None)],
+                    ..self.tables()
+                };
+                if matches!(lookup(&earlier, read_in, &name, None), Err(Miss::NotFound))
+                    && clashes.insert(id)
+                {
+                    self.bind_clash(
+                        element,
+                        other.file,
+                        &other.node.clone(),
+                        &name,
+                        SymbolKind::Net.as_str(),
+                    );
+                }
+                return;
+            }
+            _ => return,
         }
-        let id = self.symbols.len();
-        self.symbols.push(Symbol {
-            name: name.to_owned(),
-            scope: body,
-            net_type: Some(net),
-            node: path.clone(),
-            file,
-            kind: SymbolKind::Net,
-            forward: None,
-            members: None,
-            array: false,
-        });
+        let Some(net) = net else {
+            self.forbidden_bound_nets
+                .entry(used)
+                .or_default()
+                .insert(parent);
+            return;
+        };
         let scope = &mut self.scopes[body];
-        scope.bound_nets.insert(id);
-        let first = *scope.symbols.entry(name.to_owned()).or_insert(id);
-        self.bound
-            .entry(first)
-            .or_default()
-            .declarations
-            .insert(key, id);
-        id
+        let first = *scope
+            .symbols
+            .entry(name.clone())
+            .or_insert(self.symbols.len());
+        let bound = self.bound.entry(first).or_default();
+        let key = (file, path.text_range());
+        let symbol = *bound.declarations.entry(key).or_insert_with(|| {
+            let id = self.symbols.len();
+            self.symbols.push(Symbol {
+                name,
+                scope: body,
+                net_type: Some(net),
+                node: path,
+                file,
+                kind: SymbolKind::Net,
+                forward: None,
+                members: None,
+                array: false,
+            });
+            scope.bound_nets.insert(id);
+            id
+        });
+        bound.at.insert(parent, symbol);
     }
 
     /// Each source declaration has its own type and connections. The first
@@ -12612,27 +12680,14 @@ impl Builder {
     /// instance it can bind into, so nothing is read. What reading it in
     /// several scopes reports the same way is reported once.
     fn read_bind(&mut self, bind: usize, mut read: impl FnMut(&mut Self, ScopeId)) {
-        let placed = &self.binds[bind].placed;
-        let reading: Vec<(ScopeId, Option<BoundInstances>)> = match &self.binds[bind].form {
-            BindForm::Unread | BindForm::Rejected => return,
-            BindForm::Scope(_) if placed.is_empty() => return,
-            BindForm::Scope(target) => vec![(self.elements[target.element].scope, None)],
-            BindForm::Instances { .. } => placed
-                .iter()
-                .map(|(element, parents)| {
-                    (
-                        self.elements[*element].scope,
-                        Some((*element, parents.clone())),
-                    )
-                })
-                .collect(),
-        };
         let before = self.diagnostics.len();
         self.in_bind = InBind::Target;
         self.checker_scope = Some(self.binds[bind].scope);
-        for (target, sites) in reading {
-            self.bind_sites = sites;
-            read(self, target);
+        for (element, parents) in self.binds[bind].placed.clone() {
+            if !parents.is_empty() {
+                self.bind_sites = Some((element, parents));
+                read(self, self.elements[element].scope);
+            }
         }
         self.bind_sites = None;
         self.checker_scope = None;
@@ -13049,11 +13104,10 @@ impl Builder {
                 });
                 let selected = matches.by_port[position] == Some(wildcard.index);
                 let wildcard = matches.connections[wildcard.index].connection.syntax();
-                let used = self.used(file, wildcard);
                 // A defaulted input takes its default where the scope has
                 // no name of the port, and nothing is reported (§23.3.2.4).
                 let defaulted = self.defaulted_ports.contains(&symbol);
-                match self.read_name(scope, &port, used, None) {
+                match self.read_name(scope, &port, file, wildcard, None) {
                     Read::Shared(found) => {
                         let target = found.as_ref().ok().copied();
                         match found {
@@ -14120,7 +14174,7 @@ impl Builder {
             uses.push((Use::at(file, &name), OrderedUse::Name(scope, text)));
             return;
         }
-        let target = match self.read_name(scope, &text, self.used(file, &name), None) {
+        let target = match self.read_name(scope, &text, file, &name, None) {
             Read::Shared(Ok(symbol)) => Some(symbol),
             Read::Shared(Err(miss)) => {
                 self.miss(file, &name, &text, miss);
@@ -14245,15 +14299,10 @@ impl Builder {
                         continue;
                     }
                     INSTANTIATION => {
-                        for written in node
-                            .child_nodes(INSTANCE)
-                            .filter_map(|instance| {
-                                ast::Instance::from_syntax(instance).connections()
-                            })
-                            .flat_map(|connections| connections.connections())
-                            .flat_map(|connection| connected(&connection))
-                        {
-                            for (read_in, name) in self.names_used_in(scope, file, written, rules) {
+                        for written in connection_values(&node) {
+                            for (read_in, name) in
+                                self.names_used_in(scope, file, written, rules, None)
+                            {
                                 if !self.names_interface(read_in, file, &name, rules) {
                                     self.implicit_net(scope, read_in, file, name, &defaults[file]);
                                 }
@@ -14343,14 +14392,16 @@ impl Builder {
     }
 
     /// What the names of `path` declare, from the first on, as far as the
-    /// scopes tell before any type is resolved: up to the first value, whose
-    /// members are of its type, or up to a name they do not find.
+    /// scopes tell: up to the first value, whose members are of its type,
+    /// or up to a name they do not find. For a bound connection the tree
+    /// already stands. Follow the declarations in its particular instance.
     fn named_by_scopes(
         &self,
         scope: ScopeId,
         file: FileId,
         path: &Path,
         rules: &ImplicitNetRules,
+        mut site: Option<InstanceId>,
     ) -> Vec<SymbolId> {
         let mut named = Vec::new();
         let mut segments = path.segments.iter().peekable();
@@ -14369,30 +14420,60 @@ impl Builder {
         let found = if rooted {
             definition()
         } else {
-            lookup(
-                &self.tables(),
-                scope,
-                &first.text,
-                self.used(file, &first.node),
-            )
-            .ok()
-            .map(|(symbol, _)| symbol)
-            .or_else(|| match path.links.first() {
-                Some(Link::Scope) => package(),
-                Some(Link::Member) => definition(),
-                None => None,
-            })
+            self.lookup_at(scope, &first.text, self.used(file, &first.node), site)
+                .ok()
+                .map(|(symbol, _)| symbol)
+                .or_else(|| match path.links.first() {
+                    Some(Link::Scope) => package(),
+                    Some(Link::Member) => {
+                        // An upward path in a bound connection can start
+                        // from a sibling as well as from a top-level name.
+                        let first_up = site.and_then(|reader| {
+                            self.search_upward(reader, &first.text, None)
+                                .into_iter()
+                                .next()
+                        });
+                        if let Some((Cursor::Instance(id), _)) = first_up {
+                            let instance = &self.instances[id];
+                            site = instance.parent;
+                            instance.symbol.or_else(definition)
+                        } else {
+                            definition()
+                        }
+                    }
+                    None => None,
+                })
         };
         let mut next = found;
         while let Some(symbol) = next {
             named.push(symbol);
             let inner = match self.symbols[symbol].kind {
                 SymbolKind::Scope => self.symbols[symbol].members,
-                SymbolKind::Element(_) => self.element_scope(symbol),
+                SymbolKind::Element(element) => {
+                    if let Some(reader) = site {
+                        site = std::iter::successors(Some(reader), |&id| self.instances[id].parent)
+                            .find(|&id| self.instances[id].element == Some(element))
+                            .or_else(|| self.children_of_root(&self.elements[element].name));
+                    }
+                    self.element_scope(symbol)
+                }
+                // A child placed by a directive was not present when the
+                // ordinary instantiations in rules.bodies were indexed.
+                SymbolKind::Instance {
+                    target: Some(element),
+                    ..
+                } => {
+                    site = site.and_then(|reader| {
+                        let parent = self.declaring_instance(symbol, reader);
+                        self.instance_children.get(&(parent, symbol)).copied()
+                    });
+                    Some(self.elements[element].scope)
+                }
                 _ => rules.bodies.get(&symbol).copied(),
             };
             next = inner.zip(segments.next()).and_then(|(inner, segment)| {
-                self.scopes[inner].symbols.get(&segment.text).copied()
+                let &symbol = self.scopes[inner].symbols.get(&segment.text)?;
+                site.map_or(Some(symbol), |site| self.declaration_in(symbol, site))
             });
         }
         named
@@ -14409,7 +14490,7 @@ impl Builder {
         path: &SyntaxNode,
         rules: &ImplicitNetRules,
     ) -> bool {
-        self.named_by_scopes(scope, file, &path::parse(path), rules)
+        self.named_by_scopes(scope, file, &path::parse(path), rules, None)
             .last()
             .and_then(|symbol| rules.bodies.get(symbol))
             .is_some_and(|&body| self.scopes[body].kind == ScopeKind::Interface)
@@ -14426,6 +14507,7 @@ impl Builder {
         file: FileId,
         path: &SyntaxNode,
         rules: &ImplicitNetRules,
+        site: Option<InstanceId>,
     ) -> Vec<SyntaxNode> {
         let path = path::parse(path);
         if path.segments.iter().all(|name| name.selects.is_empty()) {
@@ -14433,7 +14515,7 @@ impl Builder {
         }
         let rooted = usize::from(path.segments[0].system);
         let names = &path.segments[rooted..];
-        let named = self.named_by_scopes(scope, file, &path, rules);
+        let named = self.named_by_scopes(scope, file, &path, rules, site);
         let hierarchical = |symbol: SymbolId| {
             rules.bodies.contains_key(&symbol)
                 || matches!(
@@ -14475,6 +14557,7 @@ impl Builder {
         file: FileId,
         node: &SyntaxNode,
         rules: &ImplicitNetRules,
+        site: Option<InstanceId>,
     ) -> bool {
         if node.child_node(WITH_CLAUSE).is_some() {
             return true;
@@ -14490,7 +14573,7 @@ impl Builder {
             .last()
             .is_some_and(|name| name.text == builtin::RANDOMIZE)
             && {
-                let named = self.named_by_scopes(scope, file, &path, rules);
+                let named = self.named_by_scopes(scope, file, &path, rules, site);
                 named.len() != path.segments.len() || !self.is_subprogram(named[named.len() - 1])
             }
     }
@@ -14513,6 +14596,7 @@ impl Builder {
         file: FileId,
         written: SyntaxNode,
         rules: &ImplicitNetRules,
+        site: Option<InstanceId>,
     ) -> Vec<(ScopeId, SyntaxNode)> {
         let mut names = Vec::new();
         let mut pending = vec![(scope, written)];
@@ -14525,7 +14609,7 @@ impl Builder {
             };
             let parts = match node.kind() {
                 PATH_EXPR => {
-                    let selects = self.value_selects(scope, file, &node, rules);
+                    let selects = self.value_selects(scope, file, &node, rules, site);
                     if node.child_node(SELECT).is_none() {
                         names.push((scope, node));
                     }
@@ -14541,13 +14625,13 @@ impl Builder {
                 }
                 SELECT => same(ast::exprs(&node).take(1).collect()),
                 CALL | MEMBER_EXPR => {
-                    let bound = self.arguments_are_bound(scope, file, &node, rules);
+                    let bound = self.arguments_are_bound(scope, file, &node, rules, site);
                     same(
                         node.children()
                             .filter(|child| child.kind() != ARG_LIST || !bound)
                             .flat_map(|child| match child.kind() {
                                 PATH_EXPR if node.kind() == CALL => {
-                                    self.value_selects(scope, file, &child, rules)
+                                    self.value_selects(scope, file, &child, rules, site)
                                 }
                                 _ => vec![child],
                             })
@@ -15557,7 +15641,7 @@ impl Builder {
             return match first.keyword {
                 Some("this") | Some("super") => Resolved::single(Some(Target::Builtin), None),
                 _ if first.system => Resolved::single(Some(Target::Builtin), None),
-                _ => match self.read_name(scope, &first.text, self.used(file, node), site) {
+                _ => match self.read_name(scope, &first.text, file, node, site) {
                     Read::Each(_) => {
                         let mut resolved =
                             self.resolve_hierarchical(scope, file, node, parsed, usage, site);
@@ -17508,7 +17592,7 @@ impl Builder {
         simple: bool,
     ) -> Head {
         let used = self.used(file, &first.node);
-        let found = match self.read_name(scope, &first.text, used, site) {
+        let found = match self.read_name(scope, &first.text, file, &first.node, site) {
             Read::Shared(found) => found,
             // Look for the name a `bind` directive introduces before
             // searching upward from each reader.
@@ -17856,7 +17940,7 @@ impl Builder {
         let expr = connection.expr();
         let binding = if connection.is_named() && connection.syntax().child_node(ARG_LIST).is_none()
         {
-            self.implicit(backing, &name, site, scope, connection.syntax())
+            self.implicit(backing, &name, site, scope, file, connection.syntax())
         } else if let Some(expr) = &expr {
             self.expression(backing, site, scope, file, expr)
         } else {
@@ -17940,6 +18024,7 @@ impl Builder {
         name: &str,
         site: InstanceId,
         scope: ScopeId,
+        file: FileId,
         connection: &SyntaxNode,
     ) -> Connection {
         if matches!(
@@ -17953,7 +18038,13 @@ impl Builder {
             });
         }
         let parent = self.instances[site].parent;
-        let Ok(symbol) = self.lookup_in(scope, name, None, parent) else {
+        let found = match (self.in_bind, parent) {
+            (InBind::Target, Some(parent)) => {
+                self.bound_actual(scope, name, Use::at(file, connection), parent)
+            }
+            _ => self.lookup_in(scope, name, None, parent),
+        };
+        let Ok(symbol) = found else {
             return Connection::Unresolved;
         };
         let last = Segment {

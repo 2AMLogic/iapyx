@@ -12178,6 +12178,27 @@ fn bind_directives_agree_with_verilator() {
                 ours: &["`q` is not declared"],
             },
             Port {
+                name: "a_later_net_does_not_repair_a_forbidden_connection",
+                program: concat!(
+                    "module sub(input wire x); endmodule\nmodule cpu; endmodule\n",
+                    "module top; cpu a(); endmodule\n",
+                    "`default_nettype none\nbind cpu sub a1(q),\n",
+                    "`default_nettype wire\nb1(q);\n",
+                ),
+                verilator: "implicit disabled with `default_nettype: 'q'",
+                ours: &["`q` is not declared, and `default_nettype none` forbids an implicit net"],
+            },
+            Port {
+                name: "a_bind_target_with_no_instances",
+                program: concat!(
+                    "module sub(input wire x); endmodule\nmodule cpu; endmodule\n",
+                    "module top; if (0) begin : g cpu a(); end endmodule\n",
+                    "bind cpu sub s(q);\n",
+                ),
+                verilator: "",
+                ours: &[],
+            },
+            Port {
                 name: "an_implicit_net_that_default_nettype_none_forbids",
                 program: concat!(
                     "module sub(input x); endmodule\n",
@@ -12350,6 +12371,37 @@ fn bind_disagreements_with_verilator_follow_the_standard() {
                 ),
                 verilator: "",
                 ours: &["`q` is not declared: a `bind` directive reads its names in its target scope"],
+            },
+            Port {
+                name: "a_shorthand_connection_before_a_bound_net",
+                program: concat!(
+                    "module sub(input wire x); endmodule\nmodule cpu; endmodule\n",
+                    "module top; cpu a(); endmodule\n",
+                    "bind cpu sub s(.x), t(x);\n",
+                ),
+                verilator: "",
+                ours: &["`x` is used before its declaration"],
+            },
+            Port {
+                name: "a_wildcard_connection_before_a_bound_net",
+                program: concat!(
+                    "module sub(input wire x); endmodule\nmodule cpu; endmodule\n",
+                    "module top; cpu a(); endmodule\n",
+                    "bind cpu sub s(.*), t(x);\n",
+                ),
+                verilator: "",
+                ours: &["`x` is used before its declaration"],
+            },
+            Port {
+                name: "an_index_of_a_value_in_a_bound_child",
+                program: concat!(
+                    "module sub(input wire x); endmodule\nmodule cpu; endmodule\n",
+                    "module dst; typedef struct packed {logic f;} item; item [1:0] data; endmodule\n",
+                    "module top; cpu a(); endmodule\n",
+                    "bind cpu dst d(); bind cpu sub s(d.data[i].f);\n",
+                ),
+                verilator: "Can't find definition of variable: 'i'",
+                ours: &[],
             },
             Port {
                 name: "the_implicit_net_of_a_bind_read_in_one_of_two_instances",
