@@ -4387,6 +4387,53 @@ fn the_count_of_a_hierarchical_string_replication_is_declared_where_it_is_writte
     assert!(found.design.find("top.one.two.y").is_some());
 }
 
+/// A use after the count, such as the driver of the net, does not take the
+/// declaration from it: the net still stands at the count, the first use in
+/// the source (IEEE 1800-2017 §6.10), and the type queries between the two
+/// read it, in a module and in a generate block.
+#[test]
+fn a_later_use_leaves_the_net_at_the_count_of_a_hierarchical_string_replication() {
+    for later in [
+        "drv d(.o(m));",
+        "assign m = 1'b1;",
+        "sink d(.p(m));",
+        "leaf w(.p({m{child.s}})); assign m = 1'b1;",
+        "if (1) begin : inner assign m = 1'b1; end",
+    ] {
+        for (open, close, scope) in [("", "", "top"), ("if (1) begin : g", "end", "top.g")] {
+            let text = format!(
+                "module drv(output wire o); assign o = 1'b1; endmodule
+                 module sink(input wire p); endmodule
+                 {}",
+                hierarchical_count_program(
+                    "",
+                    &format!(
+                        "{open} leaf v(.p({{m{{child.s}}}})); {COUNT_QUERIES} {later} {close}"
+                    ),
+                )
+            );
+            let found = systemverilog(&text);
+            assert!(found.diagnostics.is_empty(), "{text}: {}", found.render());
+            let count = format!("{scope}.m");
+            assert!(is_the_implicit_wire(&found, &count), "{text}");
+            assert_eq!(
+                found.design.object(object(&found, &count)).loc.start as usize,
+                text.find("{m{").unwrap() + 1,
+                "{text}"
+            );
+            assert_eq!(
+                value_of(&found, &format!("{scope}.W")),
+                Some(int_const(1)),
+                "{text}"
+            );
+            assert!(
+                found.design.find(&format!("{scope}.one.y")).is_some(),
+                "{text}"
+            );
+        }
+    }
+}
+
 /// A defparam is applied over several passes of the hierarchy (IEEE
 /// 1364-2005 §12.2.1), each of which declares the net of the count where
 /// it is written.
@@ -4407,6 +4454,57 @@ fn a_defparam_keeps_the_count_of_a_hierarchical_string_replication() {
     assert_eq!(value_of(&found, "top.W"), Some(int_const(1)));
     assert!(found.design.find("top.one.y").is_some());
     assert!(found.design.find("top.child.two.y").is_some());
+}
+
+/// A defparam can change what the name holds. The count is read in the
+/// hierarchy the defparam leaves: one that repeats a bit there declares no
+/// net, though it repeated a string before, and the type queries find none,
+/// as where the instance overrides the parameter itself. The reverse
+/// declares the net, whose queries then build a block with a defparam of
+/// its own.
+#[test]
+fn a_defparam_that_changes_the_repeated_type_decides_the_count_of_a_hierarchical_replication() {
+    let program = |string_at: i32, child: &str, block: &str| {
+        format!(
+            "module source #(parameter P = 1);
+               if (P == {string_at}) begin : g string s; end
+               else begin : g wire s; end
+             endmodule
+             module sub #(parameter Q = 1);
+               if (Q == 3) begin : three wire y; end
+             endmodule
+             module leaf(input var string p); endmodule
+             module top;
+               {child}
+               leaf v(.p({{m{{child.g.s}}}}));
+               localparam int W = $bits(m);
+               if ($bits(m) == 1) begin : one wire y; {block} end
+             endmodule"
+        )
+    };
+    let defparam = "source child(); defparam child.P = 2;";
+    let unknown = "`m` is not a name this scope knows";
+    for child in [defparam, "source #(2) child();"] {
+        let found = systemverilog(&program(1, child, ""));
+        assert_eq!(
+            errors_at(&found),
+            [
+                ("m", "nothing declares `m`"),
+                ("m", unknown),
+                ("m", unknown)
+            ],
+            "{child}"
+        );
+        assert!(found.design.find("top.m").is_none(), "{child}");
+        assert_eq!(value_of(&found, "top.W"), None, "{child}");
+        assert!(found.design.find("top.one.y").is_none(), "{child}");
+    }
+
+    let found = systemverilog(&program(2, defparam, "sub u(); defparam u.Q = 3;"));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(is_the_implicit_wire(&found, "top.m"));
+    assert_eq!(value_of(&found, "top.W"), Some(int_const(1)));
+    assert!(found.design.find("top.one.u.three.y").is_some());
 }
 
 /// Every use in the block sees the same enclosing declarations. A select,

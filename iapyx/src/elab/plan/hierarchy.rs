@@ -867,9 +867,10 @@ struct Builder {
     /// The parameters read while the hierarchy is built, by scope and index.
     reads: Vec<(ScopeId, usize)>,
     /// The replications found to repeat a string a hierarchical name holds,
-    /// by the scope each stands in and where it is written, kept from pass
-    /// to pass: the pass after the one that finds it reads its count where
-    /// it is written (`implicit`).
+    /// by the scope each stands in and where it is written. Each repeat of
+    /// a pass reads the counts that the builds before it found where they
+    /// are written (`implicit`). The next pass starts with none, as a
+    /// defparam can change what the name holds.
     string_counts: BTreeSet<(Vec<ScopeSegment>, Loc)>,
     /// The replications of this pass whose repeated value holds a
     /// hierarchical name, each with the scope of its connection.
@@ -903,6 +904,7 @@ impl Builder {
     /// read it. Each repeat adds a replication to `string_counts`, and the
     /// hierarchy holds only so many, which bounds the repeats.
     fn pass(&mut self, design: &super::Plan, roots: &[usize]) {
+        self.string_counts.clear();
         loop {
             self.build(design, roots);
             if !self.settle_string_counts(design) {

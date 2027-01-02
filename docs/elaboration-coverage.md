@@ -480,7 +480,9 @@ table, under a heading that names the row: `What is not elaborated` and
 - `tests/elaboration.rs::a_type_query_finds_no_count_that_a_hierarchical_replication_did_not_declare`
 - `tests/elaboration.rs::the_built_hierarchy_types_the_string_a_hierarchical_replication_repeats`
 - `tests/elaboration.rs::the_count_of_a_hierarchical_string_replication_is_declared_where_it_is_written`
+- `tests/elaboration.rs::a_later_use_leaves_the_net_at_the_count_of_a_hierarchical_string_replication`
 - `tests/elaboration.rs::a_defparam_keeps_the_count_of_a_hierarchical_string_replication`
+- `tests/elaboration.rs::a_defparam_that_changes_the_repeated_type_decides_the_count_of_a_hierarchical_replication`
 - `tests/elaboration.rs::a_driven_part_select_cannot_use_an_implicit_net_as_a_bound_or_width`
 - `tests/elaboration.rs::a_hierarchical_type_query_does_not_hide_a_runtime_read_in_a_driven_select`
 - `tests/elaboration.rs::an_unread_constant_function_does_not_hide_a_runtime_packed_count`

@@ -92,37 +92,43 @@ fn an_undeclared_count_of_a_hierarchical_replication_is_a_net_for_a_string_alone
 
 /// The net the count of the string replication declares stands where the
 /// count is written, so a parameter and a generate condition after it read
-/// its type: Verilator prints one bit for `$bits(m)` and builds the block
-/// the condition selects, and so does elaboration. Icarus Verilog refuses
-/// the string port.
+/// its type, also where a later assignment drives the net: Verilator prints
+/// one bit for `$bits(m)` and builds the block the condition selects, and
+/// so does elaboration. Icarus Verilog refuses the string port.
 #[test]
 fn a_type_query_reads_the_count_of_a_hierarchical_string_replication_as_verilator_reads_it() {
-    let source = program(
-        "child.s",
-        "  localparam int W = $bits(m);\n\
-         \x20 if ($bits(m) == 1) begin : one wire y; initial $display(\"%m\"); end\n\
-         \x20 initial $display(\"W=%0d\", W);\n",
-    );
+    let references = references();
     let work = Scratch::new("iapyx-elab", "hierarchical-replication-query");
-    let path = written(&work, "query", &source);
-    let found = elaborated(&source);
-    assert!(found.diagnostics.is_empty(), "{}", found.render());
-    assert!(declares_the_count(&found));
-    let Some(Found::Object(width)) = found.design.find("top.W") else {
-        panic!("`top.W` is no object");
-    };
-    let ObjKind::Param { value, .. } = &found.design.object(width).kind else {
-        panic!("`top.W` is no parameter");
-    };
-    assert_eq!(*value, Some(Const::int(1, 32, true)));
-    assert!(found.design.find("top.one.y").is_some());
-    for (simulator, _, _) in references() {
-        if simulator == "iverilog" {
-            let error = build_iverilog_as("-g2012", &path, work.path(), 0).unwrap_err();
-            assert!(error.contains("type `string` is not supported"), "{error}");
-        } else {
-            let output = run_verilator_as(Some("1800-2017"), &path, work.path(), 0).unwrap();
-            assert_eq!(lines(&output), ["W=1", "top.one"]);
+    for (name, later) in [("query", ""), ("driven", "  assign m = 1'b1;\n")] {
+        let source = program(
+            "child.s",
+            &format!(
+                "  localparam int W = $bits(m);\n\
+                 \x20 if ($bits(m) == 1) begin : one wire y; initial $display(\"%m\"); end\n\
+                 \x20 initial $display(\"W=%0d\", W);\n\
+                 {later}"
+            ),
+        );
+        let path = written(&work, name, &source);
+        let found = elaborated(&source);
+        assert!(found.diagnostics.is_empty(), "{name}: {}", found.render());
+        assert!(declares_the_count(&found), "{name}");
+        let Some(Found::Object(width)) = found.design.find("top.W") else {
+            panic!("{name}: `top.W` is no object");
+        };
+        let ObjKind::Param { value, .. } = &found.design.object(width).kind else {
+            panic!("{name}: `top.W` is no parameter");
+        };
+        assert_eq!(*value, Some(Const::int(1, 32, true)), "{name}");
+        assert!(found.design.find("top.one.y").is_some(), "{name}");
+        for (simulator, _, _) in &references {
+            if *simulator == "iverilog" {
+                let error = build_iverilog_as("-g2012", &path, work.path(), 0).unwrap_err();
+                assert!(error.contains("type `string` is not supported"), "{error}");
+            } else {
+                let output = run_verilator_as(Some("1800-2017"), &path, work.path(), 0).unwrap();
+                assert_eq!(lines(&output), ["W=1", "top.one"], "{name}");
+            }
         }
     }
 }

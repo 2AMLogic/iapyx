@@ -22,7 +22,7 @@ use super::{
     Plan, ScopeSegment,
 };
 use crate::connections::{match_connections, Reached};
-use crate::design::GateKind;
+use crate::design::{GateKind, Loc};
 use crate::elab::{expr, items::gate_drives, ImplicitNets};
 use crate::typing::data_type::DataType;
 use crate::typing::scope::{identifier_key, Binding};
@@ -81,11 +81,16 @@ impl Context<'_> {
     fn declare_implicit(&mut self, name: &str, node: &SyntaxNode) {
         let file = self.builder.file(self.scope);
         let key = identifier_key(name);
+        let at = loc(file, node.text_range());
         let state = &self.builder.scopes[self.scope];
-        if state.declared_names.contains(key) || state.scope.implicit_nets.contains_key(key) {
+        // The first use in the source declares the net. A count that waited
+        // for the hierarchy is read after the uses that follow it.
+        let earlier = |declared: &Loc| declared.start <= at.start;
+        if state.declared_names.contains(key)
+            || state.scope.implicit_nets.get(key).is_some_and(earlier)
+        {
             return;
         }
-        let at = loc(file, node.text_range());
         if self.design.default_nettype_at(file, at.start).is_none() {
             return;
         }
@@ -207,8 +212,8 @@ impl Context<'_> {
     /// Reads a replication that waited for the hierarchy, now that the pass
     /// has built it. One that repeats a string is recorded in its scope for
     /// lowering, and its count is read as where it is written. Says whether
-    /// that declared a net for the first time, which the type queries of
-    /// this pass did not see.
+    /// that declared a net, or moved one that a later use had declared to
+    /// the count: the type queries of this pass did not see it there.
     fn settle_string_count(&mut self, node: &SyntaxNode) -> bool {
         let replication = ast::Replication::from_syntax(node.clone());
         let (Some(count), Some(inner)) = (replication.count(), replication.operand()) else {
@@ -227,10 +232,10 @@ impl Context<'_> {
         let at = loc(self.builder.file(self.scope), node.text_range());
         let scope = &mut self.builder.scopes[self.scope].scope;
         scope.string_counts.insert(at);
-        let declared = scope.implicit_nets.len();
+        let declared = scope.implicit_nets.clone();
         self.implicit_operands(&count, ImplicitNets::Input);
         let key = (self.builder.scope_key(self.scope), at);
-        self.builder.scopes[self.scope].scope.implicit_nets.len() > declared
+        self.builder.scopes[self.scope].scope.implicit_nets != declared
             && self.builder.string_counts.insert(key)
     }
 
