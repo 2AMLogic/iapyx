@@ -222,18 +222,41 @@ impl Elaborator<'_> {
                 self.builder.add_expr(Expr { kind, loc })
             }
             kind => {
-                // Streams and assignment patterns still declare their scalar
-                // destinations even though the write cannot be lowered yet
-                // (§6.10, §10.9, §11.4.14.3).
+                // The names in an input pattern and the destinations of a
+                // pattern or stream still follow §6.10 even though the
+                // expression itself cannot be lowered yet.
                 let driven = ctx.implicit_nets == ImplicitNets::Target;
-                if matches!(kind, STREAM_CONCAT | ASSIGN_PATTERN | TYPED_ASSIGN_PATTERN) {
+                let pattern = matches!(kind, ASSIGN_PATTERN | TYPED_ASSIGN_PATTERN);
+                if driven && (pattern || kind == STREAM_CONCAT) {
                     self.declare_assigned_nets(ctx, node);
+                } else if pattern && ctx.implicit_nets == ImplicitNets::Input {
+                    self.input_pattern_names(ctx, node);
                 }
                 let (section, what) = unread_expression(kind, driven || ctx.destination);
                 self.unsupported(section, loc, what);
                 self.unread_expr(loc)
             }
         }
+    }
+
+    /// Resolve the value names planning visited, including those for which
+    /// `default_nettype none` prevented it from declaring a net. Lowering the
+    /// values themselves would report nested patterns separately (§10.9).
+    fn input_pattern_names(&mut self, ctx: Ctx, node: &SyntaxNode) {
+        ImplicitNets::Input.visit_names(
+            self,
+            node,
+            |this, name, path| {
+                this.expression_object(ctx, name, this.loc(path), true);
+            },
+            |this, replication, inner| {
+                this.hierarchy.scopes[ctx.plan_scope]
+                    .repeats_hierarchical_string(this.loc(replication.syntax()))
+                    || replication.count().is_some_and(|count| {
+                        this.string_count_type(ctx, &count, inner, &[]).is_some()
+                    })
+            },
+        );
     }
 
     /// A static cast `type'(operand)` (IEEE 1800 §6.24.1). The target is

@@ -4245,6 +4245,97 @@ fn an_operand_of_a_connection_or_of_a_driven_concatenation_declares_an_implicit_
     }
 }
 
+const INPUT_PATTERNS: [&str; 6] = [
+    "pair_t'{n1, n2}",
+    "'{a, declared}",
+    "pair_t'{'{b, c}, d}",
+    "pair_t'{e & f, g}",
+    "pair_t'{{count{h}}, j}",
+    "pair_t'{{times{\"x\"}}, declared}",
+];
+
+/// The value operands of the patterns and the ordinary concatenation.
+/// Only a string replication can declare a net for its count (§6.16).
+const INPUT_OPERANDS: [&str; 14] = [
+    "n1", "n2", "n3", "n4", "a", "b", "c", "d", "e", "f", "g", "h", "j", "times",
+];
+
+/// Only the outer pattern is reported as unsupported (§10.9).
+fn input_patterns(directive: &str, after: &str) -> Elaborated {
+    let [typed, bare, nested, binary, packed, string] = INPUT_PATTERNS;
+    let found = systemverilog(&format!(
+        "{directive}module sub(input wire logic [1:0] i); endmodule
+module top;
+  typedef logic [1:0] pair_t;
+  sub patterned(.i({typed}));
+  sub plain(.i({{n3, n4}}));
+  wire declared;
+  sub bare(.i({bare}));
+  sub nested(.i({nested}));
+  sub binary_op(.i({binary}));
+  sub repeated(.i({packed}));
+  sub text(.i({string}));
+  {after}
+endmodule"
+    ));
+    let unsupported: Vec<_> = found
+        .diagnostics
+        .iter()
+        .filter(|error| error.code == Code::Unsupported)
+        .map(|error| found.design.sources().text(error.loc.unwrap()).unwrap())
+        .collect();
+    assert_eq!(unsupported, INPUT_PATTERNS, "{}", found.render());
+    assert!(!found.design.object(object(&found, "top.declared")).implicit);
+    assert_eq!(found.design.find("top.count"), None);
+    found
+}
+
+#[test]
+fn default_nettype_none_refuses_each_undeclared_input_pattern_operand() {
+    let found = input_patterns("`default_nettype none\n", "");
+    assert_eq!(names(&found, "top"), ["declared"]);
+    let errors: Vec<_> = found
+        .diagnostics
+        .iter()
+        .filter(|error| error.code != Code::Unsupported)
+        .collect();
+    assert_eq!(errors.len(), INPUT_OPERANDS.len(), "{}", found.render());
+    for (error, name) in errors.into_iter().zip(INPUT_OPERANDS) {
+        assert_eq!(error.code, Code::Undeclared);
+        assert_eq!(found.design.sources().text(error.loc.unwrap()), Some(name));
+        assert_eq!(
+            error.message,
+            format!("`{name}` is not declared, and `default_nettype none` forbids an implicit net")
+        );
+    }
+}
+
+#[test]
+fn input_pattern_operands_declare_implicit_wires_for_reads_and_type_queries() {
+    let found = input_patterns("", "wire z = n1 & n2; localparam int W = $bits(n1);");
+    assert_eq!(
+        found.diagnostics.len(),
+        INPUT_PATTERNS.len(),
+        "{}",
+        found.render()
+    );
+    for name in INPUT_OPERANDS {
+        assert!(
+            is_the_implicit_wire(&found, &format!("top.{name}")),
+            "{name}"
+        );
+    }
+    let [(z, rhs)] = assigns(&found, "top")[..] else {
+        panic!("expected the initializer of z");
+    };
+    assert_eq!(refers(&found, z), "z");
+    assert_eq!(
+        operands(&found, rhs),
+        ["top.n1", "top.n2"].map(|path| object(&found, path))
+    );
+    assert_eq!(value_of(&found, "top.W"), Some(int_const(1)));
+}
+
 /// A streaming target still declares its scalar destinations (§6.10,
 /// §11.4.14.3) even while the stream itself is unsupported. Compare with
 /// the same assignment through an ordinary concatenation.
