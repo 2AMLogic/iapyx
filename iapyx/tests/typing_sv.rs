@@ -1348,6 +1348,417 @@ fn invalid_casts_to_unpacked_types_are_language_errors() {
     }
 }
 
+/// The one report of a legal bit-stream cast that is not evaluated: it
+/// spans the cast, no error of the language stands beside it and the cast
+/// gives no value.
+fn assert_unevaluated_bit_stream_cast(scope: &MapScope, expression: &str, source: &str) {
+    let mut diagnostics = Diagnostics::new();
+    assert_eq!(eval_sv_diags(scope, expression, &mut diagnostics), None);
+    assert!(
+        diagnostics.errors().is_empty(),
+        "{expression}: {diagnostics:?}"
+    );
+    let [report] = diagnostics.unsupported_constructs() else {
+        panic!("{expression}: {diagnostics:?}");
+    };
+    assert!(
+        report
+            .message
+            .starts_with(&format!("a bit-stream cast from {source} to ")),
+        "{expression}: {report:?}"
+    );
+    assert_eq!(reported_text(expression, report.range), expression);
+}
+
+/// The one error of a bit-stream cast the language forbids: it spans the
+/// cast, and nothing is reported as unsupported beside it.
+fn assert_illegal_bit_stream_cast(scope: &MapScope, expression: &str) {
+    let mut diagnostics = Diagnostics::new();
+    assert_eq!(eval_sv_diags(scope, expression, &mut diagnostics), None);
+    assert!(
+        diagnostics.unsupported_constructs().is_empty(),
+        "{expression}: {diagnostics:?}"
+    );
+    let [error] = diagnostics.errors() else {
+        panic!("{expression}: {diagnostics:?}");
+    };
+    assert!(
+        error.message.starts_with("a value cannot be cast to"),
+        "{expression}: {error:?}"
+    );
+    assert_eq!(reported_text(expression, error.range), expression);
+}
+
+/// The declarations the tests of a dynamically sized destination share
+/// (IEEE 1800-2017 §6.24.3). `flagged_t` is the destination of the
+/// standard's own example, of 25 or 33 bits.
+const STREAM_TARGETS: &str = "typedef byte b_t[4]; typedef byte d_t[]; typedef byte q_t[$]; \
+     typedef byte bounded_t[$:1]; typedef int w_t[]; typedef byte rows_t[][2]; \
+     typedef byte lists_t[2][]; typedef int nested_t[][]; typedef string names_t[2]; \
+     typedef struct { byte head; byte data[]; byte tail; } m_t; \
+     typedef struct { byte a[$]; bit b; } flagged_t; \
+     typedef struct { byte first[]; int later[$]; string text; } greedy_t; \
+     typedef struct { shortint hi; shortint lo; } s_t; \
+     typedef byte a_t[int]; typedef byte any_t[*]; typedef byte keyed_rows_t[2][int]; \
+     typedef struct { byte a[$]; int keyed[int]; } keyed_member_t; \
+     typedef real r_t[]; typedef struct { real r; byte data[]; } real_member_t; \
+     typedef union { byte a; shortint b; } u_t; typedef u_t unions_t[]; \
+     localparam string S = \"abcd\"; localparam string SHORT = \"abc\"; \
+     localparam string EMPTY = \"\"; \
+     function automatic string text(input int count); \
+       string s = \"\"; \
+       repeat (count) s = {s, \"a\"}; \
+       return s; \
+     endfunction";
+
+/// A destination with a dynamically sized part takes any stream that fills
+/// its fixed-size parts and leaves a whole number of elements for the
+/// first dynamic array, queue or string among them; the ones after it stay
+/// empty (§6.24.3). The cast is legal and not evaluated yet.
+#[test]
+fn bit_stream_casts_to_dynamically_sized_types_are_reported() {
+    let scope = scope_of_sv(STREAM_TARGETS);
+    for expression in [
+        "d_t'(32'h12345678)",
+        "q_t'(32'h12345678)",
+        "d_t'(1'b1 ? 8'h12 : 8'h34)",
+        // The excess of a bounded queue is discarded, which is no error
+        // (§7.10.5).
+        "bounded_t'(32'h12345678)",
+        "w_t'(64'h12345678)",
+        // An element that is an array of a fixed size is filled whole.
+        "rows_t'(32'h12345678)",
+        // The first of two dynamic arrays takes every bit.
+        "lists_t'(24'h123456)",
+        // No element of the outer array has a size before the inner one.
+        "nested_t'(64'h12345678)",
+        // A string is a dynamic array of bytes.
+        "names_t'(24'h616263)",
+        // The two fixed bytes leave 16 bits, or none, for `data`.
+        "m_t'(32'h12345678)",
+        "m_t'(16'h1234)",
+        "flagged_t'(33'h012345678)",
+        "flagged_t'(25'h0123456)",
+        "flagged_t'(1'b1)",
+        "greedy_t'(40'h1234567890)",
+    ] {
+        assert_unevaluated_bit_stream_cast(&scope, expression, "an integral value");
+    }
+}
+
+/// A string gives eight bits for each character its value holds (§6.24.3),
+/// so the same cast is legal for one value and an error for another.
+#[test]
+fn bit_stream_casts_from_strings_are_reported() {
+    let scope = scope_of_sv(STREAM_TARGETS);
+    for expression in [
+        "b_t'(S)",
+        "s_t'(S)",
+        "b_t'(text(4))",
+        "d_t'(S)",
+        "d_t'(SHORT)",
+        "q_t'(text(5))",
+        "w_t'(S)",
+        // An empty string leaves a dynamic array empty.
+        "d_t'(EMPTY)",
+        "m_t'(SHORT)",
+    ] {
+        assert_unevaluated_bit_stream_cast(&scope, expression, "a string");
+    }
+    for expression in [
+        // Three bytes for four elements, and five.
+        "b_t'(SHORT)",
+        "b_t'(text(5))",
+        "b_t'(EMPTY)",
+        // No whole 32-bit element.
+        "w_t'(SHORT)",
+        // One byte for the two fixed ones.
+        "m_t'(text(1))",
+        "a_t'(S)",
+    ] {
+        assert_illegal_bit_stream_cast(&scope, expression);
+    }
+}
+
+/// A streaming concatenation gives the bits its value holds: its type
+/// lacks the operands whose size their value alone gives, and stands as
+/// one zero bit where they hold none (§11.4.14).
+#[test]
+fn bit_stream_casts_take_the_size_of_a_stream_from_its_value() {
+    let scope = scope_of_sv(STREAM_TARGETS);
+    for expression in [
+        "b_t'({>>{S}})",
+        "b_t'({>>{text(4)}})",
+        "b_t'({<< byte {text(3), 8'h64}})",
+        "d_t'({>>{text(3)}})",
+        // No bit at all leaves a dynamic array empty.
+        "d_t'({>>{EMPTY}})",
+        "m_t'({>>{text(2)}})",
+    ] {
+        assert_unevaluated_bit_stream_cast(&scope, expression, "an integral value");
+    }
+    for expression in [
+        "b_t'({>>{SHORT}})",
+        "b_t'({>>{text(5)}})",
+        "b_t'({>>{EMPTY}})",
+        "w_t'({>>{text(3)}})",
+        "m_t'({>>{text(1)}})",
+    ] {
+        assert_illegal_bit_stream_cast(&scope, expression);
+    }
+}
+
+/// A type query checks every known width, including that of a nested
+/// stream, without running the calls in it (§6.24.3, §20.6.2). Only the
+/// value of a string would settle its width.
+#[test]
+fn a_bit_stream_cast_checks_known_widths_without_reading_operands() {
+    let scope = scope_of_sv(&format!(
+        "{STREAM_TARGETS} string s; shortint h; int i; byte a[4]; byte more[]; int words[]; \
+         byte list[$]; byte down[7:4]; localparam shortint pair[1] = '{{1}}; \
+         bit [23:0] triple[1]; int j; \
+         typedef struct {{ shortint header; string data; }} packet_t; \
+         packet_t packets[$]; packet_t four[4]; byte most[$:1]; byte pairs[2][$:0]; \
+         byte rows[2][$]; typedef byte one_t[1]; typedef byte two_t[2]; \
+         localparam int LAST = 3; \
+         typedef byte triple_t[3]; typedef bit [3:0] nibbles_t[3]; \
+         typedef bit [3:0] many_nibbles_t[]; \
+         function automatic string unread(); return s; endfunction \
+         function automatic int place(); return i; endfunction \
+         function automatic shortint half(); return h; endfunction"
+    ));
+    for expression in [
+        "b_t'(s)",
+        "d_t'(s)",
+        "m_t'(s)",
+        "b_t'({>>{s}})",
+        "b_t'({>>{unread()}})",
+        "b_t'({>>{h, ({<<{unread()}})}})",
+        "b_t'({>>{h, ({<<{half()}})}})",
+        "b_t'({>>{32'h1234, {>>{EMPTY}}}})",
+        // What the string adds can make up the difference.
+        "b_t'({>>{16'h1234, s}})",
+        "b_t'({>>{8'h12, ({<<{8'h34, s}})}})",
+        "b_t'({>>{32'h1234, s}})",
+        "d_t'({>>{64'h1234, s}})",
+        "triple_t'({>>{more}})",
+        "b_t'({>>{words}})",
+        // Nibbles take the bytes of a string in pairs.
+        "many_nibbles_t'({>>{4'h1, s}})",
+        // A range names as many elements as its constant bounds say.
+        "b_t'({>>{a with [0:3]}})",
+        "b_t'({>>{a with [0:LAST]}})",
+        "b_t'({>>{a with [LAST-:4]}})",
+        "b_t'({>>{more with [i+:LAST + 1]}})",
+        "b_t'({>>{({>>{a with [0:1]}}), a with [2:3]}})",
+        // The other bounds are not read, and no call in one is run.
+        "b_t'({>>{a with [0:i]}})",
+        "b_t'({>>{a with [0:place()]}})",
+        "b_t'({>>{a with [0+:i]}})",
+        "b_t'({>>{8'h0, down with [6:i]}})",
+        "b_t'({>>{a with [2+:i], a with [1-:j]}})",
+        // The 24-bit selection can supply the remaining three bytes.
+        "b_t'({>>{8'h0, pair with [0+:i], triple with [0+:j]}})",
+        "w_t'({>>{8'h0, words, a with [1+:i]}})",
+        "b_t'({>>{32'h1234, list with [i:0]}})",
+        "b_t'({>>{32'h1234, list with [1:0]}})",
+        "b_t'({>>{32'h1234, a with [0+:0]}})",
+        // Only an empty selection can start outside the array.
+        "b_t'({>>{32'h1234, a with [4+:i]}})",
+        "b_t'({>>{32'h1234, a with [-1-:i]}})",
+        "b_t'({>>{32'h1234, more with [-1+:i]}})",
+        "b_t'({>>{32'h1234, list with [-1-:i]}})",
+        // Two shortints fill the target. Reading the range checks its bounds.
+        "b_t'({>>{pair with [i+:2]}})",
+        // One header and an empty string, or no more than that and a byte.
+        "two_t'({>>{packets}})",
+        "two_t'({>>{four with [0+:i]}})",
+        "triple_t'({>>{8'h0, four with [0+:i]}})",
+        "b_t'({>>{four with [0:i]}})",
+        // Either arm of a conditional can give the queue.
+        "b_t'({>>{i ? most : list}})",
+        "b_t'({>>{i ? list : most}})",
+        "b_t'({>>{const'(i ? most : list)}})",
+        "b_t'({>>{i ? pairs : rows}})",
+        "two_t'({>>{i ? most : most}})",
+    ] {
+        let mut diagnostics = Diagnostics::new();
+        // The cast writes its type, which an operator around it reads.
+        let ty = typed_sv_diags(&scope, expression, &mut diagnostics);
+        assert!(ty.is_aggregate(), "{expression}: {ty}");
+        assert!(
+            diagnostics.errors().is_empty(),
+            "{expression}: {diagnostics:?}"
+        );
+        let [report] = diagnostics.unsupported_constructs() else {
+            panic!("{expression}: {diagnostics:?}");
+        };
+        assert!(
+            report.message.starts_with("a bit-stream cast from "),
+            "{report:?}"
+        );
+        assert_eq!(reported_text(expression, report.range), expression);
+    }
+    for expression in [
+        // The destination itself is an error whatever the size of the stream.
+        "a_t'(s)",
+        "r_t'(s)",
+        // A fixed width is known even when the function is never called.
+        "b_t'({>>{half()}})",
+        "b_t'({>>{({<<{half()}})}})",
+        "w_t'({>>{({<<{h}})}})",
+        // The empty stream's placeholder bit cannot supply the flag.
+        "flagged_t'({>>{EMPTY}})",
+        // More bits are known than the destination holds.
+        "b_t'({>>{64'h0, s}})",
+        "b_t'({>>{16'h0, {>>{32'h0, s}}}})",
+        "b_t'({>>{40'h0, more}})",
+        "b_t'({>>{32'h0, a with [0:i]}})",
+        // No number of elements makes up the difference.
+        "b_t'({>>{4'h0, s}})",
+        "nibbles_t'(s)",
+        "triple_t'({>>{words}})",
+        "w_t'({>>{16'h0, words}})",
+        "flagged_t'(s)",
+        // A range gives the elements it names, and one index gives one.
+        "b_t'({>>{a with [0]}})",
+        "b_t'({>>{a with [i]}})",
+        "b_t'({>>{a with [place()]}})",
+        "b_t'({>>{a with [1:LAST]}})",
+        "b_t'({>>{more with [i+:2]}})",
+        "b_t'({>>{8'h0, {>>{a with [0:1]}}}})",
+        "b_t'({>>{a with [0+:0]}})",
+        "b_t'({>>{list with [1:0]}})",
+        "b_t'({>>{list with [0:7]}})",
+        // The fixed array or the known endpoint caps the number of elements.
+        "b_t'({>>{down with [6:i]}})",
+        "b_t'({>>{down with [i:5]}})",
+        "b_t'({>>{a with [1+:place()]}})",
+        "b_t'({>>{a with [2-:i]}})",
+        "b_t'({>>{16'h1234, a with [4+:i]}})",
+        "b_t'({>>{16'h1234, a with [-1-:i]}})",
+        "b_t'({>>{16'h1234, more with [-1+:i]}})",
+        "b_t'({>>{16'h1234, list with [-1-:i]}})",
+        "b_t'({>>{a with [2+:i], a with [0-:j]}})",
+        // The combined maximum is 40 bits, but neither selection can
+        // supply more than one element. 32 is between possible sizes.
+        "b_t'({>>{pair with [0+:i], triple with [0+:j]}})",
+        "w_t'({>>{8'h0, a with [2+:i]}})",
+        "w_t'({>>{8'h0, words, a with [2+:i]}})",
+        // A string comes with the header of its element.
+        "one_t'({>>{packets}})",
+        "one_t'({>>{four with [0+:i]}})",
+        "one_t'({>>{{>>{four with [0+:i]}}}})",
+        "one_t'({>>{four with [0:i]}})",
+        "two_t'({>>{8'h0, packets}})",
+        // Neither arm holds enough, or the cast discards what is past it.
+        "b_t'({>>{i ? most : most}})",
+        "b_t'({>>{type(most)'(i ? most : list)}})",
+    ] {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            typed_sv_diags(&scope, expression, &mut diagnostics),
+            DataType::Error,
+            "{expression}"
+        );
+        assert!(
+            diagnostics.unsupported_constructs().is_empty(),
+            "{expression}: {diagnostics:?}"
+        );
+        let [error] = diagnostics.errors() else {
+            panic!("{expression}: {diagnostics:?}");
+        };
+        assert!(
+            error.message.starts_with("a value cannot be cast to"),
+            "{error:?}"
+        );
+        assert_eq!(reported_text(expression, error.range), expression);
+    }
+    // Reading two elements from the one-element array fails at the range.
+    let expression = "b_t'({>>{pair with [0+:2]}})";
+    let mut diagnostics = Diagnostics::new();
+    assert_eq!(eval_sv_diags(&scope, expression, &mut diagnostics), None);
+    let [error] = diagnostics.errors() else {
+        panic!("{expression}: {diagnostics:?}");
+    };
+    assert!(diagnostics.unsupported_constructs().is_empty());
+    assert!(error.message.contains("this one names `[0:1]`"));
+    assert_eq!(reported_text(expression, error.range), "[0+:2]");
+}
+
+/// The value of a cast is read after its type, and replaces what its type
+/// reported: one report is left, of the size the value has (§6.24.3).
+#[test]
+fn a_bit_stream_cast_typed_before_its_value_is_reported_once() {
+    let scope = scope_of_sv(&format!(
+        "{STREAM_TARGETS} localparam b_t z = '{{1, 2, 3, 4}};"
+    ));
+    let read = |expression: &str| {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(eval_sv_diags(&scope, expression, &mut diagnostics), None);
+        diagnostics
+    };
+    for count in [3, 4] {
+        for (ty, around) in [
+            ("b_t", "@ == z"),
+            ("b_t", "1 ? @ : z"),
+            ("b_t", "(1 ? @ : z) === z"),
+            ("b_t", "!(z != @)"),
+            // A dynamic bound reads its argument in a separate probe (§20.7).
+            ("w_t", "$size(@)"),
+            ("w_t", "$high(@)"),
+            ("w_t", "$right(@)"),
+        ] {
+            let cast = format!("{ty}'(text({count}))");
+            let expression = around.replace('@', &cast);
+            let diagnostics = read(&expression);
+            let (reports, others) = if count == 4 {
+                (diagnostics.unsupported_constructs(), diagnostics.errors())
+            } else {
+                (diagnostics.errors(), diagnostics.unsupported_constructs())
+            };
+            let [report] = reports else {
+                panic!("{expression}: {diagnostics:?}");
+            };
+            assert!(others.is_empty(), "{expression}: {diagnostics:?}");
+            assert_eq!(reported_text(&expression, report.range), cast);
+        }
+    }
+}
+
+/// A difference in size is an error as soon as the sizes show it, and so
+/// is a destination no stream can fill (§6.24.3): an associative array,
+/// whose keys no bit names, and a part that is no bit-stream type.
+#[test]
+fn bit_stream_casts_that_cannot_fit_are_language_errors() {
+    let scope = scope_of_sv(STREAM_TARGETS);
+    for expression in [
+        // An associative array is illegal as a destination, alone or as a
+        // part of one.
+        "a_t'(32'h12345678)",
+        "any_t'(32'h12345678)",
+        "keyed_rows_t'(32'h12345678)",
+        "keyed_member_t'(32'h12345678)",
+        // No whole element: 16 bits for an `int`, 24 for two-byte rows.
+        "w_t'(16'h1234)",
+        "w_t'(48'h123456789abc)",
+        "rows_t'(24'h123456)",
+        "nested_t'(16'h1234)",
+        // A real and an unpacked union are no bit-stream types.
+        "r_t'(64'h12345678)",
+        "real_member_t'(72'h12345678)",
+        "unions_t'(16'h1234)",
+        // Even the fixed members do not fit.
+        "m_t'(8'h12)",
+        // The example of the standard: 32 bits for 25 or 33.
+        "flagged_t'(32'h12345678)",
+        // A real gives no stream.
+        "d_t'(1.25)",
+    ] {
+        assert_illegal_bit_stream_cast(&scope, expression);
+    }
+}
+
 /// A string cast to an integer type is the unsigned constant of its bytes:
 /// the type keeps its low bytes when it is narrower, with the low bits of
 /// the byte its width cuts, zeros extend it at the left when the type is
@@ -15596,6 +16007,28 @@ fn a_with_range_names_as_many_elements_as_it_counts() {
             eval_sv(&scope, same).to_string(),
             "{expression}"
         );
+    }
+}
+
+/// A zero count names no index, even when the base lies outside the array.
+/// An unselected arm never reads its range (§11.4.14.4).
+#[test]
+fn a_with_range_checks_bounds_only_when_elements_are_read() {
+    let scope = scope_of_sv(&format!(
+        "{RANGED} parameter int N = 6; \
+         function automatic int up(int n); return int'({{>>{{16'h5, A with [4+:n]}}}}); endfunction \
+         function automatic int down(int n); return int'({{>>{{16'h5, A with [-1-:n]}}}}); endfunction"
+    ));
+    for (expression, expected) in [
+        ("up(0)", "5"),
+        ("down(0)", "5"),
+        ("N < 4 ? int'({>>{A with [0:N]}}) : 9", "9"),
+        ("N <= 4 ? int'({>>{A with [0+:N]}}) : 9", "9"),
+    ] {
+        let mut diagnostics = Diagnostics::new();
+        let value = eval_sv_diags(&scope, expression, &mut diagnostics);
+        assert!(diagnostics.is_empty(), "{expression}: {diagnostics:?}");
+        assert_eq!(value, Some(eval_sv(&scope, expected)), "{expression}");
     }
 }
 

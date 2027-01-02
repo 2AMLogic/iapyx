@@ -163,7 +163,7 @@ pub(super) fn stream_at(expr: &SyntaxNode) -> Option<SyntaxNode> {
 /// §11.4.12). It decides whether an operator gives its result a two-state
 /// type and whether a concatenation of such operands reads `0` or `x`
 /// where a select leaves its vector (§11.5.1).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum OperandState {
     /// The element of the type: two-state for `bit`, `byte`, `shortint`,
     /// `int` and `longint`, four-state for the other integral types, and
@@ -182,6 +182,25 @@ pub(crate) enum OperandState {
     /// whose operands hold no bit, which a stream around it ignores alike
     /// (§11.4.14.1).
     Ignored,
+    /// A streaming concatenation with an operand whose size no type gives
+    /// and whose value was not read (§11.4.14), or that operand under a
+    /// `with` range (§11.4.14.4). The vector type of the stream lacks it, so
+    /// a cast or an enclosing stream takes what is known of the width here.
+    /// Also a conditional of unpacked values that was not read, where an arm
+    /// can hold more than the type of the conditional says (§11.4.11).
+    OpenStream(Box<StreamWidth>),
+}
+
+/// A stream before its operands are read (§11.4.14). Each part is an element
+/// and the most there can be of it, from none up. An element has a width of
+/// its own kind, so what a struct holds in a string or a queue adds to the
+/// stream only together with the fixed members of that struct.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct StreamWidth {
+    pub least: u128,
+    /// An unbounded count is represented by `u128::MAX`, enough to fill any
+    /// representable width.
+    pub parts: Vec<(StreamWidth, u128)>,
 }
 
 /// What an expression is: its self-determined type, and its value when it
@@ -211,6 +230,14 @@ impl Evaluated {
         }
     }
 
+    /// A named type or a type reference used as an operand.
+    pub(super) fn from_type(ty: DataType) -> Self {
+        Self {
+            is_type: true,
+            ..Self::new(ty, None)
+        }
+    }
+
     /// Records the state carried forward from the operands.
     pub(crate) fn computed(mut self, two_state: bool) -> Self {
         self.state = OperandState::Computed(two_state);
@@ -225,6 +252,15 @@ impl Evaluated {
         self
     }
 
+    /// Records the width an unread value gives a stream, where the type does
+    /// not say it.
+    pub(super) fn streamed_as(mut self, width: Option<StreamWidth>) -> Self {
+        if let (None, Some(width)) = (&self.value, width) {
+            self.state = OperandState::OpenStream(Box::new(width));
+        }
+        self
+    }
+
     /// Whether the expression gives a two-state type to the result of the
     /// operator it stands in: by its state and its type, and by its value,
     /// since an unknown bit produced under an operator stays seen under the
@@ -232,7 +268,9 @@ impl Evaluated {
     pub(crate) fn operand_two_state(&self) -> bool {
         let known = self.value.as_ref().is_none_or(|value| !value.is_unknown());
         match self.state {
-            OperandState::Typed => self.ty.is_integral() && self.ty.is_two_state() && known,
+            OperandState::Typed | OperandState::OpenStream(_) => {
+                self.ty.is_integral() && self.ty.is_two_state() && known
+            }
             OperandState::Literal => known,
             OperandState::Computed(two_state) => two_state && known,
             OperandState::Ignored => true,
@@ -863,7 +901,8 @@ impl<'a> Evaluator<'a> {
     /// The self-determined type of `expr`: its bit length and signedness,
     /// or `real`, or `string` (IEEE 1364-2005 §5.4.1, Table 5-22; IEEE
     /// 1800-2017 §11.6.1, Table 11-21). The expression need not be constant.
-    /// [`DataType::Error`] when it reports a diagnostic.
+    /// [`DataType::Error`] when it reports a diagnostic, but for a legal cast
+    /// whose value iapyx does not give: the cast writes its type.
     pub fn type_of(&mut self, expr: &SyntaxNode) -> DataType {
         self.type_with_array_target(expr, None)
     }
