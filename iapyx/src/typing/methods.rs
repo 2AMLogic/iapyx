@@ -808,6 +808,31 @@ impl Evaluator<'_> {
         Ok(values)
     }
 
+    /// In the declaration walk, also check braces whose target is an
+    /// unpacked array, such as a row appended to a queue (§7.10.2, §10.10).
+    pub(super) fn check_method_actuals(
+        &mut self,
+        method: Method,
+        receiver: &DataType,
+        call: &MethodCall<'_>,
+    ) -> Result<(), Evaluated> {
+        self.method_argument_count(method, receiver, call)?;
+        for (argument, (formal, _)) in call.arguments().iter().zip(method.formals_of(receiver)) {
+            if formal == Formal::Element
+                && formal.data_type(receiver).array().is_some()
+                && argument
+                    .expr()
+                    .as_ref()
+                    .and_then(ast::Expr::node)
+                    .is_some_and(Self::has_array_concatenation)
+            {
+                self.method_argument(method, receiver, formal, argument, false)
+                    .ok_or_else(Self::poison)?;
+            }
+        }
+        Ok(())
+    }
+
     /// The count of the arguments of the call `call` of `method`, and that
     /// none is empty, told without reading any. `Err` is what was reported.
     pub(crate) fn method_argument_count(

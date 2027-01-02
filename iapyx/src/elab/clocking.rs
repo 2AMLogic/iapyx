@@ -58,7 +58,7 @@ impl Elaborator<'_> {
         let site = plan::Site {
             reference: Some(binding.loc),
             in_specparam: false,
-            declaration: &|_| None,
+            declaration: &|_, _| None,
         };
         let (ty, found) =
             self.clockvar_query(binding.plan_scope, site, hierarchical, |evaluator| {

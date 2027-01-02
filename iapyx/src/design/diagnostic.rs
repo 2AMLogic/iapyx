@@ -149,153 +149,60 @@ impl Code {
     }
 }
 
-/// A section of the language, by the clauses of the standards that
-/// define it. Every unsupported construct is reported under its section,
-/// so the gaps of elaboration can be counted by section.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub enum Section {
-    Literals,
-    Expressions,
-    Typing,
-    SystemCalls,
-    Nets,
-    Variables,
-    Arrays,
-    DynamicArrays,
-    AggregateTypes,
-    ImplicitNets,
-    Hierarchy,
-    InstanceArrays,
-    Ports,
-    Parameters,
-    Generate,
-    Names,
-    ContinuousAssign,
-    ProceduralAssign,
-    SvAssignments,
-    Processes,
-    Statements,
-    LocalDeclarations,
-    SvStatements,
-    TasksFunctions,
-    Gates,
-    Udps,
-    Specify,
-    TimeScales,
-    Packages,
-    Interfaces,
-    Programs,
-    Classes,
-    Checkers,
-    Assertions,
-    Clocking,
-    Coverage,
-    Constraints,
-    Config,
-    Bind,
-    Dpi,
-    SvExpressions,
-    Macros,
-    Attributes,
+spelled_enum! {
+    /// A section of the language, by the clauses of the standards that
+    /// define it. Every unsupported construct is reported under its section,
+    /// so the gaps of elaboration can be counted by section. The spelling of
+    /// a section is the key the coverage table names it by.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+    pub enum Section: id, pub from_id {
+        Literals => "literals",
+        Expressions => "expressions",
+        Typing => "typing",
+        SystemCalls => "system_calls",
+        Nets => "nets",
+        Variables => "variables",
+        Arrays => "arrays",
+        DynamicArrays => "dynamic_arrays",
+        AggregateTypes => "aggregate_types",
+        ImplicitNets => "implicit_nets",
+        Hierarchy => "hierarchy",
+        InstanceArrays => "instance_arrays",
+        Ports => "ports",
+        Parameters => "parameters",
+        Generate => "generate",
+        Names => "names",
+        ContinuousAssign => "continuous_assign",
+        ProceduralAssign => "procedural_assign",
+        SvAssignments => "sv_assignments",
+        Processes => "processes",
+        Statements => "statements",
+        LocalDeclarations => "local_declarations",
+        SvStatements => "sv_statements",
+        TasksFunctions => "tasks_functions",
+        Gates => "gates",
+        Udps => "udps",
+        Specify => "specify",
+        TimeScales => "time_scales",
+        Packages => "packages",
+        Interfaces => "interfaces",
+        Programs => "programs",
+        Classes => "classes",
+        Checkers => "checkers",
+        Assertions => "assertions",
+        Clocking => "clocking",
+        Coverage => "coverage",
+        Constraints => "constraints",
+        Config => "config",
+        Bind => "bind",
+        Dpi => "dpi",
+        SvExpressions => "sv_expressions",
+        Macros => "macros",
+        Attributes => "attributes",
+    }
 }
 
 impl Section {
-    /// Every section, in the order of the coverage table.
-    pub const ALL: &[Section] = &[
-        Section::Literals,
-        Section::Expressions,
-        Section::Typing,
-        Section::SystemCalls,
-        Section::Nets,
-        Section::Variables,
-        Section::Arrays,
-        Section::DynamicArrays,
-        Section::AggregateTypes,
-        Section::ImplicitNets,
-        Section::Hierarchy,
-        Section::InstanceArrays,
-        Section::Ports,
-        Section::Parameters,
-        Section::Generate,
-        Section::Names,
-        Section::ContinuousAssign,
-        Section::ProceduralAssign,
-        Section::SvAssignments,
-        Section::Processes,
-        Section::Statements,
-        Section::LocalDeclarations,
-        Section::SvStatements,
-        Section::TasksFunctions,
-        Section::Gates,
-        Section::Udps,
-        Section::Specify,
-        Section::TimeScales,
-        Section::Packages,
-        Section::Interfaces,
-        Section::Programs,
-        Section::Classes,
-        Section::Checkers,
-        Section::Assertions,
-        Section::Clocking,
-        Section::Coverage,
-        Section::Constraints,
-        Section::Config,
-        Section::Bind,
-        Section::Dpi,
-        Section::SvExpressions,
-        Section::Macros,
-        Section::Attributes,
-    ];
-
-    /// The key the coverage table names the section by.
-    pub fn id(self) -> &'static str {
-        match self {
-            Section::Literals => "literals",
-            Section::Expressions => "expressions",
-            Section::Typing => "typing",
-            Section::SystemCalls => "system_calls",
-            Section::Nets => "nets",
-            Section::Variables => "variables",
-            Section::Arrays => "arrays",
-            Section::DynamicArrays => "dynamic_arrays",
-            Section::AggregateTypes => "aggregate_types",
-            Section::ImplicitNets => "implicit_nets",
-            Section::Hierarchy => "hierarchy",
-            Section::InstanceArrays => "instance_arrays",
-            Section::Ports => "ports",
-            Section::Parameters => "parameters",
-            Section::Generate => "generate",
-            Section::Names => "names",
-            Section::ContinuousAssign => "continuous_assign",
-            Section::ProceduralAssign => "procedural_assign",
-            Section::SvAssignments => "sv_assignments",
-            Section::Processes => "processes",
-            Section::Statements => "statements",
-            Section::LocalDeclarations => "local_declarations",
-            Section::SvStatements => "sv_statements",
-            Section::TasksFunctions => "tasks_functions",
-            Section::Gates => "gates",
-            Section::Udps => "udps",
-            Section::Specify => "specify",
-            Section::TimeScales => "time_scales",
-            Section::Packages => "packages",
-            Section::Interfaces => "interfaces",
-            Section::Programs => "programs",
-            Section::Classes => "classes",
-            Section::Checkers => "checkers",
-            Section::Assertions => "assertions",
-            Section::Clocking => "clocking",
-            Section::Coverage => "coverage",
-            Section::Constraints => "constraints",
-            Section::Config => "config",
-            Section::Bind => "bind",
-            Section::Dpi => "dpi",
-            Section::SvExpressions => "sv_expressions",
-            Section::Macros => "macros",
-            Section::Attributes => "attributes",
-        }
-    }
-
     /// What the section holds.
     pub fn label(self) -> &'static str {
         match self {
@@ -371,7 +278,7 @@ impl Section {
             Section::Arrays => "IEEE 1364-2005 clause 3; IEEE 1800 §6.7",
             Section::DynamicArrays => "IEEE 1800 §6.7",
             Section::AggregateTypes => "IEEE 1800 clause 6",
-            Section::ImplicitNets => "IEEE 1364-2005 clause 3; IEEE 1800 §6.10",
+            Section::ImplicitNets => "IEEE 1364-2005 §4.5, IEEE 1800 §6.10",
             Section::Hierarchy => "IEEE 1364-2005 §12.1; IEEE 1800 clause 23",
             Section::InstanceArrays => {
                 "IEEE 1364-2005 clauses 7, 8, §12.1; IEEE 1800 clauses 23, 28, 29"
@@ -418,17 +325,6 @@ impl Section {
 impl fmt::Display for Section {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.id())
-    }
-}
-
-impl Section {
-    /// The section an unsupported construct was named by, when the name
-    /// is one of the table's keys.
-    pub fn from_id(id: &str) -> Option<Section> {
-        Section::ALL
-            .iter()
-            .copied()
-            .find(|section| section.id() == id)
     }
 }
 

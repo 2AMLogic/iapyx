@@ -274,10 +274,10 @@ pub(super) enum ValueProbe {
     SkippedOperand,
 }
 
-/// A read of a syntax node within the two contexts of one mixed `inside`
-/// selector. Keep the context and the kind of scope/read in the key.
+/// A read shared across contexts of one mixed `inside` selector or one
+/// pattern entry. Keep the integral context and kind of scope in the key.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-pub(super) struct SelectorRead {
+pub(super) struct SharedRead {
     pub range: TextRange,
     pub context: Context,
     pub want: bool,
@@ -286,7 +286,7 @@ pub(super) struct SelectorRead {
     pub in_type_reference: bool,
 }
 
-pub(super) type SelectorReads = Rc<RefCell<HashMap<SelectorRead, Vec<(SyntaxNode, Evaluated)>>>>;
+pub(super) type SharedReads = Rc<RefCell<HashMap<SharedRead, Vec<(SyntaxNode, Evaluated)>>>>;
 
 /// A path lookup shared with a lazy elaboration resolver for the duration
 /// of the lookup. The resolver can report a cycle at the name and signal
@@ -666,6 +666,15 @@ impl PatternOrigin {
     }
 }
 
+/// An unpacked array target travels only through the assignment-like
+/// operands of an expression (§10.8). Its elements each have their own
+/// self-determined width (§10.10).
+#[derive(Clone, Copy)]
+pub(super) struct ArrayTarget<'a> {
+    pub ty: &'a DataType,
+    pub origin: PatternOrigin,
+}
+
 /// An assignment pattern or allocation that takes its type from the target.
 enum Top {
     Pattern(ast::AssignPattern),
@@ -779,9 +788,9 @@ pub struct Evaluator<'a> {
     /// no scope resolves a function of a class yet.
     pub(super) resolved_formals: Rc<RefCell<ResolvedFormals>>,
     pub(super) checking_body_declarations: bool,
-    /// Shared only while reading a mixed `inside` selector. A new function
+    /// Shared only within one selector or pattern entry. A new function
     /// frame has its own values and must never reuse these reads.
-    pub(super) selector_reads: Option<SelectorReads>,
+    pub(super) shared_reads: Option<SharedReads>,
     pub(super) function_returns: Cow<'a, FunctionReturnTypes>,
     pub(crate) options: Options,
 }
@@ -832,7 +841,7 @@ impl<'a> Evaluator<'a> {
             checked_body_declarations: Rc::default(),
             resolved_formals: Rc::default(),
             checking_body_declarations: false,
-            selector_reads: None,
+            shared_reads: None,
             function_returns: scope
                 .declaring_scope()
                 .unwrap_or(scope)
@@ -942,7 +951,7 @@ impl<'a> Evaluator<'a> {
         let Some(target) = target else {
             return self.eval(expr, SELF, true).value;
         };
-        let result = self.assignment_source(expr, Context::of_target(target), true);
+        let result = self.assignment_source(expr, Some(target), true, origin);
         if result.incompatible_assignment(target, true) {
             self.cannot_take(expr.text_range(), expr.text(), &result.ty, target);
             return None;
@@ -951,18 +960,25 @@ impl<'a> Evaluator<'a> {
     }
 
     /// Read the source of an assignment or of an assignment-like context
-    /// (IEEE 1800-2017 §10.8) whose target gives `ctx`. A streaming
+    /// (IEEE 1800-2017 §10.8). An array target makes braces an unpacked
+    /// array concatenation (§10.10). A streaming
     /// concatenation at the top of `expr`, through any parentheses, does not
     /// extend as an integral value does: in a wider target it is
     /// left-justified and filled with zeros on the right (§11.4.14). Any
     /// other expression is read by [`Self::eval`].
-    pub(crate) fn assignment_source(
+    pub(super) fn assignment_source(
         &mut self,
         expr: &SyntaxNode,
-        ctx: Context,
+        target: Option<&DataType>,
         want: bool,
+        origin: PatternOrigin,
     ) -> Evaluated {
-        let mut evaluated = self.with_stream_source(expr, |this| this.eval(expr, ctx, want));
+        let ctx = target.map_or(SELF, Context::of_target);
+        let array = target
+            .filter(|ty| ty.array().is_some())
+            .map(|ty| ArrayTarget { ty, origin });
+        let mut evaluated =
+            self.with_stream_source(expr, |this| this.eval_in(expr, ctx, want, array));
         let Some(target) = ctx.width else {
             return evaluated;
         };
@@ -1041,7 +1057,7 @@ impl<'a> Evaluator<'a> {
         if self.pattern_or_new(expr, Some(target), false).is_some() {
             return;
         }
-        let result = self.assignment_source(expr, Context::of_target(target), false);
+        let result = self.assignment_source(expr, Some(target), false, PatternOrigin::Expression);
         if result.incompatible_assignment(target, false) {
             self.cannot_take(expr.text_range(), expr.text(), &result.ty, target);
         }
@@ -1206,7 +1222,7 @@ impl<'a> Evaluator<'a> {
             checked_body_declarations: Rc::clone(&self.checked_body_declarations),
             resolved_formals: Rc::clone(&self.resolved_formals),
             checking_body_declarations: self.checking_body_declarations,
-            selector_reads: None,
+            shared_reads: None,
             function_returns: Cow::Borrowed(
                 scope
                     .declaring_scope()
@@ -1226,7 +1242,7 @@ impl<'a> Evaluator<'a> {
         constant_scope: &dyn Resolver,
         body: impl FnOnce(&mut Evaluator<'_>) -> T,
     ) -> T {
-        let selector_reads = self.selector_reads.clone();
+        let shared_reads = self.shared_reads.clone();
         let (queue_last, queue_constant) = (self.queue_last, self.queue_constant);
         let (value_probe, untaken) = (self.value_probe, self.untaken);
         let (pops, iterator) = (self.pops, self.iterator);
@@ -1238,7 +1254,7 @@ impl<'a> Evaluator<'a> {
         let pattern_origin = self.pattern_origin;
         let mut inner = self.in_scope(scope);
         inner.constant_scope = constant_scope;
-        inner.selector_reads = selector_reads;
+        inner.shared_reads = shared_reads;
         inner.queue_last = queue_last;
         inner.queue_constant = queue_constant;
         inner.value_probe = value_probe;
@@ -1282,7 +1298,7 @@ impl<'a> Evaluator<'a> {
     pub(super) fn in_constant_scope(&mut self) -> Evaluator<'_> {
         let in_elaboration_constant = self.in_elaboration_constant;
         let in_type_reference = self.in_type_reference;
-        let selector_reads = self.selector_reads.clone();
+        let shared_reads = self.shared_reads.clone();
         // The types elaboration resolved hold in a constant expression too,
         // as in the `$bits(u.bus)` of a replication count (§20.6.2).
         let (hierarchical, fixed_slices) = (self.hierarchical, self.fixed_slices);
@@ -1292,7 +1308,7 @@ impl<'a> Evaluator<'a> {
         inner.hierarchical = hierarchical;
         inner.fixed_slices = fixed_slices;
         inner.in_elaboration_constant = in_elaboration_constant;
-        inner.selector_reads = selector_reads;
+        inner.shared_reads = shared_reads;
         inner.in_type_reference = in_type_reference;
         inner.queue_last = queue_last;
         inner.queue_constant = queue_constant;

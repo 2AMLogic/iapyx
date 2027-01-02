@@ -1,0 +1,3 @@
+| Construct | Icarus Verilog 13.0 | Verilator 5.054 | iapyx | Clause |
+|---|---|---|---|---|
+| In both languages, drive `{n, w[n]}` or `{n, w[n +: 1]}` by continuous assignment, or connect a two-bit output to `{n, w[n]}`. Only `wire [1:0] w;` is explicit. | Rejects all three. | Accepts all three. | Declares the scalar `n` at the first operand and rejects its runtime value at the index or base. | IEEE 1364-2005 §6.1 and IEEE 1800-2017 A.8.5 require a constant select on a driven net. Tested on 2027-01-01 in `tests/elaboration_differential/implicit_nets_of_operands.rs::a_driven_select_cannot_read_the_value_of_an_implicit_net`. |

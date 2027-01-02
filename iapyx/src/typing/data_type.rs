@@ -769,30 +769,16 @@ impl DataType {
         }
     }
 
-    /// The type with no bound on any of its unpacked queue dimensions, or
-    /// `None` when none has a bound. Types that match may differ in these
-    /// bounds (IEEE 1800-2017 §7.10), so a value they share is read without
-    /// them and then converted to each.
-    pub(crate) fn without_queue_bounds(&self) -> Option<DataType> {
-        let DataType::Array(array) = self else {
-            return None;
-        };
-        let element = array.element.without_queue_bounds();
-        let bounded =
-            |dim: &ArrayDimension| matches!(dim, ArrayDimension::Queue { bound: Some(_) });
-        if element.is_none() && !array.dims.iter().any(bounded) {
-            return None;
-        }
-        let mut array = array.clone();
-        if let Some(element) = element {
-            *array.element = element;
-        }
-        for dim in &mut array.dims {
-            if bounded(dim) {
-                *dim = ArrayDimension::Queue { bound: None };
-            }
-        }
-        Some(DataType::Array(array))
+    /// Matching array types can have different queue bounds (§7.10).
+    /// Include every queue dimension, even through a typedef.
+    pub(super) fn queue_bounds(&self) -> impl Iterator<Item = Option<i128>> + '_ {
+        self.array()
+            .into_iter()
+            .flat_map(|array| array.shape().0)
+            .filter_map(|dim| match dim {
+                ArrayDimension::Queue { bound } => Some(*bound),
+                _ => None,
+            })
     }
 
     /// An unmatched member of this type can require recursive application
@@ -884,14 +870,13 @@ impl DataType {
         {
             return true;
         }
-        // A chandle, an event or a void takes only its own type, with or
-        // without a value (IEEE 1800-2017 §6.14), and a value of type
-        // `void`, the call of a function declared `void` or a cast to
-        // `void`, gives no other type a value (§13.4).
-        if (matches!(self, DataType::Chandle | DataType::Event | DataType::Void)
-            || *source == DataType::Void)
-            && !matches!(*source, DataType::Named(_))
-            && *source != *self
+        // A chandle and an event can only be assigned within their own
+        // type, even when no value is read (§6.14, §15.5). A void call
+        // or cast gives no other type a value (§13.4).
+        let exclusive = |ty: &Self| matches!(ty, Self::Chandle | Self::Event | Self::Void);
+        if (exclusive(self) || exclusive(source))
+            && !matches!(source, Self::Named(_))
+            && self != source
         {
             return true;
         }

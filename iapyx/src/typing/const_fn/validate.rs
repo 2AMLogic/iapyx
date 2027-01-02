@@ -1688,11 +1688,11 @@ fn check_named(
     at_site: bool,
     values: bool,
 ) -> Result<(), BodyError> {
-    if values && path.is_system() {
-        // A system call names no declaration, and a call tree that is not
-        // run reads it for a value.
+    if path.is_system() {
+        // A bare system function follows the same rules as a call with
+        // parentheses. Only the evaluator needs its value in a body it runs.
         let name = path.name().unwrap_or_default();
-        check_system_call(name, path.syntax().text_range(), access, true)
+        check_system_call(name, path.syntax().text_range(), access, values)
     } else {
         check_path(path.syntax(), access, locals, scope, at_site)
     }
@@ -1781,7 +1781,7 @@ fn check_name(
         }
         message
     } else {
-        match scope.constant_name(name) {
+        match scope.constant_name_at(name, node.text_range()) {
             ConstantName::Variable if access.reads_value() => {
                 if enum_type_query(node, name, scope) {
                     return Ok(());

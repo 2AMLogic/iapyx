@@ -134,6 +134,11 @@ pub struct Definition {
     /// Identifier keys for the objects visible from the port list.
     port_names: Vec<String>,
     ports: Option<ast::PortList>,
+    pub(super) header_ports: (
+        Vec<crate::design::Port>,
+        Vec<(usize, super::PortExpression)>,
+    ),
+    pub(super) port_diagnostics: Vec<Diagnostic>,
     /// The items of the body, in order.
     pub items: Vec<Item>,
     pub(super) time_scale: Option<TimeScale>,
@@ -275,6 +280,8 @@ pub struct Scope {
     pub genvars: Vec<String>,
     /// Names declared directly in this scope, stored by their identifier keys.
     pub declared_names: std::collections::HashSet<String>,
+    /// First use declaring each implicit scalar in this scope.
+    implicit_nets: BTreeMap<String, Loc>,
     /// The processes (`initial`, `always`, `final`) declared directly in
     /// this scope, their nodes.
     pub processes: Vec<iapyx_syntax::SyntaxNode>,
@@ -407,6 +414,7 @@ pub struct Plan {
     pub diagnostics: Vec<Diagnostic>,
     /// The time precisions the sources declare.
     pub time_precisions: Vec<Scale>,
+    default_nettypes: Vec<super::NetTypeHistory>,
 }
 
 /// Parses nothing and elaborates everything: the definitions of `files`, and
@@ -419,6 +427,15 @@ pub(super) fn build(files: Vec<SourceFile>, top: Option<&str>) -> Plan {
 }
 
 impl Plan {
+    /// The default net type at an offset, initially wire in each unit.
+    pub(super) fn default_nettype_at(
+        &self,
+        file: usize,
+        offset: u32,
+    ) -> Option<crate::design::NetType> {
+        self.default_nettypes[file].at(offset)
+    }
+
     /// Builds the hierarchy from the caller's selected root definitions.
     pub(crate) fn resolve_roots(mut self, roots: &[usize]) -> Self {
         hierarchy::run(&mut self, roots);
@@ -434,12 +451,19 @@ impl Plan {
             roots: Vec::new(),
             diagnostics: Vec::new(),
             time_precisions: Vec::new(),
+            default_nettypes: Vec::new(),
         };
         let timing: Vec<_> = design
             .files
             .iter()
             .enumerate()
             .map(|(file, source)| {
+                let changes = super::DeclarationReader {
+                    file,
+                    diagnostics: &mut design.diagnostics,
+                }
+                .collect_default_nettypes(&source.parse.syntax());
+                design.default_nettypes.push(changes);
                 timing::UnitTiming::collect(
                     &source.parse.syntax(),
                     file,
@@ -517,11 +541,21 @@ impl Plan {
                 has_parameter_ports: false,
                 port_names: Vec::new(),
                 ports: None,
+                header_ports: Default::default(),
+                port_diagnostics: Vec::new(),
                 items: Vec::new(),
                 time_scale: None,
                 time_diagnostics: Vec::new(),
             };
-            if kind != DefinitionKind::Primitive {
+            if kind == DefinitionKind::Primitive {
+                definition.header_ports.0 =
+                    super::udp::planned_ports(&ast::UdpDecl::from_syntax(node), file);
+            } else {
+                definition.header_ports = super::DeclarationReader {
+                    file,
+                    diagnostics: &mut definition.port_diagnostics,
+                }
+                .header_ports(&ast::ModuleDecl::from_syntax(node.clone()));
                 definition.time_scale = timing[file].module(
                     &ast::ModuleDecl::from_syntax(node.clone()),
                     file,
@@ -859,6 +893,6 @@ pub(super) fn specparam_order_error(
         .then(|| format!("`{name}` is used before its specparam declaration"))
 }
 
-fn loc(file: usize, range: TextRange) -> Loc {
+pub(super) fn loc(file: usize, range: TextRange) -> Loc {
     Loc::new(file as u32, range.start.as_usize(), range.end.as_usize())
 }
