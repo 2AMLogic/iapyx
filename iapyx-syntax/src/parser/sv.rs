@@ -2261,6 +2261,11 @@ impl<'s> Parser<'s> {
             if !self.eat(COMMA) {
                 break;
             }
+            // Each `,` of an assignment pattern has an entry after it
+            // (IEEE 1800-2017 A.6.7.1).
+            if !pattern && self.at(RBRACE) {
+                self.error("expected an assignment pattern entry after `,`, found `}`");
+            }
         }
         let closed = self.expect(RBRACE);
         self.complete(mark);
