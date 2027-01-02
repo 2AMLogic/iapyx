@@ -662,6 +662,69 @@ fn a_bad_default_nettype_is_reported_once_and_keeps_the_previous_default() {
     );
 }
 
+/// `default_nettype` can be used only outside of design elements (IEEE
+/// 1800-2017 §22.8). The command reports one inside a module once, where
+/// it is written: in the file included there, or in the macro that holds
+/// it. The default before the module stays in effect.
+#[test]
+fn a_default_nettype_inside_a_module_is_reported_where_it_is_written() {
+    let sources = Sources::new("default-nettype-placement");
+    sources
+        .write(
+            "top.sv",
+            concat!(
+                "`default_nettype none\n",
+                "module top;\n",
+                "`include \"strict.svh\"\n",
+                "  assign x = 1;\n",
+                "endmodule\n",
+            ),
+        )
+        .write(
+            "strict.svh",
+            "// every net is declared\n`default_nettype wire\n",
+        )
+        .write(
+            "macro.sv",
+            concat!(
+                "`define LOOSE `default_nettype wire\n",
+                "module top;\n",
+                "  `LOOSE\n",
+                "  assign x = 1;\n",
+                "endmodule\n",
+            ),
+        )
+        .write(
+            "outside.sv",
+            "`include \"strict.svh\"\nmodule top; assign x = 1; endmodule `default_nettype none\n",
+        );
+    let run = sources.iapyx(&["top.sv"]);
+    assert_eq!(run.status, REJECTED);
+    assert_eq!(
+        run.lines(),
+        [
+            "strict.svh:2:1: error: `default_nettype` is not allowed inside the module `top`",
+            "top.sv:4:10: error: `x` is not declared, and `default_nettype none` forbids an implicit net",
+        ],
+        "{}",
+        run.stderr
+    );
+    for args in [&["macro.sv"][..], &["--verilog", "macro.sv"]] {
+        let run = sources.iapyx(args);
+        assert_eq!(run.status, REJECTED);
+        assert_eq!(
+            run.lines()[0],
+            "macro.sv:1:15: error: `default_nettype` is not allowed inside the module `top`",
+            "{}",
+            run.stderr
+        );
+        assert_eq!(run.lines().len(), 3, "{}", run.stderr);
+    }
+    let run = sources.iapyx(&["outside.sv"]);
+    assert_eq!(run.status, ACCEPTED, "{}", run.stderr);
+    assert!(run.lines().is_empty(), "{}", run.stderr);
+}
+
 #[test]
 fn default_nettype_errors_in_separate_expansions_are_distinct() {
     let sources = Sources::new("default-nettype-expansions");

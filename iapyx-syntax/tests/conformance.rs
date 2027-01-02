@@ -1831,6 +1831,84 @@ fn an_assignment_to_a_left_hand_side_in_parentheses_is_refused_as_the_references
     );
 }
 
+/// Closing labels: the name of the probe, its text, and whether this parser,
+/// Icarus Verilog and Verilator read it. The label is one identifier (IEEE
+/// 1800 A.1.2, A.5.1), so a scoped name and a keyword are refused.
+/// Verilator takes the keyword `new` for an identifier here.
+const END_LABEL_PROBES: &[(&str, &str, [bool; 3])] = &[
+    (
+        "a scoped label of a primitive",
+        "primitive inv(output o, input i); table 0 : 1; 1 : 0; endtable\n\
+         endprimitive : inv::wrong\n\
+         module top(input i, output o); inv u(o, i); endmodule\n",
+        [false, false, false],
+    ),
+    (
+        "a keyword as the label of a primitive",
+        "primitive \\new (output o, input i); table 0 : 1; 1 : 0; endtable\n\
+         endprimitive : new\n\
+         module top(input i, output o); \\new u(o, i); endmodule\n",
+        [false, false, true],
+    ),
+    (
+        "an escaped keyword as the label of a primitive",
+        "primitive \\new (output o, input i); table 0 : 1; 1 : 0; endtable\n\
+         endprimitive : \\new \n\
+         module top(input i, output o); \\new u(o, i); endmodule\n",
+        [true, true, true],
+    ),
+    (
+        "an escaped `::` in the label of a primitive",
+        "primitive \\inv::wrong (output o, input i); table 0 : 1; 1 : 0; endtable\n\
+         endprimitive : \\inv::wrong \n\
+         module top(input i, output o); \\inv::wrong u(o, i); endmodule\n",
+        [true, true, true],
+    ),
+    (
+        "a scoped label of a module",
+        "module top; endmodule : top::wrong\n",
+        [false, false, false],
+    ),
+    (
+        "a scoped label of a function",
+        "module top; function void f(); endfunction : f::wrong\nendmodule\n",
+        [false, false, false],
+    ),
+    (
+        "the label of a constructor",
+        "module top; class c; function new(); endfunction : new endclass endmodule\n",
+        [true, true, true],
+    ),
+];
+
+#[test]
+fn a_closing_label_is_one_identifier_as_the_references_part() {
+    for &(name, source, [ours, _, _]) in END_LABEL_PROBES {
+        let parsed = iapyx_syntax::parse_systemverilog(source);
+        assert_eq!(parsed.is_ok(), ours, "{name}: {}", parsed.render("t.sv"));
+    }
+    let (Some(iverilog), Some(verilator)) = (iverilog(), verilator()) else {
+        eprintln!("skipped: Icarus Verilog or Verilator is not on PATH");
+        assert!(env::var_os("IAPYX_REQUIRE_ORACLES").is_none());
+        return;
+    };
+    let scratch = Scratch::new("iapyx-syntax-conformance", "end-label");
+    for (index, &(name, source, [_, icarus_reads, verilator_reads])) in
+        END_LABEL_PROBES.iter().enumerate()
+    {
+        let file = scratch.path().join(format!("probe{index}.sv"));
+        fs::write(&file, source).unwrap();
+        let icarus = probe_icarus(&iverilog, scratch.path(), &file);
+        let verilator = probe_verilator(&verilator, scratch.path(), &file);
+        assert_eq!(icarus.parsed(), icarus_reads, "{name}: Icarus {icarus:?}");
+        assert_eq!(
+            verilator.parsed(),
+            verilator_reads,
+            "{name}: Verilator {verilator:?}"
+        );
+    }
+}
+
 /// `Some(true)` when `source` parses as IEEE 1800 without a diagnostic;
 /// `Some(false)` when it parses after the oracle's preprocessor; `None`
 /// when it does not. The preprocessed text is written to a file in

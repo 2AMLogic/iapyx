@@ -156,6 +156,7 @@ table, under a heading that names the row: `What is not elaborated` and
 - a cast to a real type reads the same way, and a string by its bytes, the unsigned constant it stands for (IEEE 1364-2005 §2.6.1; IEEE 1800 §6.24.1);
 - the typing layer's evaluator reads an unknown bit the same way (#524).
 - A cast to `real` or to `string` of an aggregate and a cast to `string` of a real are errors at the operand, and so is a value of the string type as the operand of a size cast, whose operand is an integral expression.
+- An explicit cast of an unpacked array or struct to a matching or equivalent type gives the value an assignment to that type would store (IEEE 1800 §6.22.2, §6.24.1). A `const'` cast preserves the operand's type and value. The evaluator reports bit-stream casts of unpacked arrays or structs and casts between kinds of array as not elaborated yet.
 - General process expression typing remains open.
 - The conversions of a `shortreal`, `$shortrealtobits` and `$bitstoshortreal`, are read by the typing layer's evaluator wherever a constant expression stands (IEEE 1800-2017 §20.4), an integral argument of the first rounded to single precision once. Neither reference reads them, so no differential case compares them; [Where the references disagree](#where-the-references-disagree) records what each does.
 - A unary and a binary operator (IEEE 1364-2005 §5.1; IEEE 1800 §11.4.2 to §11.4.10) is read by the typing layer's evaluator in each of those places as well, whole and with each operand of it (#517): the operands take the width and the signedness the context gives them (§11.8.2, Table 11-21), `!` reads the truth of a real, 0 for a NaN and an infinity and 1 for a zero real, and of a string (§11.4.9, Table 11-21), a string literal is the packed constant of its characters (§5.9), and two strings or a string and a string literal compare in lexicographic order (§6.16, Table 6-9).
@@ -201,6 +202,7 @@ table, under a heading that names the row: `What is not elaborated` and
 - `tests/elaboration_differential.rs::an_indexed_part_select_with_a_negative_width_is_rejected_as_verilator_rejects_it`
 - `tests/elaboration.rs::size_casts_are_read_by_the_typing_layer_where_a_constant_is_read`
 - `tests/elaboration.rs::casts_the_elaborator_did_not_read_are_read_by_the_typing_layer`
+- `tests/elaboration.rs::a_cast_to_an_equivalent_unpacked_type_is_read_where_a_constant_is_read`
 - `tests/elaboration.rs::casts_and_the_sign_functions_report_invalid_uses_as_the_typing_layer_does`
 - `tests/elaboration.rs::sign_functions_are_read_by_the_typing_layer_where_a_constant_is_read`
 - `tests/elaboration.rs::a_function_input_is_no_size_of_a_size_cast`
@@ -465,6 +467,9 @@ table, under a heading that names the row: `What is not elaborated` and
 - `tests/elaboration_coverage.rs::implicit_nets`
 - `tests/elaboration.rs::implicit_nets_are_declared_where_a_connection_or_an_assignment_needs_one`
 - `tests/elaboration.rs::timescale_and_default_nettype_apply_from_where_they_stand`
+- `tests/elaboration.rs::a_default_nettype_inside_a_module_is_reported_and_changes_nothing`
+- `tests/elaboration.rs::a_default_nettype_inside_an_element_without_a_name_is_reported`
+- `tests/elaboration.rs::a_default_nettype_inside_a_primitive_is_reported_in_systemverilog_alone`
 - `tests/elaboration.rs::the_plan_and_connection_use_the_directives_of_their_compilation_unit`
 - `tests/elaboration.rs::an_operand_of_a_connection_or_of_a_driven_concatenation_declares_an_implicit_net`
 - `tests/elaboration.rs::every_use_of_an_implicit_net_names_the_one_net_of_the_default_type`
@@ -1482,6 +1487,7 @@ table, under a heading that names the row: `What is not elaborated` and
 - A user-defined primitive (IEEE 1364-2005 clause 8; IEEE 1800 clause 29) is held by the design, `Udp`, where its body was reported as not elaborated yet: the name of its output, which is the first port, whether that output is declared `reg`, which makes a sequential primitive, the names of its inputs in order, the first value its `initial` statement gives the output, and the rows of its table, each with a symbol per input, the current state of a sequential row and what the row gives the output, a level or `-` for no change. `Design::udps` lists the primitives, `Design::udp` gives the one a definition declares and `Design::udp_text` writes it back. An instance of one connects its terminals by position, with its delay and its drive strength, or by the primitive's own port names, `.o(o)` and `.o`, which the grammar of `udp_instance` does not write and both pinned references read.
 - The delay of an instance, its `delay2` (IEEE 1800 A.2.2.3, A.5.4), is held on the instance, `design::Instance::delay`, resolved in the instantiating scope, and is no parameter override, whether the parser read it as a delay or, `#(5)` and `#(3, 4)`, as the values of a parameter value assignment. It is one value, or the rise and fall values; `#()` gives none. Three values or more, a named entry, a data type and a second `#` are errors with the code `udp`, reported once for the statement. Where the references disagree on a form, five files named `1118-*` under `docs/elaboration-coverage/disagreements/` record it.
 - Both headers are read: `output [reg] name` and `input name` in the list of the header, and a list of port names followed by `output [reg] name ;`, `input name {, name} ;` and `reg name ;`, in any order.
+- In SystemVerilog the optional label after `endprimitive` must repeat the primitive's name (A.5.1). Only the header determines the order of its terminals.
 - The rules of the clause are errors with the code `udp`, where they stand, and a primitive a rule leaves without a known output or input is held by none; another is held with the rows that could be read. A rule is not a gap: the design stays complete and is not run for the errors.
   - A primitive has an output and at least one input: an empty list of ports, which Verilator 5.054 reads, and an output alone.
   - The output is the first port and the only one: a first port declared `input`, a second `output` and an `input reg`.
@@ -1505,6 +1511,7 @@ table, under a heading that names the row: `What is not elaborated` and
 - `tests/elaboration_coverage.rs::udps`
 - `tests/elaboration.rs::a_user_defined_primitive_is_held_with_its_ports_its_initial_value_and_its_table`
 - `tests/elaboration.rs::the_rules_of_a_user_defined_primitive_are_errors_with_the_code_udp`
+- `tests/elaboration_differential/user_defined_primitives.rs::user_defined_primitives_are_read_as_both_references_read_them`
 - `tests/elaboration.rs::the_rows_of_a_user_defined_primitive_that_disagree_are_errors_with_the_code_udp`
 - `tests/elaboration_differential/user_defined_primitives.rs::rows_that_disagree_are_read_by_both_references_and_reported_here`
 - `tests/elaboration.rs::udp_arrays_bind_terminals_in_the_instantiating_scope`
@@ -1812,6 +1819,7 @@ table, under a heading that names the row: `What is not elaborated` and
 **What is not elaborated**
 
 - A static cast in a process or a continuous assignment is held, `ExprKind::Cast` with the size, the signing, `const` or the type it writes (IEEE 1800 §6.24.1), a size read with the parameters of the instance. A cast to a type the design does not hold, including a typedef name, is reported as not elaborated yet. A cast of an unpacked array or struct to an integral type is also reported as not elaborated yet.
+- A constant expression can read a `const'` cast of an unpacked array or struct. In a process, the elaborator reports the cast as unsupported when it knows the operand's type immediately. A hierarchical name defers that check. With `int a[2], b[2];` in `top`, it reports `initial a = const'(b);` but accepts `initial a = const'(top.b);`.
 - Every other expression of IEEE 1800 in a process expression, `inside`, `matches`, patterns, streaming concatenation, `new`, tagged unions, postfix and `dist`, and `let`.
 - A constant expression reads a cast, `inside` and a streaming concatenation through the typing layer (the row of the expressions says where).
 

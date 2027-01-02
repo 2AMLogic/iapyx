@@ -4003,6 +4003,288 @@ fn default_nettype_none_reaches_the_files_after_it_as_icarus_reads_it() {
     }
 }
 
+/// What Icarus Verilog 13.0 says of a `default_nettype` inside a module, an
+/// interface or a program.
+const NETTYPE_IN_A_MODULE: &str = "`default_nettype directives must appear";
+/// What Verilator 5.054 says of a name that `default_nettype none` leaves
+/// without a net.
+const NETTYPE_NONE_IN_EFFECT: &str = "implicit disabled with `default_nettype";
+
+/// `default_nettype` "can be used only outside of design elements" (IEEE
+/// 1800-2017 §22.8). Icarus Verilog 13.0 refuses one inside a module, an
+/// interface or a program, wherever the element holds it, and so does the
+/// resolver. Verilator 5.054 accepts each and reads the directive from
+/// where it stands: it declares the net that a `none` before the module
+/// forbids, and refuses the net that a `none` inside the module or inside
+/// an earlier one forbids, where the resolver leaves the default as it
+/// was.
+#[test]
+fn default_nettype_inside_a_module_follows_the_standard_as_icarus_reads_it() {
+    let module = &["`default_nettype` is not allowed inside the module `top`"][..];
+    let forbidden = "`x` is not declared, and `default_nettype none` forbids an implicit net";
+    check_typed(
+        "default-nettype-in-a-module",
+        &[
+            Typed {
+                name: "wire_in_a_module",
+                program: "module top;\n`default_nettype wire\nassign x = 1;\nendmodule\n",
+                iverilog: NETTYPE_IN_A_MODULE,
+                verilator: "",
+                ours: module,
+            },
+            Typed {
+                name: "none_in_a_module_that_declares_its_nets",
+                program: "module top;\n`default_nettype none\nwire x; assign x = 1;\nendmodule\n",
+                iverilog: NETTYPE_IN_A_MODULE,
+                verilator: "",
+                ours: module,
+            },
+            Typed {
+                name: "in_a_module_header",
+                program: "module top\n`default_nettype none\n(input wire a);\nendmodule\n",
+                iverilog: NETTYPE_IN_A_MODULE,
+                verilator: "",
+                ours: module,
+            },
+            Typed {
+                name: "in_a_generate_block",
+                program: concat!(
+                    "module top;\nif (1) begin : g\n`default_nettype none\n",
+                    "wire x; end\nendmodule\n",
+                ),
+                iverilog: NETTYPE_IN_A_MODULE,
+                verilator: "",
+                ours: module,
+            },
+            Typed {
+                name: "in_a_function_of_a_module",
+                program: concat!(
+                    "module top;\nfunction int f(int a);\n`default_nettype none\n",
+                    "return a; endfunction\nendmodule\n",
+                ),
+                iverilog: NETTYPE_IN_A_MODULE,
+                verilator: "",
+                ours: module,
+            },
+            Typed {
+                name: "before_endmodule",
+                program: "module top; wire x; assign x = 1;\n`default_nettype none\nendmodule\n",
+                iverilog: NETTYPE_IN_A_MODULE,
+                verilator: "",
+                ours: module,
+            },
+            Typed {
+                name: "in_an_interface",
+                program: concat!(
+                    "interface ifc;\n`default_nettype none\nwire w;\nendinterface\n",
+                    "module top; ifc i(); endmodule\n",
+                ),
+                iverilog: NETTYPE_IN_A_MODULE,
+                verilator: "",
+                ours: &["2:1: error: `default_nettype` is not allowed inside the interface `ifc`"],
+            },
+            Typed {
+                name: "in_a_program",
+                program: concat!(
+                    "program pg;\n`default_nettype none\ninitial $display(\"x\");\nendprogram\n",
+                    "module top; pg p(); endmodule\n",
+                ),
+                iverilog: NETTYPE_IN_A_MODULE,
+                verilator: "",
+                ours: &["2:1: error: `default_nettype` is not allowed inside the program `pg`"],
+            },
+            // Verilator reads the directive it accepts; the resolver does not.
+            Typed {
+                name: "wire_in_a_module_after_none",
+                program: concat!(
+                    "`default_nettype none\nmodule top;\n`default_nettype wire\n",
+                    "assign x = 1;\nendmodule\n",
+                ),
+                iverilog: NETTYPE_IN_A_MODULE,
+                verilator: "",
+                ours: &[module[0], forbidden],
+            },
+            Typed {
+                name: "none_in_a_module_before_an_implicit_net",
+                program: "module top;\n`default_nettype none\nassign x = 1;\nendmodule\n",
+                iverilog: NETTYPE_IN_A_MODULE,
+                verilator: NETTYPE_NONE_IN_EFFECT,
+                ours: module,
+            },
+            Typed {
+                name: "none_in_a_module_before_an_implicit_net_of_the_next",
+                program: concat!(
+                    "module a;\n`default_nettype none\nendmodule\n",
+                    "module top; assign x = 1; endmodule\n",
+                ),
+                iverilog: NETTYPE_IN_A_MODULE,
+                verilator: NETTYPE_NONE_IN_EFFECT,
+                ours: &["2:1: error: `default_nettype` is not allowed inside the module `a`"],
+            },
+        ],
+    );
+}
+
+/// A package, a primitive, a configuration and a checker are design
+/// elements too (IEEE 1800-2017 §3.2), so §22.8 keeps `default_nettype`
+/// outside of each, and the attribute instances before the keyword of an
+/// element are part of its declaration (§A.1.2). Icarus Verilog 13.0 and
+/// Verilator 5.054 accept the directive in all of them and read it from
+/// where it stands; Icarus Verilog 13.0 skips a configuration and reads no
+/// checker. The resolver reports the directive and leaves the default as
+/// it was, so a program whose later net both references refuse is refused
+/// for the directive alone.
+#[test]
+fn default_nettype_inside_the_other_design_elements_follows_the_standard() {
+    let wired = "module top; wire x; assign x = 1; endmodule\n";
+    let implicit = "module top; assign x = 1; endmodule\n";
+    let iverilog_undeclared = "Net x is not defined in this context";
+    let elements = [
+        (
+            "a_package",
+            "package pk;\n`default_nettype none\nendpackage\n",
+            "the package `pk`",
+        ),
+        (
+            "a_primitive",
+            concat!(
+                "primitive inv(output o, input i);\n`default_nettype none\n",
+                "table 0 : 1; 1 : 0; endtable\nendprimitive\n",
+            ),
+            "the primitive `inv`",
+        ),
+        (
+            "before_the_label_of_a_primitive",
+            concat!(
+                "primitive inv(output o, input i); table 0 : 1; 1 : 0; endtable endprimitive\n",
+                "`default_nettype none\n: inv\n",
+            ),
+            "the primitive `inv`",
+        ),
+        (
+            "a_configuration",
+            "config cfg;\n`default_nettype none\ndesign top;\nendconfig\n",
+            "the configuration `cfg`",
+        ),
+        (
+            "attributes_of_a_module",
+            "(* keep *)\n`default_nettype none\n",
+            "the module `top`",
+        ),
+    ];
+    let programs: Vec<_> = elements
+        .iter()
+        .flat_map(|(_, before, _)| [format!("{before}{wired}"), format!("{before}{implicit}")])
+        .collect();
+    let reports: Vec<_> = elements
+        .iter()
+        .map(|(_, _, element)| {
+            format!("top.sv:2:1: error: `default_nettype` is not allowed inside {element}")
+        })
+        .collect();
+    let reports: Vec<[&str; 1]> = reports.iter().map(|report| [report.as_str()]).collect();
+    let mut probes = Vec::new();
+    for (index, (name, ..)) in elements.iter().enumerate() {
+        probes.push(Typed {
+            name,
+            program: &programs[2 * index],
+            iverilog: "",
+            verilator: "",
+            ours: &reports[index],
+        });
+        probes.push(Typed {
+            name,
+            program: &programs[2 * index + 1],
+            iverilog: iverilog_undeclared,
+            verilator: NETTYPE_NONE_IN_EFFECT,
+            ours: &reports[index],
+        });
+    }
+    let checker = "checker ck;\n`default_nettype none\nendchecker\n";
+    let in_a_checker = [format!("{checker}{wired}"), format!("{checker}{implicit}")];
+    let report = &["top.sv:2:1: error: `default_nettype` is not allowed inside the checker `ck`"];
+    for (program, verilator) in in_a_checker.iter().zip(["", NETTYPE_NONE_IN_EFFECT]) {
+        probes.push(Typed {
+            name: "a_checker",
+            program,
+            iverilog: "syntax error",
+            verilator,
+            ours: report,
+        });
+    }
+    check_typed("default-nettype-in-a-design-element", &probes);
+}
+
+/// A directive before the keyword of an element, after the keyword that
+/// closes it or after its label, on the same line or not, is outside the
+/// element, and so is one in a class or a function of the compilation
+/// unit, neither of which is a design element (IEEE 1800-2017 §3.2, §22.8).
+/// Icarus Verilog 13.0, Verilator 5.054 and the resolver read each from
+/// where it stands.
+#[test]
+fn default_nettype_outside_a_design_element_matches_the_references() {
+    let top = "module top; assign x = 1; endmodule";
+    let befores = [
+        ("on_the_line_of_the_keyword", "`default_nettype none "),
+        (
+            "after_endmodule_on_its_line",
+            "module a; endmodule `default_nettype none\n",
+        ),
+        (
+            "between_two_modules",
+            "module a; endmodule\n`default_nettype none\n",
+        ),
+        (
+            "after_the_label_of_a_module",
+            "module a; endmodule : a `default_nettype none\n",
+        ),
+        (
+            "in_a_class_of_the_unit",
+            "class C;\n`default_nettype none\nint v;\nendclass\n",
+        ),
+        (
+            "in_a_function_of_the_unit",
+            "function int f(int a);\n`default_nettype none\nreturn a; endfunction\n",
+        ),
+    ];
+    let afters = [
+        ("after_the_last_module", "\n`default_nettype none\n"),
+        (
+            "after_the_last_module_on_its_line",
+            " `default_nettype none\n",
+        ),
+    ];
+    let refused: Vec<_> = befores
+        .iter()
+        .map(|(_, before)| format!("{before}{top}\n"))
+        .collect();
+    let accepted: Vec<_> = afters
+        .iter()
+        .map(|(_, after)| format!("{top}{after}"))
+        .collect();
+    let forbidden = &["`x` is not declared, and `default_nettype none` forbids an implicit net"];
+    let mut probes = Vec::new();
+    for ((name, _), program) in befores.iter().zip(&refused) {
+        probes.push(Typed {
+            name,
+            program,
+            iverilog: "Net x is not defined in this context",
+            verilator: NETTYPE_NONE_IN_EFFECT,
+            ours: forbidden,
+        });
+    }
+    for ((name, _), program) in afters.iter().zip(&accepted) {
+        probes.push(Typed {
+            name,
+            program,
+            iverilog: "",
+            verilator: "",
+            ours: &[],
+        });
+    }
+    check_typed("default-nettype-outside-a-design-element", &probes);
+}
+
 /// "If a wildcard imported symbol is made locally visible in a scope, any
 /// later locally visible declaration of the same name in that scope shall
 /// be illegal" (§26.3). Icarus Verilog 13.0 and the resolver reject the

@@ -446,6 +446,34 @@ fn the_tree_round_trips_the_source_exactly() {
 }
 
 #[test]
+fn a_trailing_semicolon_is_outside_the_definition() {
+    use Language::{SystemVerilog, Verilog2005};
+
+    for (language, definition) in [
+        (Verilog2005, "module m; endmodule"),
+        (SystemVerilog, "module m; endmodule : m"),
+        (SystemVerilog, "interface i; endinterface"),
+        (SystemVerilog, "program p; endprogram : p"),
+        (
+            Verilog2005,
+            "primitive inv(o, i); output o; input i; table 0 : 1; 1 : 0; endtable endprimitive",
+        ),
+        (
+            SystemVerilog,
+            "primitive inv(output o, input i); table 0 : 1; 1 : 0; endtable endprimitive : inv",
+        ),
+        (SystemVerilog, "config cfg; design m; endconfig : cfg"),
+    ] {
+        let source = format!("{definition}\n`default_nettype wire ;");
+        let parsed = language.parse(&source);
+        assert!(parsed.is_ok(), "{}", parsed.render("test.sv"));
+        let root = parsed.syntax();
+        assert_eq!(root.children().next().unwrap().text(), definition);
+        assert_eq!(root.text(), source);
+    }
+}
+
+#[test]
 fn the_child_at_an_offset_is_the_one_whose_range_holds_it() {
     let source = "// first\nmodule m #(parameter N = 2) (input [N-1:0] a);\n\
                   wire b = a[0]; assign b = (a);\nendmodule\nmodule n; endmodule\n";
@@ -3879,6 +3907,17 @@ endprimitive
     assert!(primitive.initial().is_some());
     assert_eq!(primitive.entries().count(), 1);
     assert_eq!(parse.syntax().text(), source);
+    // Only SystemVerilog allows a label after `endprimitive` (A.5.1).
+    let labeled = format!("{source}: p");
+    assert!(!Language::Verilog2005.parse(&labeled).is_ok());
+    let parsed = Language::SystemVerilog.parse(&labeled);
+    assert!(parsed.is_ok(), "{}", parsed.render("test.sv"));
+    let primitive = ast::UdpDecl::cast(parsed.syntax().child_node(UDP_DECL).unwrap()).unwrap();
+    let ports: Vec<_> = primitive
+        .listed_ports()
+        .map(|n| n.text().to_owned())
+        .collect();
+    assert_eq!(ports, ["q", "a", "b"]);
     // `output reg` in the declaration, an attribute before one, and an
     // escaped identifier in the list.
     ok("primitive p (\\q$ , a); output reg \\q$ ; (* k *) input a; table 0 : 0; endtable endprimitive");
