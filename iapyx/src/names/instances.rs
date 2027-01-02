@@ -155,28 +155,31 @@ impl Builder {
 
     /// A portless nested module with no explicit instantiation anywhere
     /// always denotes its implicit instance (§23.4), even in bodies the
-    /// plan does not elaborate. If there is an instantiation, its generate
-    /// branch can be inactive. Keep the declaration in that case and
-    /// decide for each parent in `instantiate`.
+    /// plan does not elaborate. An explicit use can be inside an unused
+    /// sibling or an inactive generate branch. Leave those declarations
+    /// for the plan to decide per parent in `instantiate`.
     fn instantiate_nested_modules(&mut self, instantiated: &BTreeSet<ElementId>) {
-        for symbol in &mut self.symbols {
-            let SymbolKind::Element(element) = symbol.kind else {
-                continue;
-            };
-            let declared = &self.elements[element];
-            if matches!(
-                declared.kind,
-                ElementKind::Module | ElementKind::Macromodule
-            ) && self.scopes[declared.scope].parent != Some(self.unit)
-                && declared.port_order.is_empty()
-                && !instantiated.contains(&element)
-            {
-                symbol.kind = SymbolKind::Instance {
-                    target: Some(element),
-                    gate: false,
-                };
+        for symbol in 0..self.symbols.len() {
+            if let Some(element) = self.implicit_candidate(symbol) {
+                if !instantiated.contains(&element) {
+                    self.symbols[symbol].kind = SymbolKind::Instance {
+                        target: Some(element),
+                        gate: false,
+                    };
+                }
             }
         }
+    }
+
+    fn implicit_candidate(&self, symbol: SymbolId) -> Option<ElementId> {
+        let SymbolKind::Element(id) = self.symbols[symbol].kind else {
+            return None;
+        };
+        let element = &self.elements[id];
+        (matches!(element.kind, ElementKind::Module | ElementKind::Macromodule)
+            && self.is_nested(id)
+            && element.port_order.is_empty())
+        .then_some(id)
     }
 
     /// The elements the `bind` directives that are read instantiate (IEEE
@@ -217,6 +220,8 @@ impl Builder {
     fn elaborated(&self, roots: &BTreeSet<ElementId>) -> Option<plan::Plan> {
         if roots.is_empty()
             || (self.generate_sources.is_empty()
+                // An explicit use may be in a sibling that has no instance.
+                && !(0..self.symbols.len()).any(|id| self.implicit_candidate(id).is_some())
                 && !self.declares_interface_port_arrays()
                 && !self.declares_instance_arrays()
                 && self.modules_with_type_parameters.is_empty()

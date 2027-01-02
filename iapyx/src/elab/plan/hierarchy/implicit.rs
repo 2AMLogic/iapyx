@@ -22,7 +22,7 @@ use super::{
 };
 use crate::connections::{match_connections, Reached};
 use crate::design::{GateKind, Loc, Port};
-use crate::elab::hierarchical::{path_starts, PathStart};
+use crate::elab::hierarchical::PathStart;
 use crate::elab::{expr, items::gate_drives, ImplicitNets};
 use crate::typing::data_type::DataType;
 use crate::typing::scope::{identifier_key, Binding};
@@ -330,12 +330,7 @@ impl Context<'_> {
                 return None;
             }
         }
-        let starts = path_starts(
-            self.scope,
-            from_root,
-            |id| scope(id).lexical_parent(),
-            |id| scope(id).parent,
-        );
+        let starts = builder.path_starts(self.scope, from_root);
         'search: for start in starts {
             let local = matches!(start, PathStart::Local(_));
             let mut target = match start {
@@ -432,6 +427,14 @@ impl ValueScope {
                 .iter()
                 .any(|&child| identifier_key(builder.scopes[child].scope.identifier()) == key)
             {
+                return Child::Invalid;
+            }
+            // A local definition without an implicit child still hides a
+            // same-named instance outside this scope (§23.4).
+            if scope.items.iter().any(|item| {
+                matches!(item, GenerateKind::Item(item)
+                    if super::nested_name(item).as_deref() == Some(key))
+            }) {
                 return Child::Invalid;
             }
             if scope.declares_instance(key) {

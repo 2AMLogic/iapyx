@@ -134,19 +134,32 @@ pub(super) enum PathStart<S> {
 }
 
 /// Planning and lowering have different scope tables, but search them in
-/// the same order. The instance's own name is a child of its parent scope.
+/// the same order. First search lexical scopes, including the declaring
+/// instances of nested bodies (§23.4). If none declares the first name,
+/// restart at the original module and follow actual instantiation sites
+/// (§23.8). The instance's own name is a child of its parent scope.
 pub(super) fn path_starts<S: Copy>(
     scope: S,
     from_root: bool,
     lexical_parent: impl Fn(S) -> Option<S>,
+    block_parent: impl Fn(S) -> Option<S>,
     instance_parent: impl Fn(S) -> Option<S>,
 ) -> impl Iterator<Item = PathStart<S>> {
     use PathStart::*;
     let first = if from_root { Root } else { Local(scope) };
     std::iter::successors(Some(first), move |&start| match start {
-        Local(id) => Some(lexical_parent(id).map_or(Module(id), Local)),
+        Local(id) => Some(lexical_parent(id).map_or_else(
+            || {
+                let mut module = scope;
+                while let Some(parent) = block_parent(module) {
+                    module = parent;
+                }
+                Module(module)
+            },
+            Local,
+        )),
         Module(id) => Some(instance_parent(id).map_or(Root, Enclosing)),
-        Enclosing(id) => Some(lexical_parent(id).map_or(Module(id), Enclosing)),
+        Enclosing(id) => Some(block_parent(id).map_or(Module(id), Enclosing)),
         Root => None,
     })
 }
@@ -1889,8 +1902,8 @@ impl Elaborator<'_> {
     }
 
     /// Resolves a hierarchical name from the scope it is written in (IEEE
-    /// 1800 §23.8). A first name of a scope around it, up to the instance's
-    /// own, decides the path. Otherwise the first name is the module the
+    /// 1800 §23.8). A first name declared in a lexical scope around it
+    /// decides the path. Otherwise the first name is the module the
     /// name is written in, or a scope or the module of an enclosing
     /// instance, nearest first, where a path that does not lead to the end
     /// does not end the search; and last a top-level module. Where no scope
@@ -1907,6 +1920,7 @@ impl Elaborator<'_> {
         let starts = path_starts(
             reference.ctx.scope,
             reference.root,
+            |id| self.lexical_parent(id),
             |id| design.scope(id).parent,
             |id| design.instance(design.scope(id).instance).parent_scope,
         );

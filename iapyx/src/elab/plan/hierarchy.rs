@@ -22,6 +22,7 @@ use super::{
     ScopeSegment, Section, Specparam, ValueSource,
 };
 use crate::design::Severity;
+use crate::elab::hierarchical::{path_starts, PathStart};
 use crate::typing::data_type::{ArrayDimension, DataType};
 use crate::typing::{CaseComparison, DontCares, SELF};
 
@@ -309,53 +310,6 @@ pub(super) fn root_definitions(design: &mut super::Plan, top: Option<&str>) -> V
         .collect()
 }
 
-/// Consider a portless module before any sibling it might instantiate.
-/// The syntax determines only the order. Only an active instantiation
-/// suppresses a sibling's implicit instance in this parent (§23.4).
-pub(super) fn order_implicit_candidates(plan: &mut Plan) {
-    for owner in 0..plan.definitions.len() {
-        if plan.definitions[owner].implicit_candidates.len() < 2 {
-            continue;
-        }
-        let candidates = std::mem::take(&mut plan.definitions[owner].implicit_candidates);
-        let mut incoming: BTreeMap<_, usize> = candidates.iter().map(|&id| (id, 0)).collect();
-        let mut uses = HashMap::<_, Vec<_>>::new();
-        for &id in &candidates {
-            let def = &plan.definitions[id];
-            visit_instantiations(def.items.iter(), |name| {
-                if def.nested.contains_key(&name) {
-                    return;
-                }
-                if let Some(&target) = plan.definitions[owner].nested.get(&name) {
-                    if let Some(count) = incoming.get_mut(&target) {
-                        *count += 1;
-                        uses.entry(id).or_default().push(target);
-                    }
-                }
-            });
-        }
-        let mut ready: BTreeSet<_> = candidates
-            .iter()
-            .copied()
-            .filter(|id| incoming[id] == 0)
-            .collect();
-        let mut order = Vec::new();
-        while let Some(id) = ready.pop_first() {
-            order.push(id);
-            for &target in uses.get(&id).into_iter().flatten() {
-                let count = incoming.get_mut(&target).unwrap();
-                *count -= 1;
-                if *count == 0 {
-                    ready.insert(target);
-                }
-            }
-        }
-        // Leave cycles to the usual recursion and depth checks.
-        order.extend(candidates.into_iter().filter(|id| incoming[id] != 0));
-        plan.definitions[owner].implicit_candidates = order;
-    }
-}
-
 /// Visit instantiation targets visible at the level of this body. A
 /// declaration inside a nested body hides an outer name only within that
 /// body (§23.4). Use an explicit stack since expressions can nest as
@@ -418,6 +372,8 @@ pub(super) fn run(design: &mut super::Plan, roots: &[usize]) {
         depth: 0,
         ran: HashSet::new(),
         reads: Vec::new(),
+        suppressed: BTreeSet::new(),
+        late_uses: BTreeSet::new(),
         string_counts: BTreeSet::new(),
         awaited_counts: Vec::new(),
     };
@@ -963,6 +919,10 @@ struct Builder {
     ran: HashSet<Loc>,
     /// The parameters read while the hierarchy is built, by scope and index.
     reads: Vec<(ScopeId, usize)>,
+    /// The preceding build's late uses of portless modules and those
+    /// discovered in this build, by declaring instance and definition.
+    suppressed: BTreeSet<(Vec<ScopeSegment>, usize)>,
+    late_uses: BTreeSet<(Vec<ScopeSegment>, usize)>,
     /// The preceding build's string operands. A defparam can change the
     /// repeated type, so each defparam pass starts with an empty set.
     string_counts: StringCounts,
@@ -1034,13 +994,48 @@ impl Builder {
         }
     }
 
-    fn build(&mut self, design: &super::Plan, roots: &[usize]) {
+    /// A later implicit sibling may instantiate an earlier one, even
+    /// through several other modules (§23.4). Rebuild only when an active
+    /// use changes an earlier decision. Discard provisional diagnostics,
+    /// connections and defparams together with their scopes.
+    fn build(&mut self, design: &Plan, roots: &[usize]) {
+        self.late_uses.clear();
+        let mut seen = BTreeSet::new();
+        loop {
+            self.suppressed = std::mem::take(&mut self.late_uses);
+            self.build_once(design, roots);
+            let Some(&(_, changed)) = self.suppressed.symmetric_difference(&self.late_uses).next()
+            else {
+                break;
+            };
+            if !seen.insert(std::mem::take(&mut self.suppressed)) {
+                // An implicit child that causes its own suppression has
+                // no stable hierarchy. Keep an existing recursion report.
+                if !self.diagnostics.iter().any(|d| d.code == Code::Recursion) {
+                    let module = &design.definitions[changed];
+                    self.diagnostics.push(Diagnostic::error(
+                        Code::Recursion,
+                        loc(module.file, module.node.text_range()),
+                        format!(
+                            "implicit instantiation of `{}` depends on itself",
+                            module.name
+                        ),
+                    ));
+                }
+                break;
+            }
+        }
+    }
+
+    fn build_once(&mut self, design: &Plan, roots: &[usize]) {
         self.scopes.clear();
         self.roots.clear();
         self.diagnostics.clear();
         self.ran.clear();
+        self.reads.clear();
         self.applied.clear();
         self.defparam_items.clear();
+        self.awaited_counts.clear();
         for &definition in roots {
             let name = design.definitions[definition].name.clone();
             self.instantiate(
@@ -1430,7 +1425,11 @@ impl Builder {
             let mut ancestor = parent;
             while let Some(id) = ancestor {
                 let scope = &self.scopes[id].scope;
-                if self.scopes[id].definition == Some(definition) {
+                // Even without parameters of its own, a nested module can
+                // select different branches in another declaring instance.
+                if self.scopes[id].definition == Some(definition)
+                    && scope.declaring_instance == declaring_instance
+                {
                     let file = self.file(parent.expect("recursive instance has a parent"));
                     let location = node
                         .as_ref()
@@ -1512,26 +1511,8 @@ impl Builder {
         let items = super::body_items(&definition.items).collect::<Vec<_>>();
         self.depth += 1;
         self.elab_items(design, id, &items);
-        for &child in &definition.implicit_candidates {
-            if !self.scopes[id].explicit_nested.contains(&child) {
-                let local = &design.definitions[child];
-                self.instantiate(
-                    design,
-                    Some(id),
-                    Site {
-                        segment: ScopeSegment::new(&local.name, []),
-                        definition: child,
-                        declaring_instance: Some(id),
-                        overrides: &[],
-                        root: false,
-                        node: Some(local.node.clone()),
-                        instantiation: None,
-                        element: None,
-                    },
-                );
-            }
-        }
         if !definition.implicit_candidates.is_empty() {
+            self.implicit_children(design, id, &definition.implicit_candidates);
             // Lower connections and declarations in source order.
             let mut children = std::mem::take(&mut self.scopes[id].scope.children);
             children.sort_by_key(|&child| {
@@ -1544,6 +1525,43 @@ impl Builder {
             self.scopes[id].scope.children = children;
         }
         self.depth -= 1;
+    }
+
+    fn implicit_children(&mut self, design: &Plan, owner: ScopeId, candidates: &[usize]) {
+        let mut considered = Vec::new();
+        for &child in candidates {
+            if self.scopes[owner].explicit_nested.contains(&child) {
+                continue;
+            }
+            considered.push(child);
+            if !self.suppressed.is_empty()
+                && self.suppressed.contains(&(self.scope_key(owner), child))
+            {
+                continue;
+            }
+            let local = &design.definitions[child];
+            self.instantiate(
+                design,
+                Some(owner),
+                Site {
+                    segment: ScopeSegment::new(&local.name, []),
+                    definition: child,
+                    declaring_instance: Some(owner),
+                    overrides: &[],
+                    root: false,
+                    node: Some(local.node.clone()),
+                    instantiation: None,
+                    element: None,
+                },
+            );
+        }
+        // Removing one provisional child can also remove its uses of
+        // other siblings. Retain only uses still active in this build.
+        for child in considered {
+            if self.scopes[owner].explicit_nested.contains(&child) {
+                self.late_uses.insert((self.scope_key(owner), child));
+            }
+        }
     }
 
     fn apply_overrides(
@@ -3089,6 +3107,20 @@ impl Builder {
             .find(|child| self.scopes[*child].scope.segment.matches(segment))
     }
 
+    fn path_starts(
+        &self,
+        scope: ScopeId,
+        from_root: bool,
+    ) -> impl Iterator<Item = PathStart<ScopeId>> + '_ {
+        path_starts(
+            scope,
+            from_root,
+            |id| self.scopes[id].scope.lexical_parent(),
+            |id| self.scopes[id].scope.block_parent(),
+            |id| self.scopes[id].scope.parent,
+        )
+    }
+
     /// A relative target can start at a declared instance or block, or at
     /// the module of an enclosing instance (IEEE 1800 §23.8). Only the
     /// first component is searched upward.
@@ -3102,61 +3134,63 @@ impl Builder {
             return Ok(defparam.scope);
         };
         let descend = |head| self.descend_defparam(defparam, parents, head);
-        if defparam.from_root {
-            return descend(self.top_named(first));
-        }
-
         let name = crate::typing::scope::identifier_key(&first.identifier);
         let mut external = None;
         let mut nearest_error = None;
-        let mut in_declaring_module = true;
-        for id in std::iter::successors(Some(defparam.scope), |&id| self.scopes[id].scope.parent) {
-            let scope = &self.scopes[id].scope;
-            let child = self.children_named(id, first);
-            let instance_name = scope.segment.matches(first);
-            // A local declaration can also make this path invalid: for
-            // example, an array of this name requires an element index.
-            if in_declaring_module
-                && child.is_none()
-                && !instance_name
-                && self.scopes[id].declared_names.contains(name)
-            {
-                return descend(None);
-            }
-            let module_name = first.indices.is_empty()
-                && matches!(scope.kind, ScopeKind::Instance { definition }
-                    if design.definitions[definition].name == name);
-            let enclosing = (instance_name || module_name).then_some(id);
-            // An instance declared here takes precedence. A generate block
-            // sharing its enclosing instance's name still permits an override
-            // of that instance's parameter.
-            let candidates = if instance_name
-                && child.is_some_and(|child| {
-                    !matches!(self.scopes[child].scope.kind, ScopeKind::Instance { .. })
-                }) {
-                [enclosing, child]
-            } else {
-                [child, enclosing]
+        for start in self.path_starts(defparam.scope, defparam.from_root) {
+            let local = matches!(start, PathStart::Local(_));
+            let candidate = match start {
+                PathStart::Local(id) | PathStart::Enclosing(id) => {
+                    let state = &self.scopes[id];
+                    let instance_name = state.scope.segment.matches(first);
+                    let Some(child) = self.children_named(id, first) else {
+                        // A local declaration can also make this path invalid:
+                        // for example, an array requires an element index.
+                        if local && !instance_name && state.declared_names.contains(name) {
+                            return descend(None);
+                        }
+                        continue;
+                    };
+                    // An instance declared here takes precedence. A generate
+                    // block sharing its enclosing instance's name still
+                    // permits an override of that instance's parameter.
+                    if instance_name
+                        && !matches!(self.scopes[child].scope.kind, ScopeKind::Instance { .. })
+                    {
+                        if let Ok(target) = descend(Some(id)) {
+                            return Ok(target);
+                        }
+                    }
+                    child
+                }
+                PathStart::Module(id) => {
+                    let scope = &self.scopes[id].scope;
+                    let module_name = first.indices.is_empty()
+                        && matches!(scope.kind, ScopeKind::Instance { definition }
+                            if design.definitions[definition].name == name);
+                    if !scope.segment.matches(first) && !module_name {
+                        continue;
+                    }
+                    id
+                }
+                PathStart::Root => {
+                    if let Some(root) = self.top_named(first) {
+                        return descend(Some(root)).map_err(|error| nearest_error.unwrap_or(error));
+                    }
+                    break;
+                }
             };
-            for candidate in candidates.into_iter().flatten() {
-                if self.scopes[candidate].scope.is_unnamed_generate() {
-                    external.get_or_insert(candidate);
-                    continue;
-                }
-                match descend(Some(candidate)) {
-                    Ok(target) => return Ok(target),
-                    Err(error) if in_declaring_module && child == Some(candidate) => {
-                        return Err(error)
-                    }
-                    Err(error) => {
-                        nearest_error.get_or_insert(error);
-                    }
+            if self.scopes[candidate].scope.is_unnamed_generate() {
+                external.get_or_insert(candidate);
+                continue;
+            }
+            match descend(Some(candidate)) {
+                Ok(target) => return Ok(target),
+                Err(error) if local => return Err(error),
+                Err(error) => {
+                    nearest_error.get_or_insert(error);
                 }
             }
-            in_declaring_module &= matches!(scope.kind, ScopeKind::Generate { .. });
-        }
-        if let Some(root) = self.top_named(first) {
-            return descend(Some(root)).map_err(|error| nearest_error.unwrap_or(error));
         }
         // An external generate name cannot hide a declaration. Report it at
         // the identifier if it was the only match.

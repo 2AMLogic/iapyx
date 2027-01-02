@@ -417,6 +417,150 @@ fn an_implicit_nested_module_can_instantiate_an_earlier_sibling() {
 }
 
 #[test]
+fn an_active_use_through_a_nested_module_with_ports_suppresses_the_implicit_child() {
+    let a = r#"module a; wire x; initial $display("%m"); endmodule"#;
+    let b = "module b(input wire p); a u(); endmodule";
+    let c = "module c; b k(1'b0); endmodule";
+    for declarations in [[a, b, c], [c, b, a]] {
+        let declarations = declarations.join("\n");
+        let found = systemverilog(&format!("module top; {declarations} endmodule"));
+        assert!(found.diagnostics.is_empty(), "{}", found.render());
+        assert_eq!(
+            instance_paths(&found),
+            ["top", "top.c", "top.c.k", "top.c.k.u"]
+        );
+        initial_body(&found, "top.c.k.u");
+
+        let bad = systemverilog(&format!(
+            "module top; {declarations} wire y = a.x; endmodule"
+        ));
+        assert_eq!(bad.diagnostics.len(), 1, "{}", bad.render());
+        assert!(
+            bad.render().contains("no instance of that name"),
+            "{}",
+            bad.render()
+        );
+    }
+
+    let unused = systemverilog(&format!("module top; {a} {b} wire y = a.x; endmodule"));
+    assert!(unused.diagnostics.is_empty(), "{}", unused.render());
+    assert_eq!(instance_paths(&unused), ["top", "top.a"]);
+    assert_eq!(
+        expr(&unused, assigns(&unused, "top")[0].1).kind,
+        Ref(object(&unused, "top.a.x"))
+    );
+}
+
+#[test]
+fn only_the_final_nested_instances_contribute_uses_and_defparams() {
+    // A provisional b would instantiate a and override leaf.W. The active
+    // b has the opposite generate condition, so a must appear after all.
+    let found = systemverilog(
+        "module target; parameter W=0; endmodule
+         module top;
+           target leaf();
+           module a; wire x; endmodule
+           module b #(parameter ON=1);
+             if (ON) begin : g a u(); defparam u.MISSING=3; end
+             defparam leaf.W=ON+1;
+           endmodule
+           module c; b #(0) k(); endmodule
+           wire y = a.x;
+         endmodule",
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert_eq!(
+        instance_paths(&found),
+        ["top", "top.leaf", "top.a", "top.c", "top.c.k"]
+    );
+    assert_eq!(value_of(&found, "top.leaf.W"), Some(int_const(1)));
+}
+
+#[test]
+fn a_nested_path_searches_the_declaring_scope_before_the_instantiation_site() {
+    for (path, target, outer, sibling) in [
+        ("u", "top.u.x", 7, 1),
+        ("$root.top.other.u", "top.other.u.x", 1, 7),
+    ] {
+        let found = systemverilog(&format!(
+            "module leaf; parameter W=1; wire x; endmodule
+             module top;
+               leaf u();
+               module inner;
+                 wire copy={path}.x;
+                 defparam {path}.W=7;
+                 wire up=side.x;
+                 defparam side.W=9;
+               endmodule
+               module other; leaf u(), side(); inner i(); endmodule
+             endmodule"
+        ));
+        assert!(found.diagnostics.is_empty(), "{}", found.render());
+        let copies = assigns(&found, "top.other.i");
+        assert_eq!(expr(&found, copies[0].1).kind, Ref(object(&found, target)));
+        assert_eq!(value_of(&found, "top.u.W"), Some(int_const(outer)));
+        assert_eq!(value_of(&found, "top.other.u.W"), Some(int_const(sibling)));
+        // With no lexical match, upward lookup still visits the actual parent.
+        assert_eq!(
+            expr(&found, copies[1].1).kind,
+            Ref(object(&found, "top.other.side.x"))
+        );
+        assert_eq!(value_of(&found, "top.other.side.W"), Some(int_const(9)));
+    }
+}
+
+#[test]
+fn a_nested_generate_can_terminate_recursion_in_a_new_declaring_instance() {
+    let found = systemverilog(
+        "module t #(parameter N=1);
+           module inner;
+             if (N>0) begin : g t #(N-1) next(); end
+           endmodule
+         endmodule",
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert_eq!(
+        instance_paths(&found),
+        ["t", "t.inner", "t.inner.g.next", "t.inner.g.next.inner"]
+    );
+    assert_eq!(value_of(&found, "t.inner.g.next.N"), Some(int_const(0)));
+
+    for site in ["", "inner i();"] {
+        let recursive = systemverilog(&format!(
+            "module top; module inner; inner again(); endmodule {site} endmodule"
+        ));
+        assert!(
+            recursive
+                .render()
+                .contains("the module `inner` instantiates itself"),
+            "{}",
+            recursive.render()
+        );
+    }
+}
+
+#[test]
+fn an_implicit_nested_instance_cannot_suppress_itself() {
+    // The inner explicit instance terminates, but omitting the implicit
+    // instance would remove the only use that suppresses it.
+    let found = systemverilog(
+        "module top;
+           module a #(parameter ON=1);
+             if (ON) begin : g a #(0) stop_here(); end
+           endmodule
+         endmodule",
+    );
+    assert_eq!(found.diagnostics.len(), 1, "{}", found.render());
+    assert!(
+        found
+            .render()
+            .contains("implicit instantiation of `a` depends on itself"),
+        "{}",
+        found.render()
+    );
+}
+
+#[test]
 fn a_nested_instance_has_its_own_parameters_and_objects() {
     let found = systemverilog(concat!(
         "module top;\n",
@@ -596,7 +740,9 @@ fn a_pattern_connected_to_a_nested_output_declares_its_implicit_nets() {
         panic!("{}", found.render());
     };
     assert_eq!(report.section, Some(Section::SvExpressions));
-    assert!(report.message.contains("an assignment pattern as the target"));
+    assert!(report
+        .message
+        .contains("an assignment pattern as the target"));
     instance(&found, "top.u");
     for name in ["top.a", "top.b"] {
         assert!(found.design.object(object(&found, name)).implicit);
@@ -5727,6 +5873,46 @@ fn a_connection_of_a_nested_instance_declares_a_hierarchical_count() {
             assert_eq!(value_of(&found, "top.W"), None, "{case}");
         }
     }
+}
+
+#[test]
+fn a_nested_string_count_uses_the_declaring_instances_path() {
+    let read = |child: &str| {
+        systemverilog(&format!(
+            "module source; string s; endmodule
+         module leaf(input var string p); endmodule
+         module top;
+           {child}
+           module inner;
+             leaf v(.p({{m{{child.s}}}}));
+             localparam int W = $bits(m);
+           endmodule
+           module other; source child(); inner i(); endmodule
+         endmodule"
+        ))
+    };
+    let found = read("source child();");
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert_eq!(value_of(&found, "top.other.i.W"), Some(int_const(1)));
+    let actual = found
+        .design
+        .instance(instance(&found, "top.other.i.v"))
+        .connections[0]
+        .expr
+        .unwrap();
+    assert_eq!(
+        operands(&found, actual),
+        ["top.other.i.m", "top.child.s"].map(|path| object(&found, path))
+    );
+
+    let hidden = read("module child(input wire p); wire s; endmodule");
+    assert!(
+        hidden.render().contains("no instance of that name"),
+        "{}",
+        hidden.render()
+    );
+    assert_eq!(value_of(&hidden, "top.other.i.W"), None);
+    assert!(hidden.design.find("top.other.i.m").is_none());
 }
 
 /// Selecting a byte of a string supplies the next integral count. The

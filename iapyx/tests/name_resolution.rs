@@ -1512,6 +1512,26 @@ fn only_an_active_generate_suppresses_the_implicit_nested_instance() {
 }
 
 #[test]
+fn an_unused_nested_module_cannot_suppress_an_implicit_sibling() {
+    for generate in ["", "if (1) begin : g end"] {
+        let design = resolve(&format!(
+            "module top;
+               module a; wire x; endmodule
+               module b(input wire p); a u(); endmodule
+               wire y = a.x;
+               {generate}
+             endmodule"
+        ));
+        clean(&design);
+        assert_eq!(instance_paths(&design), ["top", "top.a"]);
+        assert_eq!(
+            reference(&design, "a.x").instance,
+            Some(instance_at(&design, "top.a"))
+        );
+    }
+}
+
+#[test]
 fn a_nested_module_uses_its_own_active_generate_branches() {
     for (site, child) in [("", "top.inner"), ("inner i();", "top.i")] {
         let design = resolve(&format!(

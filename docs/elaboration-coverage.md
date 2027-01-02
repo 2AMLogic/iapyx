@@ -574,8 +574,9 @@ table, under a heading that names the row: `What is not elaborated` and
 **What is not elaborated**
 
 - A module or macromodule declared inside a module belongs to that body (IEEE 1800-2017 §3.13, §23.4). An instantiation there selects the local declaration even before it appears. A file-level module of the same name remains a separate root if nothing else instantiates it.
-- In each enclosing instance, a portless local module gets one child under its own name unless an active instantiation names it. An empty port list and parameter declarations add no ports. A module with ports needs an explicit instance. An untaken generate branch creates no child and suppresses no implicit instance.
-- A nested body reads objects and parameters of the instance that declares it unless a local name hides them (§23.4). Each child has its own parameters, objects and processes. Hierarchical references and `defparam` paths reach both implicit and explicit children. A relative path selects the local instance before a same-named root, which `$root` can still select (§23.8, §23.10).
+- In each enclosing instance, a portless local module gets one child under its own name unless an active instantiation names it. An empty port list and parameter declarations add no ports. A module with ports needs an explicit instance. An active instance through a sibling with ports counts in either declaration order. An unused sibling or an untaken generate branch suppresses no implicit instance.
+- A nested body reads objects and parameters of the instance that declares it unless a local name hides them (§23.4). Each child has its own parameters, objects and processes. Hierarchical references and `defparam` paths reach both implicit and explicit children. A relative path searches the declaring scopes before following the instantiation sites upward. An explicit `$root` path starts at the top-level modules (§23.8, §23.10).
+- A nested module can select different generate branches in different declaring instances, even without parameters of its own. Elaboration reports recursion if the same parameterless module repeats in the same declaring instance or if an implicit instance depends on its own suppression.
 - A nested name reserves its spelling when numbering unnamed generate blocks (§27.6). The local port directions determine which connections can declare implicit nets at the instantiation site (§6.10).
 - The [nested module comparison](elaboration-coverage/disagreements/1511-nested-modules.md) records which cases the pinned simulators accept.
 - An `extern module` header (§23.5) is reported where it stands, and the definition it declares is elaborated from its own declaration.
@@ -590,6 +591,11 @@ table, under a heading that names the row: `What is not elaborated` and
 - `tests/elaboration.rs::a_nested_definition_is_local_to_its_enclosing_body`
 - `tests/elaboration.rs::a_nested_declaration_occupies_its_name_even_without_an_instance`
 - `tests/elaboration.rs::an_implicit_nested_module_can_instantiate_an_earlier_sibling`
+- `tests/elaboration.rs::an_active_use_through_a_nested_module_with_ports_suppresses_the_implicit_child`
+- `tests/elaboration.rs::only_the_final_nested_instances_contribute_uses_and_defparams`
+- `tests/elaboration.rs::a_nested_path_searches_the_declaring_scope_before_the_instantiation_site`
+- `tests/elaboration.rs::a_nested_generate_can_terminate_recursion_in_a_new_declaring_instance`
+- `tests/elaboration.rs::an_implicit_nested_instance_cannot_suppress_itself`
 - `tests/elaboration.rs::a_nested_instance_has_its_own_parameters_and_objects`
 - `tests/elaboration.rs::an_untaken_generate_in_a_nested_module_has_no_instance`
 - `tests/elaboration_differential/nested_declarations.rs::nested_modules_and_interfaces_select_the_local_body`

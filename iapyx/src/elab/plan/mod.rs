@@ -146,7 +146,7 @@ pub struct Definition {
     /// compilation-unit definitions namespace (§3.13, §23.4, §25.3).
     pub(crate) enclosing: Option<usize>,
     nested: HashMap<String, usize>,
-    /// Portless modules in the order to consider for implicit instantiation.
+    /// Portless modules in declaration order (§23.4).
     implicit_candidates: Vec<usize>,
     pub(super) time_scale: Option<TimeScale>,
     pub(super) time_diagnostics: Vec<Diagnostic>,
@@ -347,11 +347,15 @@ impl Scope {
         matches!(self.kind, ScopeKind::Generate { named: false, .. })
     }
 
-    fn lexical_parent(&self) -> Option<ScopeId> {
+    fn block_parent(&self) -> Option<ScopeId> {
         match self.kind {
             ScopeKind::Generate { .. } => self.parent,
-            _ => self.declaring_instance,
+            _ => None,
         }
+    }
+
+    fn lexical_parent(&self) -> Option<ScopeId> {
+        self.block_parent().or(self.declaring_instance)
     }
 
     /// Whether the replication written at `at` in a connection of this
@@ -797,7 +801,6 @@ impl Plan {
             }
             design.definitions.push(definition);
         }
-        hierarchy::order_implicit_candidates(&mut design);
         design
     }
 
