@@ -1753,8 +1753,7 @@ impl Evaluator<'_> {
         arg: &ast::Arg,
         dimension: &mut Dimension,
     ) -> Result<(), Evaluated> {
-        let pending = self.diags.take_unread_values(arg.syntax().text_range());
-        let saved = std::mem::replace(self.diags, pending);
+        let saved = std::mem::take(self.diags);
         let read = self.argument(arg, true);
         let trial = std::mem::replace(self.diags, saved);
         // A packed string bound needs the actual bytes. Keep the operand's

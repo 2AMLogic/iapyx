@@ -71,7 +71,7 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 | 1364-2005, 1800-2017 | §12.2.1, §3.11; §A.1.3.1, §6.20.2, §6.20.3 | done |
 | 1364-2005, 1800-2017 | §12.3.3, §23.2.2.2–4 | done |
 | 1800-2017 | §6.20.2 | done |
-| 1800-2017 | §6.24 | partial |
+| 1800-2017 | §6.24 | done |
 | 1800-2017 | §7.2 | done |
 | 1800-2017 | §7.3 | done |
 | 1800-2017 | §7.4 | done |
@@ -966,17 +966,20 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 
 **Rules**
 
-- Casts: a size, a constant expression that may be in parentheses or the name of a value, read in the declaration-time constant scope (a function input cannot supply the size), which keeps the signedness of its operand, reads a real operand signed and takes an integral operand, a value of the string type none;
+- Casts: a size, a constant expression that may be in parentheses or the name of a value, read in the declaration-time constant scope (a function input cannot supply the size), which keeps the signedness of its operand, reads a real operand signed and takes an integral operand, a value of the string type or an unpacked array or struct none;
 - a signing, a named type, `const'`;
 - a cast to a real type, which reads an integral value by its known bits and a string by its bytes;
-- a cast to `string`, which takes a string or integral operand with no unknown bit;
+- a cast to `string`, which takes a string, an integral operand with no unknown bit, or an unpacked array or struct of bit-stream types;
 - and `void'`, which reads its operand and gives no value, as a function declared `void` does, so a value of that type gives no other type a value;
 - a cast stands before the member, the method call or the select of a `primary`, `e_t'(2).name()` and `string'(S).len()` (Annex A.8.1), which are read as on any other value;
 - An explicit cast of an unpacked array or struct to a matching or equivalent type (§6.22.1, §6.22.2) gives the value an assignment to that type would store (§6.24.1). In `type(a)'(b)`, the destination type is that of `a`. `$left` and `$right` give its declared bounds. The parts keep their order as each is converted to its destination type.
 - Fixed-size arrays are equivalent when each dimension has the same length and the element types are equivalent, as `int` and `bit signed [31:0]` are. An unpacked struct is equivalent only to its own type. Queue bounds do not affect equivalence. A bounded destination drops elements past its bound (§7.10.5).
+- A cast between a fixed-size array, a dynamic array and a queue of equivalent elements gives what an assignment gives (§6.24.1, §7.6). A fixed-size target takes as many elements as it has, and another number is an error at the operand.
+- Any other cast of an unpacked array or struct, and one of an integral value or a string to one, is a bit-stream cast (§6.24.3). The operand gives its bits in the order a streaming concatenation takes them, an associative array its elements in the order of its keys, and the target takes them apart from the most significant: the elements of an array from its left bound, the members of a struct as declared, each converted to its own type. An unknown bit is 0 in a two-state part, and a string drops the zero bytes it cannot hold (§6.16).
+- A bit-stream cast neither extends nor truncates: with `byte A[2]`, `shortint'(A)` has a value and `int'(A)` is an error at the cast.
 - `const'` preserves an unpacked operand's type and value (§6.24.1). In `const'(c ? a : b)` the selected queue keeps all its elements even when the other arm has a smaller bound.
 - A fixed-size bit-stream cast (§6.24.3) from an integral value requires an equal number of bits in the target. Every array element and struct member must have a bit-stream type.
-- A target with a dynamically sized part (§6.24.3) takes the bits of its fixed-size parts first. Its first dynamic array, queue or string, which the cast reads as a dynamic array of bytes, takes what they leave in whole elements, and the ones after it stay empty. A stream too short for the fixed-size parts, or one that leaves part of an element, is an error at the cast.
+- A target with a dynamically sized part (§6.24.3) takes the bits of its fixed-size parts first. Its first dynamic array, queue or string, which the cast reads as a dynamic array of bytes, takes what they leave in whole elements, and the ones after it stay empty. An array whose elements have no bits of a fixed size, as `int a[][]`, has one element that takes them all. A bounded queue discards what is past its bound (§7.10.5). A stream too short for the fixed-size parts, or one that leaves part of an element, is an error at the cast.
 - An associative array is illegal as the target of a bit-stream cast, alone or as a part of one (§6.24.3).
 - A string contributes eight bits per character. A streaming concatenation contributes the sum of its operand widths, including nested streams. An empty stream contributes zero bits.
 - A query that needs only the type checks the bodies of called functions without running them. For a dynamic outer dimension, `$size`, `$high` and `$right` need the value (§20.7). They check the cast against the actual operand width.
@@ -985,17 +988,12 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - A conditional of unpacked values has the type of its first arm and the value of either (§11.4.11), so before it is read a stream counts the larger queue bound of its arms. `const'` keeps that count, and a cast to a written type applies the bound of that type (§7.10.5).
 - When a constant value is required, the evaluator checks the operand for errors even if its type already gives the width. An operator that types the cast before it reads the value, as `?:` and `==` do, reports what the value shows.
 
-**What is not done**
-
-- A `bit-stream cast from an integral value` to an unpacked array or struct (§6.24.3). For a fixed-size target of the same width, the evaluator reports the cast as unsupported and gives no value.
-- A `bit-stream cast to a dynamic array`, a `bit-stream cast to a queue` and a `bit-stream cast to a struct with a dynamically sized member` (§6.24.3). Where the stream fits the target, the evaluator reports the cast as unsupported and gives no value.
-- A `bit-stream cast from a string` to an unpacked array or struct (§6.24.3). Where the bits of its value fit the target, or it has no value to count them from, the evaluator reports the cast as unsupported and gives no value.
-- A `bit-stream cast` of an unpacked array or struct (§6.24.3), to an integral type or to an unpacked type that is not equivalent to its own, two elements as three among them, which is reported at the cast.
-- A cast `between kinds of array`, a fixed-size array as a queue or as a dynamic array, which an assignment makes (§7.6), reported at the cast as well.
-
 **Implemented by**
 
 - `cast`
+- `bit_stream_cast`
+- `stream_cast_error`
+- `unpack`
 - `stream_target`
 - `StreamTarget::takes`
 - `StreamTarget::takes_stream`
@@ -1007,23 +1005,33 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - `member_of_value`
 - `select_of_value`
 - `Value::cast_to_real`
-- `DataType::equivalent_element`
+- `size_cast_operand_error`
+- `DataType::cast_operand_error`
+- `DataType::accepts_aggregate_assignment`
 - `Value::convert_to`
 
 **Tests**
 
 - `tests/typing_sv.rs::casts_convert_to_the_cast_type`
-- `tests/typing_sv.rs::bit_stream_casts_from_integral_values_to_unpacked_types_are_reported`
+- `tests/typing_sv.rs::bit_stream_casts_from_integral_values_fill_unpacked_types`
 - `tests/typing_sv.rs::invalid_casts_to_unpacked_types_are_language_errors`
-- `tests/typing_sv.rs::bit_stream_casts_to_dynamically_sized_types_are_reported`
-- `tests/typing_sv.rs::bit_stream_casts_from_strings_are_reported`
+- `tests/typing_sv.rs::bit_stream_casts_size_the_first_dynamically_sized_part`
+- `tests/typing_sv.rs::bit_stream_casts_from_strings_take_their_characters`
 - `tests/typing_sv.rs::bit_stream_casts_take_the_size_of_a_stream_from_its_value`
 - `tests/typing_sv.rs::bit_stream_casts_that_cannot_fit_are_language_errors`
 - `tests/typing_sv.rs::a_bit_stream_cast_checks_known_widths_without_reading_operands`
-- `tests/typing_sv.rs::a_bit_stream_cast_typed_before_its_value_is_reported_once`
-- `tests/typing_sv.rs::casting_an_aggregate_is_reported`
-- `tests/cli.rs::a_bit_stream_cast_to_an_unpacked_type_reports_only_the_cast`
-- `tests/cli.rs::a_bit_stream_cast_of_a_dynamic_size_reports_only_the_cast`
+- `tests/typing_sv.rs::a_bit_stream_cast_under_an_operator_gives_its_value_or_one_error`
+- `tests/typing_sv.rs::casting_an_aggregate_takes_its_bits_apart`
+- `tests/typing_sv.rs::casts_of_aggregates_that_cannot_fit_are_language_errors`
+- `tests/typing_sv.rs::a_cast_between_kinds_of_array_gives_what_an_assignment_gives`
+- `tests/typing_sv.rs::a_bit_stream_cast_to_too_many_parts_is_an_error`
+- `tests/elaboration.rs::a_bit_stream_cast_is_read_where_a_constant_is_read`
+- `tests/elaboration.rs::a_bit_stream_cast_of_an_array_in_a_process_is_reported`
+- `tests/typing_differential.rs::bit_stream_casts_to_a_queue_match_the_references`
+- `tests/typing_differential.rs::bit_stream_casts_match_verilators_streams`
+- `tests/typing_differential.rs::the_references_refuse_most_bit_stream_casts`
+- `tests/cli.rs::a_bit_stream_cast_to_an_unpacked_type_is_accepted`
+- `tests/cli.rs::a_bit_stream_cast_of_a_dynamic_size_is_accepted`
 - `tests/cli.rs::a_bit_stream_cast_that_cannot_fit_is_rejected`
 - `tests/cli.rs::a_bit_stream_cast_counts_only_attainable_selection_widths`
 - `tests/cli.rs::a_bit_stream_cast_counts_a_payload_only_beside_its_header`
@@ -1052,7 +1060,7 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - `tests/typing_sv.rs::a_function_input_is_no_size_of_a_size_cast`
 - `tests/typing_sv.rs::a_cast_to_an_equivalent_unpacked_type_gives_what_an_assignment_gives`
 - `tests/typing_sv.rs::a_const_cast_preserves_the_selected_queue`
-- `tests/typing_sv.rs::a_cast_around_an_unread_bit_stream_cast_adds_no_report`
+- `tests/typing_sv.rs::a_cast_around_a_bit_stream_cast_gives_its_value`
 - `tests/typing_sv.rs::nested_aggregate_casts_bound_operand_lookups`
 - `tests/typing_sv.rs::a_cast_of_an_unpacked_value_gives_a_pattern_in_its_operand_no_type`
 - `tests/elaboration.rs::a_cast_to_an_equivalent_unpacked_type_is_read_where_a_constant_is_read`
@@ -2333,7 +2341,7 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 
 ## Totals
 
-60 rows: 52 done, 5 partial, 3 not started.
+60 rows: 53 done, 4 partial, 3 not started.
 
 ## Reference disagreements
 
@@ -6290,8 +6298,36 @@ For `int a[$:1] = '{1};` and `int b[$] = '{7, 8, 9};`, assigning
 the `const'` syntax. Measured on 2027-01-02 and checked for Verilator in
 `tests/typing_differential.rs::a_const_cast_of_a_queue_conditional_matches_verilator`.
 
+### Bit-stream casts and casts between kinds of array
+
+Each row is the body of a function. The pinned references read a cast to a
+queue of an integral value and refuse the rest, so the other values are
+checked against what Verilator makes of the same bits in a streaming
+concatenation (IEEE 1800-2017 §11.4.14.3).
+
+| Construct | Icarus Verilog 13.0 | Verilator 5.054 | This crate |
+|---|---|---|---|
+| `q = q_t'(32'h12345678);` for `typedef byte q_t[$]; q_t q;` | four elements, `12` first; in an automatic function `vvp` stops on a failed assertion in `vthread.cc` | the same four elements | the same |
+| `a = b_t'(32'h12345678);` for `typedef byte b_t[4]; b_t a;` | refuses it: `sorry: This cast operation is not yet supported.` | refuses it: `Unsupported: static cast to 'byte$[0:3]' from 'bit[31:0]'` | `a[0]` is `12` and `a[3]` is `78` |
+| `s = s_t'(32'h12345678);` for `typedef struct { shortint hi; shortint lo; } s_t; s_t s;` | refuses the type: `sorry: Unpacked structs not supported.` | stops with `Internal Error: ../V3Width.cpp:3324: Unimplemented: Casting non-simple data type 'struct top.s_t'` | `s.hi` is `1234` and `s.lo` is `5678` |
+| `int'(a)` for `byte a[4] = '{1, 2, 3, 4};` | refuses it: `Array a needs an array index here.` | refuses it: `Unsupported: static cast to 'int' from 'byte$[0:3]'` | `01020304` |
+| `q = q_t'(b);` for `typedef int q_t[$]; int b[2] = '{7, 9}; q_t q;` | refuses it: `Array b needs an array index here.` | refuses it: `Unsupported: static cast to 'int$[$]' from 'int$[0:1]'`; on the plain assignment `q = b;` it stops with `Internal Error: ../V3Decompose.cpp:281: dtypeComponents of non-aggregate type` | 7 and 9 |
+| `st = string'(q);` for `byte q[$] = '{65, 66}; string st;` | refuses it: `sorry: This cast operation is not yet supported.` | accepts it, and the C++ it writes does not compile | `"AB"`: a string is a bit-stream type, a dynamic array of bytes (§6.24.3) |
+
+No reference settles two shapes of a dynamically sized target. The cast
+follows the rule that the first dynamically sized part takes every bit the
+fixed-size ones leave (§6.24.3): `int a[][]` has one row, and in an array of
+`struct { shortint head; byte data[]; }` every element takes its `head` and
+an empty `data`. Measured on 2027-01-02.
+
 ## How the table is kept true
 
+- On 2027-01-02,
+  `bit_stream_casts_match_verilators_streams` compared sixteen calls of eight
+  functions that cast with Verilator 5.054 running the same functions with a
+  streaming concatenation or a copy of each element in place of the cast, and
+  `bit_stream_casts_to_a_queue_match_the_references` four calls of two
+  functions with Icarus Verilog 13.0 and Verilator 5.054. All agreed.
 - On 2027-01-01,
   `casts_to_an_equivalent_unpacked_type_match_the_plain_assignment` compared
   four functions that cast an unpacked array or struct to a type equivalent

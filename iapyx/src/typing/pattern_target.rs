@@ -538,7 +538,7 @@ fn can_have(ty: &DataType, bits: u128) -> bool {
 
 /// The bits `value` has as a bit stream (IEEE 1800-2017 §6.24.3): `None`
 /// when a part of it is no bit stream.
-fn held_bits(value: &Value) -> Option<u128> {
+pub(super) fn held_bits(value: &Value) -> Option<u128> {
     match value {
         Value::Int(packed, _) => Some(packed.width().into()),
         Value::Str(bytes) => Some(bytes.len() as u128 * 8),

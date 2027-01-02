@@ -6842,6 +6842,125 @@ fn a_queue_cast_keeps_element_order_when_the_bound_and_ranges_change() {
     }
 }
 
+/// Each function casts to a queue (IEEE 1800-2017 §6.24.3), the one
+/// bit-stream cast to an unpacked type both references read. Icarus Verilog
+/// 13.0 stops on a failed assertion where the function is automatic.
+#[test]
+fn bit_stream_casts_to_a_queue_match_the_references() {
+    let fixture = Fixture {
+        language: Language::SystemVerilog,
+        declarations: "typedef byte bq_t[$]; typedef shortint hq_t[$];",
+        functions: "function int bytes(input int bits); bq_t q; q = bq_t'(bits); \
+                      return 1000 * q.size() + q[0] + 2 * q[3]; endfunction \
+                    function int halves(input int bits); hq_t q; q = hq_t'(bits); \
+                      return q[0] - 2 * q[1] + q.size(); endfunction",
+    };
+    compare_at_runtime(
+        &["iverilog", "verilator"],
+        "queue-bit-stream",
+        "bit-stream casts to a queue",
+        &fixture,
+        &cases_of(&[
+            "bytes(32'h12345678)",
+            "bytes(32'hff0102fe)",
+            "halves(32'h12345678)",
+            "halves(32'hfffe0003)",
+        ]),
+    );
+}
+
+/// The functions cast as this crate reads it (IEEE 1800-2017 §6.24.3) and,
+/// in the twin Verilator 5.054 runs, unpack the same bits with a streaming
+/// concatenation on the left-hand side (§11.4.14.3), pack them with one on
+/// the right, or copy the elements of the array one by one: Verilator stops
+/// with an internal error on the assignment of a fixed-size array to a
+/// queue (§7.6). Icarus Verilog 13.0 reads neither streaming concatenations
+/// nor unpacked structs.
+#[test]
+fn bit_stream_casts_match_verilators_streams() {
+    let mut twin = String::new();
+    let mut cast = String::new();
+    let mut calls = Vec::new();
+    for (name, body, written, streamed) in [
+        (
+            "fixed",
+            "byte a[4]; @ return a[0] * 1000 + a[1] - a[2] + 7 * a[3];",
+            "a = type(a)'(bits);",
+            "{>>{a}} = bits;",
+        ),
+        (
+            "down",
+            "byte a[3:0]; @ return a[0] * 1000 + a[1] - a[2] + 7 * a[3];",
+            "a = type(a)'(bits);",
+            "{>>{a}} = bits;",
+        ),
+        (
+            "record",
+            "bs_s_t r; @ return 3 * r.hi + r.b - 5 * r.lo;",
+            "r = bs_s_t'(bits);",
+            "{>>{r}} = bits;",
+        ),
+        (
+            "grown",
+            "shortint a[]; @ return a[0] * 10 + a[1] + a.size();",
+            "a = type(a)'(bits);",
+            "{>>{a}} = bits;",
+        ),
+        (
+            "packed_array",
+            "shortint h[2]; int x; h[0] = bits[15:0]; h[1] = bits[31:16]; @ return x;",
+            "x = int'(h);",
+            "x = {>>{h}};",
+        ),
+        (
+            "packed_queue",
+            "byte q[$]; int x; for (int i = 0; i < 4; i++) q.push_front(bits[8*i +: 8] + i); \
+             @ return x;",
+            "x = int'(q);",
+            "x = {>>{q}};",
+        ),
+        (
+            "regrouped",
+            "byte a[4]; shortint h[2]; int x; for (int i = 0; i < 4; i++) a[i] = bits[8*i +: 8]; \
+             @ return 3 * h[0] + h[1];",
+            "h = type(h)'(a);",
+            "x = {>>{a}}; {>>{h}} = x;",
+        ),
+        (
+            "kind",
+            "int a[2]; int q[$]; a[0] = bits; a[1] = 9; @ return q.size() * 100 + q[0] - q[1];",
+            "q = type(q)'(a);",
+            "foreach (a[i]) q.push_back(a[i]);",
+        ),
+    ] {
+        for (functions, statement) in [(&mut cast, written), (&mut twin, streamed)] {
+            functions.push_str(&format!(
+                "function automatic int bs_{name}(input logic [31:0] bits); {} endfunction\n",
+                body.replace('@', statement)
+            ));
+        }
+        for bits in ["32'h12345678", "32'hfe01807f"] {
+            calls.push(format!("bs_{name}({bits})"));
+        }
+    }
+    let calls: Vec<&str> = calls.iter().map(String::as_str).collect();
+    let cases = cases_of(&calls);
+    let declarations = "typedef struct { shortint hi; byte b; byte lo; } bs_s_t;";
+    let fixture = |functions| Fixture {
+        language: Language::SystemVerilog,
+        declarations,
+        functions,
+    };
+    compare_twin(
+        &["verilator"],
+        "bit-stream-casts",
+        "bit-stream casts",
+        &fixture(&cast),
+        &cases,
+        &runtime_module(&fixture(&twin), &cases),
+    );
+}
+
 /// What each reference says of a cast of an unpacked array or struct to its
 /// own type (IEEE 1800-2017 §6.24.1), which this crate reads: Verilator
 /// 5.054 takes the operand of a cast for a number and does not cast a
@@ -6849,25 +6968,71 @@ fn a_queue_cast_keeps_element_order_when_the_bound_and_ranges_change() {
 /// unpacked struct.
 #[test]
 fn the_references_refuse_a_cast_to_an_equivalent_unpacked_type() {
+    assert_references_refuse(
+        "equivalent-casts-refused",
+        &[
+            (
+                "array",
+                "int b[2] = '{1, 2}; int a[2]; a = type(a)'(b); return a[0] * 10 + a[1];",
+                "syntax error",
+                "Operator CAST expects a numeric Cast expr operand",
+            ),
+            (
+                "struct",
+                "typedef struct { int x; int y; } s_t; s_t b = '{3, 4}; s_t a; a = s_t'(b); \
+                 return 10 * a.x + a.y;",
+                "Unpacked structs not supported",
+                "Casting non-simple data type",
+            ),
+        ],
+    );
+}
+
+/// What each reference says of the bit-stream casts (IEEE 1800-2017
+/// §6.24.3) and of a cast between kinds of array (§6.24.1, §7.6) that this
+/// crate reads and it does not.
+#[test]
+fn the_references_refuse_most_bit_stream_casts() {
+    assert_references_refuse(
+        "bit-stream-casts-refused",
+        &[
+            (
+                "to_array",
+                "typedef byte b_t[4]; b_t a; a = b_t'(32'h12345678); return a[0];",
+                "",
+                "Unsupported: static cast to 'byte$[0:3]' from",
+            ),
+            (
+                "to_struct",
+                "typedef struct { shortint hi; shortint lo; } s_t; s_t s; \
+                 s = s_t'(32'h12345678); return s.hi;",
+                "Unpacked structs not supported",
+                "Casting non-simple data type",
+            ),
+            (
+                "from_array",
+                "byte a[4] = '{1, 2, 3, 4}; return int'(a);",
+                "needs an array index here",
+                "Unsupported: static cast to 'int' from 'byte$[0:3]'",
+            ),
+            (
+                "to_kind",
+                "typedef int q_t[$]; int b[2] = '{7, 9}; q_t q; q = q_t'(b); return q[1];",
+                "needs an array index here",
+                "Unsupported: static cast to 'int$[$]' from 'int$[0:1]'",
+            ),
+        ],
+    );
+}
+
+/// Asserts that each reference refuses the body of a constant function with
+/// the words given for it, Icarus Verilog's before Verilator's.
+fn assert_references_refuse(tag: &str, rows: &[(&str, &str, &str, &str)]) {
     let task = "record what the reference says of a cast of an unpacked array or struct";
     let icarus = have_reference("iverilog", task);
     let verilator = have_reference("verilator", task);
-    let dir = Scratch::new("iapyx-typing-differential", "equivalent-casts-refused");
-    for (name, body, icarus_says, verilator_says) in [
-        (
-            "array",
-            "int b[2] = '{1, 2}; int a[2]; a = type(a)'(b); return a[0] * 10 + a[1];",
-            "syntax error",
-            "Operator CAST expects a numeric Cast expr operand",
-        ),
-        (
-            "struct",
-            "typedef struct { int x; int y; } s_t; s_t b = '{3, 4}; s_t a; a = s_t'(b); \
-             return 10 * a.x + a.y;",
-            "Unpacked structs not supported",
-            "Casting non-simple data type",
-        ),
-    ] {
+    let dir = Scratch::new("iapyx-typing-differential", tag);
+    for (name, body, icarus_says, verilator_says) in rows {
         let file = dir.path().join(format!("{name}.sv"));
         std::fs::write(
             &file,

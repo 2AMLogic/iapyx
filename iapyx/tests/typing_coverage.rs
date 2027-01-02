@@ -125,49 +125,6 @@ const PROBES: &[Probe] = &[
                  {t'{a, b}, c} = 12'habc; return a; endfunction localparam int P = f();",
     },
     Probe {
-        section: "§6.24",
-        construct: "bit-stream cast from an integral value",
-        source: "typedef byte b_t[4]; localparam b_t X = b_t'(32'h12345678);",
-    },
-    Probe {
-        section: "§6.24",
-        construct: "bit-stream cast to a dynamic array",
-        source: "function automatic int f(); typedef byte b_t[]; b_t b = b_t'(32'h12345678); \
-                 return b.size(); endfunction localparam int P = f();",
-    },
-    Probe {
-        section: "§6.24",
-        construct: "bit-stream cast to a queue",
-        source: "function automatic int f(); typedef byte b_t[$]; b_t b = b_t'(32'h12345678); \
-                 return b.size(); endfunction localparam int P = f();",
-    },
-    Probe {
-        section: "§6.24",
-        construct: "bit-stream cast to a struct with a dynamically sized member",
-        source: "function automatic int f(); \
-                 typedef struct { byte head; byte data[]; byte tail; } b_t; \
-                 b_t b = b_t'(32'h12345678); return b.data.size(); endfunction \
-                 localparam int P = f();",
-    },
-    Probe {
-        section: "§6.24",
-        construct: "bit-stream cast from a string",
-        source: "typedef byte b_t[4]; localparam string S = \"abcd\"; \
-                 localparam b_t X = b_t'(S);",
-    },
-    Probe {
-        section: "§6.24",
-        construct: "bit-stream cast",
-        source: "typedef logic [15:0] word_t; localparam byte A[2] = '{8'h12, 8'h34}; \
-                 localparam word_t W = word_t'(A);",
-    },
-    Probe {
-        section: "§6.24",
-        construct: "between kinds of array",
-        source: "typedef int queue_t[$]; localparam int B[2] = '{7, 9}; \
-                 localparam queue_t Q = queue_t'(B);",
-    },
-    Probe {
         section: "§7.5, §7.8, §7.10",
         construct: "a slice on the left-hand side",
         source: "function automatic int f(); int q[$] = '{3, 7, 9}; q[1:3] = '{7, 8, 9}; return 1; endfunction \

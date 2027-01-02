@@ -1819,14 +1819,10 @@ fn reports(file: usize, evaluation: &Evaluation, diagnostics: &Diagnostics) -> V
         })
         .collect();
     reported.extend(evaluation.take_literal_diagnostics());
-    // A value that an error of the source kept from being read is no gap of
-    // its own: the error is what the expression reports.
-    let source_error = !diagnostics.errors().is_empty();
     reported.extend(
         diagnostics
             .unsupported_constructs()
             .iter()
-            .filter(|diagnostic| !(source_error && diagnostics.is_unread_value(diagnostic)))
             .map(|diagnostic| {
                 let what = diagnostic
                     .message

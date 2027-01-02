@@ -25,9 +25,15 @@ use crate::typing::system::{
     written_argument_positions, BitQuery,
 };
 use crate::typing::{
-    indexed_width_error, operands as written_operands, replication_count_error, zero_count_select,
-    Evaluator, Index, WrittenCast, EMPTY_BRACES, NO_POSITIVE_OPERAND, UNREAD_AGGREGATE_CAST,
+    indexed_width_error, operands as written_operands, replication_count_error,
+    size_cast_operand_error, stream_cast_type_error, zero_count_select, Evaluator, Index,
+    WrittenCast, EMPTY_BRACES, NO_POSITIVE_OPERAND,
 };
+
+/// What reports a bit-stream cast of an unpacked array or struct to an
+/// integral type or a string (IEEE 1800-2017 §6.24.3) in a process or a
+/// continuous assignment.
+const AGGREGATE_CAST: &str = "a bit-stream cast of an unpacked array or struct";
 
 /// How an expression is read as the source of an assignment (IEEE 1800
 /// §10.8, §10.10): on its own, in the type of a target, or as a value whose
@@ -262,15 +268,20 @@ impl Elaborator<'_> {
         let expr = self.builder.add_expr(Expr { kind, loc });
         if self.awaits_type(operand) {
             self.check_cast_later(ctx, target, operand, loc);
-        } else if self
-            .operand_type(ctx, node, Code::Assignment)
-            .is_some_and(|ty| ty.is_aggregate())
-        {
+        } else if let Some(ty) = self.operand_type(ctx, node, Code::Assignment) {
             // `cast_target` already refused explicit unpacked targets. Only
             // `const'` can give the operand's aggregate type here (§6.24.1).
             // A hierarchical operand goes through `check_cast_operand` later.
-            let what = "a `const` cast of an unpacked array or struct";
-            self.unsupported(Section::SvExpressions, loc, what);
+            if ty.is_aggregate() {
+                let what = "a `const` cast of an unpacked array or struct";
+                self.unsupported(Section::SvExpressions, loc, what);
+            } else if matches!(target, CastTarget::Type(_))
+                && self
+                    .operand_type(ctx, &written, Code::Assignment)
+                    .is_some_and(|ty| ty.is_aggregate())
+            {
+                self.unsupported(Section::SvExpressions, loc, AGGREGATE_CAST);
+            }
         }
         self.array_operand_type(ctx, node, expr);
         expr
@@ -279,30 +290,28 @@ impl Elaborator<'_> {
     /// The rules of a cast (IEEE 1800 §6.24.1) for an operand named
     /// through a hierarchy, whose type is known once the name resolves.
     pub(super) fn check_cast_operand(&mut self, target: CastTarget, ty: &DataType, loc: Loc) {
-        if let CastTarget::Type(id) = target {
-            let target_type = plan::data_type(self.design().r#type(id));
-            if let Some(message) = target_type.cast_operand_error(ty) {
-                self.error(Code::Assignment, loc, message);
-                return;
+        let aggregate = ty.is_aggregate();
+        let message = match target {
+            _ if *ty == DataType::Error => return,
+            CastTarget::Const => return,
+            CastTarget::Type(id) => {
+                let target = plan::data_type(self.design().r#type(id));
+                target.cast_operand_error(ty).or_else(|| {
+                    aggregate
+                        .then(|| stream_cast_type_error(&target, ty))
+                        .flatten()
+                })
             }
-        }
-        let message = match (target, ty) {
-            (_, DataType::Error) => return,
-            (CastTarget::Const, _) => return,
-            (_, ty) if ty.is_aggregate() => {
-                self.unsupported(Section::Typing, loc, UNREAD_AGGREGATE_CAST);
-                return;
+            CastTarget::Size(_) => size_cast_operand_error(ty),
+            CastTarget::Signing { .. } => {
+                (!ty.is_integral()).then(|| format!("`{ty}` has no bits to sign or to unsign"))
             }
-            (CastTarget::Size(_), DataType::String) => {
-                "the operand of a size cast shall be an integral value, and this is a string"
-                    .to_owned()
-            }
-            (CastTarget::Signing { .. }, ty) if !ty.is_integral() => {
-                format!("`{ty}` has no bits to sign or to unsign")
-            }
-            _ => return,
         };
-        self.error(Code::Assignment, loc, message);
+        if let Some(message) = message {
+            self.error(Code::Assignment, loc, message);
+        } else if aggregate {
+            self.unsupported(Section::SvExpressions, loc, AGGREGATE_CAST);
+        }
     }
 
     /// What a cast converts to, in the scope the cast stands in. `None`

@@ -14,6 +14,7 @@ use std::sync::Arc;
 use iapyx_value::{Sign, Vec4};
 
 use crate::typing::scope::identifier_key;
+use crate::typing::system::is_bit_stream;
 
 /// A declared range `[left:right]` of a dimension, as written: descending
 /// as `[7:0]` usually, or ascending (IEEE 1364-2005 §3.4, §3.10).
@@ -860,14 +861,19 @@ impl DataType {
 
     /// Type errors for an operand of a static cast to this type (IEEE 1800
     /// §6.24.1). A void call gives no value (§13.4.1). A string takes a
-    /// string or an integral value (§6.16, §6.22.4). A real takes no
+    /// string or an integral value (§6.16, §6.22.4), and the bytes of an
+    /// unpacked aggregate of bit-stream types (§6.24.3). A real takes no
     /// unpacked aggregate, as Verilator 5.054 also reports.
     pub(crate) fn cast_operand_error(&self, operand: &Self) -> Option<String> {
         let found = match operand {
             Self::Error => return None,
             Self::Void => "a void".to_owned(),
             ty if self.is_real() && ty.is_aggregate() => ty.to_string(),
-            ty if *self == Self::String && !ty.is_integral() && *ty != Self::String => {
+            ty if *self == Self::String
+                && !ty.is_integral()
+                && *ty != Self::String
+                && !(ty.is_aggregate() && is_bit_stream(ty)) =>
+            {
                 return Some(format!(
                     "the operand of a cast to `string` shall be an integral value or a string, and this is {ty}"
                 ));

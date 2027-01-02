@@ -48,14 +48,17 @@
 //! );
 //! ```
 
+mod bit_stream;
 mod case;
 pub(crate) use case::{CaseComparison, DontCares};
 pub(crate) mod const_fn;
 mod constructs;
-pub(crate) use constructs::{WrittenCast, UNREAD_AGGREGATE_CAST};
+pub(crate) use constructs::{stream_cast_type_error, WrittenCast};
 pub mod data_type;
 mod declaration;
-pub(crate) use declaration::{enum_member_names, signing_only, writes_type};
+pub(crate) use declaration::{
+    enum_member_names, signing_only, size_cast_operand_error, writes_type,
+};
 pub mod diagnostics;
 mod evaluator;
 mod expr;

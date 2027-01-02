@@ -10,6 +10,7 @@ use iapyx_syntax::text::TextRange;
 use iapyx_syntax::{SyntaxElement, SyntaxKind, SyntaxNode};
 use iapyx_value::{Bit, Sign, Vec4};
 
+use crate::typing::bit_stream::unpack;
 use crate::typing::data_type::{
     ArrayDimension, ArrayType, DataType, ElementType, Range, StructType,
 };
@@ -27,6 +28,7 @@ use crate::typing::operators::{
     can_order_strings, compare_strings, is_unbounded_endpoint, operands_of, string_of,
     unparenthesized,
 };
+use crate::typing::pattern_target::held_bits;
 use crate::typing::scope::{Binding, DelayCorner, LocalNames};
 use crate::typing::value::{AggregateSize, Value};
 
@@ -310,9 +312,9 @@ impl StreamSums {
 /// dynamically sized part, a dynamic array, a queue or a string, which the
 /// cast reads as a dynamic array of bytes, takes what they leave, and any
 /// later one is left empty.
-struct StreamTarget {
+pub(super) struct StreamTarget {
     /// The bits of the parts whose size the type gives.
-    fixed: u128,
+    pub(super) fixed: u128,
     /// The bits of one element of the first dynamically sized part: the
     /// stream gives it a whole number of them. `None` where every part has
     /// a fixed size.
@@ -320,7 +322,7 @@ struct StreamTarget {
 }
 
 impl StreamTarget {
-    /// Whether an integral or string operand can fill the destination
+    /// Whether an operand of a bit-stream type can fill the destination
     /// (§6.24.3). Without the value of an operand of a dynamic size, this is
     /// whether some size of it can: the bits known to be there and the size
     /// of its elements can rule out every one.
@@ -330,8 +332,11 @@ impl StreamTarget {
             // The one zero bit of an empty stream is only a placeholder.
             (OperandState::Ignored, ..) => 0,
             (_, Some(width), _) => u128::from(width),
-            (_, None, Some(Value::Str(bytes))) => bytes.len() as u128 * 8,
-            (_, None, _) => {
+            (_, None, Some(value)) => match held_bits(value) {
+                Some(bits) => bits,
+                None => return false,
+            },
+            (_, None, None) => {
                 return StreamWidth::of_type(&operand.ty)
                     .is_none_or(|width| self.takes_stream(&width))
             }
@@ -399,7 +404,7 @@ impl StreamTarget {
 /// bit-stream type, as a real or an unpacked union, or with an associative
 /// array, which is illegal as a destination: no bit of the stream names a
 /// key.
-fn stream_target(ty: &DataType) -> Option<StreamTarget> {
+pub(super) fn stream_target(ty: &DataType) -> Option<StreamTarget> {
     match ty {
         DataType::Array(array) => {
             let element = stream_target(&array.element_type())?;
@@ -446,16 +451,28 @@ fn stream_target(ty: &DataType) -> Option<StreamTarget> {
     }
 }
 
+/// Why `operand` is no operand of a bit-stream cast to `ty` (IEEE 1800-2017
+/// §6.24.3): one of the types is no stream of bits, or the bits do not fill
+/// the type. `None` where they do, and where only the value can tell.
+fn stream_cast_error(ty: &DataType, operand: &Evaluated) -> Option<String> {
+    match stream_target(ty).filter(|_| super::system::is_bit_stream(&operand.ty)) {
+        None => Some(format!("a value cannot be cast to `{ty}`")),
+        Some(target) if target.takes(operand) => None,
+        Some(_) => Some(format!(
+            "a value cannot be cast to `{ty}`: the bits of the operand do not fill the type exactly"
+        )),
+    }
+}
+
+/// [`stream_cast_error`] of an operand known by its type alone.
+pub(crate) fn stream_cast_type_error(ty: &DataType, operand: &DataType) -> Option<String> {
+    stream_cast_error(ty, &Evaluated::new(operand.clone(), None))
+}
+
 /// What reports a stream operand whose width no type gives, where nothing
 /// around the stream gives the width either (IEEE 1800-2017 §11.4.14).
 const UNPLACED_OPERAND: &str = "a dynamically sized bit-stream operand of a streaming \
      concatenation that is not the source of an assignment or the operand of a cast";
-
-/// What reports a cast of an unpacked array or struct that is not read yet:
-/// a bit-stream cast (IEEE 1800-2017 §6.24.3), and one that changes the
-/// kind of an array as an assignment does (§7.6).
-pub(crate) const UNREAD_AGGREGATE_CAST: &str =
-    "a cast of an unpacked array or struct to a type that is not equivalent to its own";
 
 /// The number of elements an array value holds.
 fn held_count(value: &Option<Value>) -> Option<usize> {
@@ -730,12 +747,10 @@ impl Evaluator<'_> {
         if let Some(message) = cast_type.cast_operand_error(&operand.ty) {
             return self.error(inner.text_range(), message);
         }
-        if operand.ty.is_aggregate() {
-            // Equivalent types include matching types (§6.22.2). Bit-stream
-            // casts (§6.24.3) and changes of array kind (§7.6) remain unread.
-            if !cast_type.is_aggregate() || !cast_type.equivalent_element(&operand.ty) {
-                return self.unsupported(node.text_range(), UNREAD_AGGREGATE_CAST);
-            }
+        // An operand that is assignment compatible with the type gives what
+        // an assignment stores (§6.24.1): one of an equivalent type (§6.22.2),
+        // or an array of another kind whose elements are equivalent (§7.6).
+        if operand.ty.is_aggregate() && cast_type.accepts_aggregate_assignment(&operand.ty) {
             // The operand was already typed in SELF. Repeating that walk
             // for a type query would double the work at each nested cast.
             let constant = matches!(from_operand, Some(WrittenCast::Const));
@@ -773,43 +788,15 @@ impl Evaluator<'_> {
             let value = evaluated.value.map(|value| value.convert_to(&cast_type));
             return Evaluated::new(cast_type, value);
         }
-        // A bit-stream cast to an unpacked array or struct (§6.24.3).
-        // Invalid destinations and width mismatches reach the error below.
-        if cast_type.is_aggregate() && (operand.ty.is_integral() || operand.ty == DataType::String)
+        // Any other cast of an unpacked array or struct, and one of an
+        // integral value or a string to one, is a bit-stream cast (§6.24.3).
+        if operand.ty.is_aggregate()
+            || cast_type.is_aggregate()
+                && (operand.ty.is_integral() || operand.ty == DataType::String)
         {
-            if let Some(target) = stream_target(&cast_type) {
-                // Reject a known mismatch before running the operand.
-                if target.takes(&operand) {
-                    let source = if operand.ty.is_integral() {
-                        "an integral value"
-                    } else {
-                        "a string"
-                    };
-                    let sized = match target.element {
-                        Some(_) => "a dynamically sized unpacked array or struct",
-                        None => "an unpacked array or struct",
-                    };
-                    let construct = format!("a bit-stream cast from {source} to {sized}");
-                    // An operator types the cast before it reads its value,
-                    // which can still show an error of the source.
-                    if !want {
-                        self.diags.unread_value(node.text_range(), &construct);
-                        return Evaluated::new(cast_type, None);
-                    }
-                    self.diags.reading_value(node.text_range(), &construct);
-                    // Check the constant expression even if its type already
-                    // gave the width (§13.4.3). A failed function body can
-                    // still give its return type.
-                    let errors = self.diags.error_count();
-                    let evaluated = read(self, SELF);
-                    if evaluated.ty == DataType::Error || self.diags.error_count() != errors {
-                        return Self::poison();
-                    }
-                    if target.takes(&evaluated) {
-                        return self.unsupported(node.text_range(), construct);
-                    }
-                }
-            }
+            return self.bit_stream_cast(node.text_range(), cast_type, &operand, want, |ev| {
+                read(ev, SELF)
+            });
         }
         if !cast_type.is_integral() && !cast_type.is_real() && cast_type != DataType::String {
             return self.error(
@@ -860,6 +847,48 @@ impl Evaluator<'_> {
             }
         });
         Evaluated::new(cast_type, value)
+    }
+
+    /// A bit-stream cast to `ty` (IEEE 1800-2017 §6.24.3): the bits of the
+    /// operand, in the order a streaming concatenation takes them, fill the
+    /// parts of the type in the order it declares them. `operand` is typed,
+    /// and `read` gives its value.
+    fn bit_stream_cast(
+        &mut self,
+        range: TextRange,
+        ty: DataType,
+        operand: &Evaluated,
+        want: bool,
+        read: impl FnOnce(&mut Self) -> Evaluated,
+    ) -> Evaluated {
+        // A known mismatch is rejected before the operand runs.
+        if let Some(message) = stream_cast_error(&ty, operand) {
+            return self.error(range, message);
+        }
+        if !want {
+            return Evaluated::new(ty, None);
+        }
+        let evaluated = read(self);
+        if evaluated.ty == DataType::Error {
+            return Self::poison();
+        }
+        let Some(value) = &evaluated.value else {
+            return Evaluated::new(ty, None);
+        };
+        if let Some(message) = stream_cast_error(&ty, &evaluated) {
+            return self.error(range, message);
+        }
+        // The one zero bit of an empty stream is only a placeholder.
+        let parts = if evaluated.state == OperandState::Ignored {
+            Some(Vec::new())
+        } else {
+            super::system::stream_parts(value, &evaluated.ty)
+        };
+        let bits: Vec<Bit> = parts.iter().flatten().flat_map(Vec4::to_bits).collect();
+        match unpack(&ty, &bits) {
+            Ok(value) => Evaluated::new(ty, Some(value)),
+            Err(message) => self.error(range, message),
+        }
     }
 
     /// Set membership (IEEE 1800-2017 §11.4.13): the operand against every
