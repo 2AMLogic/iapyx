@@ -28,6 +28,7 @@ use crate::design::{
 };
 use crate::typing::data_type::{ArrayDimension, DataType};
 use crate::typing::scope::{identifier_key, DelayCorner};
+use crate::typing::TYPE_OPERATOR_RANGE;
 use iapyx_value::Sign;
 
 /// What one declaration says about the object it names.
@@ -81,8 +82,9 @@ impl Scan {
         self.element.is_some() || self.complex || self.type_expr.is_some()
     }
 
-    /// The typing layer can read a type reference in the body scope, but
-    /// only elaboration rejects a packed dimension after the operator.
+    /// The typing layer can read a type reference in the body scope. It
+    /// rejects a packed dimension after the operator only for a constant
+    /// call, so elaboration reads such a type itself to report it for any.
     pub(super) fn takes_type_from_typing(&self) -> bool {
         !self.complex
             && self.qualifiers.is_empty()
@@ -1055,13 +1057,11 @@ impl Elaborator<'_> {
 
     /// The type operator gives a declaration the type of its operand
     /// (IEEE 1800-2017 §6.23). The grammar gives it no packed dimension.
+    /// The typing layer finds the same error in a function that a constant
+    /// expression calls, and [`Self::report`] keeps one of the two.
     fn type_operator_type(&mut self, ctx: Ctx, operator: &ast::DataType, loc: Loc) -> Type {
         if let Some(dim) = operator.packed_dimensions().next() {
-            self.error(
-                Code::Syntax,
-                self.loc(&dim),
-                "the type operator takes no range".to_owned(),
-            );
+            self.error(Code::Syntax, self.loc(&dim), TYPE_OPERATOR_RANGE.to_owned());
             return Type::ERROR;
         }
         let mut constants = RangeConstants {
@@ -1909,7 +1909,8 @@ impl RangeConstants<'_, '_> {
             // an escape a literal writes is the literal's, reported once with
             // the one the lowering of the expression reports; a name a
             // constant function declares twice waits until every scope is
-            // lowered; any other error of the language is the range's, the
+            // lowered; an error of the grammar keeps the code the lowering
+            // of the declaration reports it under, once with it; any other error of the language is the range's, the
             // port's or the parameter's.
             if matches!(diagnostic.code, Code::Unsupported | Code::Undeclared) {
                 self.elaborator.hierarchy_diagnostic(diagnostic);
@@ -1922,7 +1923,7 @@ impl RangeConstants<'_, '_> {
             let loc = diagnostic.loc.unwrap_or(self.at);
             let message = diagnostic.message.clone();
             let code = match diagnostic.code {
-                Code::Literal => Code::Literal,
+                Code::Literal | Code::Syntax => diagnostic.code,
                 _ => self.site.code(),
             };
             self.elaborator.error(code, loc, message);
