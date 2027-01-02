@@ -124,7 +124,7 @@ impl<'s> Parser<'s> {
         loop {
             if self.at(HASH)
                 && self.nth(1) == LPAREN
-                && self.nth(self.after_balanced_parens(1)) == COLON2
+                && self.tokens[self.after_parens(self.ahead(1))].kind == COLON2
             {
                 self.param_value_assignment();
             }
@@ -956,7 +956,6 @@ impl<'s> Parser<'s> {
         let list = self.start(ARG_LIST);
         self.expect(LPAREN);
         while !self.at_any(&[RPAREN, EOF]) {
-            let before = self.raw();
             self.reset_suppress();
             let port = self.start(TF_PORT);
             self.attributes();
@@ -973,7 +972,7 @@ impl<'s> Parser<'s> {
                 self.assertion_expr(context);
             }
             self.complete(port);
-            if !self.eat(COMMA) || self.raw() == before {
+            if !self.eat(COMMA) {
                 break;
             }
         }
@@ -1028,7 +1027,7 @@ impl<'s> Parser<'s> {
         self.expect(KW_disable);
         self.expect(KW_iff);
         // Preserve the inner condition of a wholly parenthesized form.
-        if self.at(LPAREN) && self.nth(self.after_balanced_parens(0)) == SEMI {
+        if self.at(LPAREN) && self.tokens[self.after_parens(self.ahead(0))].kind == SEMI {
             self.paren_expression_or_dist();
         } else {
             self.expression_or_dist(None);
@@ -1926,7 +1925,6 @@ impl<'s> Parser<'s> {
         let list = self.start(ARG_LIST);
         self.expect(LPAREN);
         while !self.at_any(&[RPAREN, EOF]) {
-            let before = self.raw();
             self.reset_suppress();
             let port = self.start(TF_PORT);
             self.attributes();
@@ -1947,7 +1945,7 @@ impl<'s> Parser<'s> {
             }
             self.complete(item);
             self.complete(port);
-            if !self.eat(COMMA) || self.raw() == before {
+            if !self.eat(COMMA) {
                 break;
             }
             if self.at(RPAREN) {
@@ -2095,12 +2093,12 @@ impl<'s> Parser<'s> {
         if !matches!(self.kind(), IDENT | ESCAPED_IDENT) && !self.at_unit_scope() {
             return false;
         }
-        let mut name = 1;
-        while self.nth(name) == COLON2 && matches!(self.nth(name + 1), IDENT | ESCAPED_IDENT) {
-            name += 2;
+        let is_name = |index: usize| matches!(self.tokens[index].kind, IDENT | ESCAPED_IDENT);
+        let mut name = self.ahead(1);
+        while self.tokens[name].kind == COLON2 && is_name(self.after(name)) {
+            name = self.after(self.after(name));
         }
-        matches!(self.nth(name), IDENT | ESCAPED_IDENT)
-            && self.nth(self.after_balanced_brackets(name + 1)) == LPAREN
+        is_name(name) && self.tokens[self.after_brackets(self.after(name))].kind == LPAREN
     }
 
     /// `checker_instantiation` (§A.4.1.4) uses property actual arguments
@@ -2162,10 +2160,9 @@ impl<'s> Parser<'s> {
                 self.covergroup_sample();
             }
             while !self.at_any(&[RPAREN, EOF]) {
-                let before = self.raw();
                 self.reset_suppress();
                 self.sv_tf_port(true);
-                if !self.eat(COMMA) || self.raw() == before {
+                if !self.eat(COMMA) {
                     break;
                 }
             }

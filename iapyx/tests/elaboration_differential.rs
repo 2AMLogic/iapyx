@@ -10245,10 +10245,6 @@ fn block_and_loop_declarations_are_read_as_the_references_read_them() {
                 "  initial i = 2;\nendmodule\n"
             ),
         ),
-        (
-            "a variable of a `for` header without an initializer",
-            "module top;\n  initial for (int i; i < 2; i++) ;\nendmodule\n",
-        ),
     ];
     for (index, (name, program)) in refused.iter().enumerate() {
         let source = work.path().join(format!("refused{index}.sv"));

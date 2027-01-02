@@ -38,9 +38,9 @@ use iapyx_syntax::Language;
 use iapyx_syntax::SyntaxKind::*;
 
 use super::build::{
-    self, ArrayShape, BindForm, BindTarget, BoundInstances, Builder, ClassArgument, ClassBindings,
-    Declared, HeldArgument, HeldAssignments, InBind, OutsideClass, PendingTarget, PendingType,
-    Placed, TypeActual, TypeName, TypeRef,
+    self, ArrayShape, BindForm, BindScope, BindTarget, BoundInstances, Builder, ClassArgument,
+    ClassBindings, Declared, HeldArgument, HeldAssignments, InBind, OutsideClass, PendingTarget,
+    PendingType, Placed, TypeActual, TypeName, TypeRef,
 };
 use super::instances::{ActiveBody, Declaration};
 use super::path::{Link, Path, Segment};
@@ -4198,9 +4198,10 @@ impl Builder {
         used: Option<Use>,
     ) -> Result<(SymbolId, Option<WildcardBinding>), Miss> {
         let lexical = lookup(&self.tables(), scope, name, used);
-        let Some(interface) = self.definitions.get(name).copied().filter(|&symbol| {
-            matches!(self.symbols[symbol].kind, SymbolKind::Element(element)
-                if self.elements[element].kind == ElementKind::Interface)
+        // In `bus.m bus`, lexical lookup can find the port itself. Look
+        // up its interface just as an instantiation of `bus` would.
+        let Some(interface) = self.visible_definition(scope, name).filter(|&symbol| {
+            matches!(self.symbols[symbol].kind, SymbolKind::Element(id) if self.is_interface(id))
         }) else {
             return lexical.or_else(|miss| self.std_type(pending, name, miss));
         };
@@ -4899,11 +4900,27 @@ impl Builder {
 
     /// Only a simple name can name a definition. In `p::chk`, `p` can
     /// name a package even when a module has the same name (§3.13, §17.3).
-    fn instance_definition(&self, path: &Path) -> Option<SymbolId> {
+    fn instance_definition(&self, scope: ScopeId, path: &Path) -> Option<SymbolId> {
         let [name] = path.segments.as_slice() else {
             return None;
         };
-        self.definitions.get(&name.text).copied()
+        self.visible_definition(scope, &name.text)
+    }
+
+    /// A nested module or interface is visible throughout the enclosing
+    /// body, before a file-level definition of the same name (§23.4, §25.3).
+    fn visible_definition(&self, scope: ScopeId, name: &str) -> Option<SymbolId> {
+        let mut next = Some(scope);
+        while let Some(scope) = next {
+            if let Some(&symbol) = self.scopes[scope].symbols.get(name) {
+                if matches!(self.symbols[symbol].kind, SymbolKind::Element(element) if self.is_nested(element))
+                {
+                    return Some(symbol);
+                }
+            }
+            next = self.scopes[scope].parent;
+        }
+        self.definitions.get(name).copied()
     }
 
     /// A module item can name a definition in the global namespace. A
@@ -4915,7 +4932,7 @@ impl Builder {
         path: &Path,
         procedural: bool,
     ) -> Result<SymbolId, Miss> {
-        let definition = self.instance_definition(path);
+        let definition = self.instance_definition(scope, path);
         if let Some(definition) = definition.filter(|_| !procedural) {
             return Ok(definition);
         }
@@ -5158,8 +5175,8 @@ impl Builder {
             {
                 let scope = self.target_scope(scope, self.binds[bind].file, scope_name);
                 self.binds[bind].form = match scope {
-                    Some(element) => BindForm::Instances {
-                        scope: Some(element),
+                    Some(target) => BindForm::Instances {
+                        scope: Some(target),
                         targets: targets(listed),
                     },
                     None => BindForm::Rejected,
@@ -5189,7 +5206,7 @@ impl Builder {
                 continue;
             }
             self.binds[bind].form = match self.target_scope(scope, self.binds[bind].file, first) {
-                Some(element) => BindForm::Scope(element),
+                Some(target) => BindForm::Scope(target),
                 None => BindForm::Rejected,
             };
         }
@@ -5204,9 +5221,10 @@ impl Builder {
         scope: ScopeId,
         file: FileId,
         node: &SyntaxNode,
-    ) -> Option<ElementId> {
-        let name = path::parse(node).text();
-        match self.definitions.get(&name).copied() {
+    ) -> Option<BindScope> {
+        let path = path::parse(node);
+        let name = path.text();
+        match self.instance_definition(scope, &path) {
             Some(symbol) => {
                 let SymbolKind::Element(element) = self.symbols[symbol].kind else {
                     unreachable!("a definition is a design element")
@@ -5215,7 +5233,7 @@ impl Builder {
                     self.elements[element].kind,
                     ElementKind::Module | ElementKind::Macromodule | ElementKind::Interface
                 ) {
-                    Some(element)
+                    Some(BindScope { element, symbol })
                 } else {
                     let what = self.elements[element].kind.with_article();
                     self.error(
@@ -5332,7 +5350,8 @@ impl Builder {
         let (scope, file) = (self.binds[bind].scope, self.binds[bind].file);
         match self.binds[bind].form.clone() {
             form @ (BindForm::Unread | BindForm::Rejected) => (form, Vec::new()),
-            BindForm::Scope(element) => {
+            BindForm::Scope(target) => {
+                let element = target.element;
                 let Some(first) = Self::bind_names(&self.binds[bind].node).into_iter().next()
                 else {
                     return (BindForm::Rejected, Vec::new());
@@ -5351,7 +5370,7 @@ impl Builder {
                         })
                         .map(|(id, _)| id)
                         .collect();
-                    return (BindForm::Scope(element), vec![(element, parents)]);
+                    return (BindForm::Scope(target), vec![(element, parents)]);
                 }
                 let form = BindForm::Instances {
                     scope: None,
@@ -5375,7 +5394,12 @@ impl Builder {
                         node: named.node.clone(),
                         reference,
                     });
-                    let valid = self.instances_to_bind(&found, target, file, &named.node);
+                    let valid = self.instances_to_bind(
+                        &found,
+                        target.map(|t| t.element),
+                        file,
+                        &named.node,
+                    );
                     parents.extend(valid);
                 }
                 let form = BindForm::Instances {
@@ -5855,10 +5879,10 @@ impl Builder {
             }
         }
         for bind in 0..self.binds.len() {
-            let BindForm::Scope(element) = self.binds[bind].form else {
+            let BindForm::Scope(target) = self.binds[bind].form else {
                 continue;
             };
-            if !under.contains(&element) {
+            if !under.contains(&target.element) {
                 continue;
             }
             let (file, node) = (self.binds[bind].file, self.binds[bind].node.clone());
@@ -5928,23 +5952,24 @@ impl Builder {
     /// The label after the keyword that closes a declaration, `endmodule : m`,
     /// `endfunction : f` and `endgroup : cg`, and after the `end` of a
     /// generate block, is the name of what the construct declares (IEEE 1800
-    /// A.1.2, A.2.3, A.2.4, A.2.10, A.2.11, A.4.2, A.6.11). A mismatched
+    /// A.1.2, A.2.3, A.2.4, A.2.10, A.2.11, A.4.2, A.5.1, A.6.11). A mismatched
     /// label is reported at the label. A match refers to the declaration.
     /// The label of `endconfig` is read with its configuration (A.1.5).
     /// The parser checks the label of a named procedural block (A.6.3).
     fn check_end_labels(&mut self) {
         let mut closed = Vec::new();
         for (element, declaration) in self.elements.iter().enumerate() {
-            let (what, end) = match declaration.kind {
-                ElementKind::Module | ElementKind::Macromodule => ("module", KW_endmodule),
-                ElementKind::Interface => ("interface", KW_endinterface),
-                ElementKind::Program => ("program", KW_endprogram),
-                ElementKind::Package => ("package", KW_endpackage),
-                ElementKind::Class => ("class", KW_endclass),
-                ElementKind::Checker => ("checker", KW_endchecker),
+            let (what, end, clause) = match declaration.kind {
+                ElementKind::Module | ElementKind::Macromodule => ("module", KW_endmodule, "A.1.2"),
+                ElementKind::Interface => ("interface", KW_endinterface, "A.1.2"),
+                ElementKind::Program => ("program", KW_endprogram, "A.1.2"),
+                ElementKind::Package => ("package", KW_endpackage, "A.1.2"),
+                ElementKind::Class => ("class", KW_endclass, "A.1.2"),
+                ElementKind::Checker => ("checker", KW_endchecker, "A.1.2"),
+                ElementKind::Primitive => ("primitive", KW_endprimitive, "A.5.1"),
                 _ => continue,
             };
-            let Some(node) = Self::end_label(&declaration.node, end) else {
+            let Some(node) = ast::end_label(&declaration.node, end) else {
                 continue;
             };
             let declared_in = self.scopes[declaration.scope].parent;
@@ -5958,7 +5983,7 @@ impl Builder {
                 node,
                 what,
                 name: declaration.name.clone(),
-                rule: format!("the label of `end{what}` is the name of the {what} (A.1.2)"),
+                rule: format!("the label of `end{what}` is the name of the {what} ({clause})"),
                 symbol,
             });
         }
@@ -5976,7 +6001,7 @@ impl Builder {
                 }
                 _ => continue,
             };
-            if let Some(node) = Self::end_label(&declaration.node, end) {
+            if let Some(node) = ast::end_label(&declaration.node, end) {
                 closed.push(ClosedLabel {
                     scope: declaration.scope,
                     file: declaration.file,
@@ -6020,7 +6045,7 @@ impl Builder {
             {
                 continue;
             }
-            let Some(label) = Self::end_label(&node, KW_end) else {
+            let Some(label) = ast::end_label(&node, KW_end) else {
                 continue;
             };
             let range = label.text_range();
@@ -6057,7 +6082,7 @@ impl Builder {
             ScopeKind::Task => ("task", KW_endtask, "A.2.4"),
             _ => ("function", KW_endfunction, "A.2.3"),
         };
-        if let Some(node) = Self::end_label(node, end) {
+        if let Some(node) = ast::end_label(node, end) {
             self.closed_label(ClosedLabel {
                 scope,
                 file,
@@ -6090,19 +6115,6 @@ impl Builder {
         }
         let symbol = named.then_some(label.symbol).flatten();
         self.connection_reference(label.scope, label.file, label.node, symbol);
-    }
-
-    /// The `NAME` after the keyword `end` that closes `node`, when a label
-    /// follows it. This assumes nested declarations have their own nodes.
-    /// Parser recovery can expose a nested closing keyword as a direct child.
-    fn end_label(node: &SyntaxNode, end: iapyx_syntax::SyntaxKind) -> Option<SyntaxNode> {
-        node.children_with_tokens()
-            .skip_while(|element| element.kind() != end)
-            .filter_map(|element| match element {
-                SyntaxElement::Node(node) if node.kind() == NAME => Some(node),
-                _ => None,
-            })
-            .next()
     }
 
     /// The names of one configuration. iapyx reads no library map file, so
@@ -9002,10 +9014,8 @@ impl Builder {
         if self.scopes[scope].kind == ScopeKind::Unit {
             for file in 0..self.files.len() {
                 let root = self.files[file].parse.syntax();
-                for item in root.children().collect::<Vec<_>>() {
-                    if item.kind() == MODULE_ITEM {
-                        self.walk(self.unit, file, &item);
-                    }
+                for item in root.child_nodes(MODULE_ITEM) {
+                    self.walk(self.unit, file, &item);
                 }
             }
             return;
@@ -11139,7 +11149,14 @@ impl Builder {
         }
         let members = match self.value_member(&ty, name, is_call, selects.indices) {
             Ok(cursor) => {
-                self.check_virtual_component(&ty, name, selects.indices, file, &segment.node, text);
+                self.check_virtual_component(
+                    &ty,
+                    name,
+                    selects.indices,
+                    (written_in, file),
+                    &segment.node,
+                    text,
+                );
                 self.check_state_write(&cursor, file, &segment.node, text);
                 self.note_randomized(&cursor, segment, file, ty.scope, false);
                 return Some(cursor);
@@ -11221,7 +11238,14 @@ impl Builder {
         let receiver_indices = step.selects.indices;
         let members = match self.value_member(ty, name, step.call, receiver_indices) {
             Ok(cursor) => {
-                self.check_virtual_component(ty, name, receiver_indices, file, &segment.node, text);
+                self.check_virtual_component(
+                    ty,
+                    name,
+                    receiver_indices,
+                    (written_in, file),
+                    &segment.node,
+                    text,
+                );
                 self.check_state_write(&cursor, file, &segment.node, text);
                 return Some(cursor);
             }
@@ -12229,25 +12253,21 @@ impl Builder {
         if matches!(form, BindForm::Unread | BindForm::Rejected) {
             return;
         }
-        // The name of a target scope is a definition; a target instance is
-        // recorded with what it named.
-        if matches!(
-            form,
-            BindForm::Scope(_) | BindForm::Instances { scope: Some(_), .. }
-        ) {
+        if let BindForm::Scope(target)
+        | BindForm::Instances {
+            scope: Some(target),
+            ..
+        } = &form
+        {
             if let Some(first) = Self::bind_names(node).into_iter().next() {
-                let declared =
-                    path::identifier(&first).and_then(|name| self.definitions.get(&name).copied());
-                if let Some(declared) = declared {
-                    self.references.push(Reference {
-                        node: first,
-                        scope,
-                        file,
-                        target: Some(Target::Symbol(declared)),
-                        instance: None,
-                        sites: Vec::new(),
-                    });
-                }
+                self.references.push(Reference {
+                    node: first,
+                    scope,
+                    file,
+                    target: Some(Target::Symbol(target.symbol)),
+                    instance: None,
+                    sites: Vec::new(),
+                });
             }
         }
         if let BindForm::Instances { targets, .. } = &form {
@@ -12280,7 +12300,7 @@ impl Builder {
         let reading: Vec<(ScopeId, Option<BoundInstances>)> = match &self.binds[bind].form {
             BindForm::Unread | BindForm::Rejected => return,
             BindForm::Scope(_) if placed.is_empty() => return,
-            BindForm::Scope(element) => vec![(self.elements[*element].scope, None)],
+            BindForm::Scope(target) => vec![(self.elements[target.element].scope, None)],
             BindForm::Instances { .. } => placed
                 .iter()
                 .map(|(element, parents)| {
@@ -13932,7 +13952,8 @@ impl Builder {
             .map(|pending| (pending.symbol, &pending.node))
             .chain(ports)
             .filter_map(|(symbol, node)| {
-                let definition = self.instance_definition(&path::parse(node))?;
+                let definition =
+                    self.instance_definition(self.symbols[symbol].scope, &path::parse(node))?;
                 Some((symbol, self.element_scope(definition)?))
             })
             .collect();
@@ -17119,7 +17140,13 @@ impl Builder {
             self.check_bare_member(scope, file, &first.node, symbol, &first.text);
         }
         match found {
-            Ok(symbol) if self.bound.contains_key(&symbol) => {
+            // A bind or a conditional instantiation of a nested module
+            // can leave a child of this name in only some parents. Look
+            // for that child before searching upward from each reader.
+            Ok(symbol)
+                if self.bound.contains_key(&symbol)
+                    || matches!(self.symbols[symbol].kind, SymbolKind::Element(id) if self.is_nested(id)) =>
+            {
                 let used = self.used(file, &first.node);
                 let mut found = Vec::new();
                 let mut missing = Vec::new();
@@ -17373,6 +17400,9 @@ impl Builder {
     /// reference says what does not resolve. The connection is the one
     /// indexed by [`Self::matched`] for this instance and header position.
     fn connection(&mut self, port: SymbolId, site: InstanceId) -> Connection {
+        // A nested module can read an enclosing port directly or pass it
+        // on to another instance. Both use the declaring instance's slots.
+        let site = self.declaring_instance(port, site);
         let backing = self.backing_port(port);
         let open = Connection::Open {
             port: backing,
@@ -20663,7 +20693,7 @@ impl Builder {
                     &ty,
                     &segment.text,
                     selects.indices,
-                    file,
+                    (written_in, file),
                     &segment.node,
                     text,
                 );
@@ -21710,18 +21740,49 @@ impl Builder {
         text: impl fmt::Display,
     ) -> Option<Cursor> {
         let cursor = self.cursor_of(symbol, instance);
-        if let Some(id) = instance.filter(|_| cursor.is_none() && self.bound.contains_key(&symbol))
-        {
-            self.error(file, segment.node.text_range(), format!(
-                "`{}` is not an instance in `{}`: a `bind` directive binds it into the instances it names ({text})",
-                segment.text, self.instances[id].name
-            ));
+        if let Some(id) = instance.filter(|_| cursor.is_none()) {
+            if self.bound.contains_key(&symbol) {
+                self.error(file, segment.node.text_range(), format!(
+                    "`{}` is not an instance in `{}`: a `bind` directive binds it into the instances it names ({text})",
+                    segment.text, self.instances[id].name
+                ));
+            } else if matches!(self.symbols[symbol].kind, SymbolKind::Element(element) if self.is_nested(element))
+            {
+                self.error(
+                    file,
+                    segment.node.text_range(),
+                    format!(
+                        "`{}` is not an instance in `{}` ({text})",
+                        segment.text, self.instances[id].name
+                    ),
+                );
+            }
         }
         cursor
     }
 
+    /// A nested body can find a symbol in an enclosing module (§23.4).
+    /// Follow the reader's own parent chain to the instance that owns that
+    /// declaration. A local declaration, including one hiding an outer
+    /// name, stays in the reader.
+    fn declaring_instance(&self, symbol: SymbolId, reader: InstanceId) -> InstanceId {
+        if !self.instances[reader]
+            .element
+            .is_some_and(|id| self.is_nested(id))
+        {
+            return reader;
+        }
+        let Some(owner) = self.element_of(self.symbols[symbol].scope) else {
+            return reader;
+        };
+        std::iter::successors(Some(reader), |&id| self.instances[id].parent)
+            .find(|&id| self.instances[id].element == Some(owner))
+            .unwrap_or(reader)
+    }
+
     /// Where a symbol lets a hierarchical name go.
     fn cursor_of(&self, symbol: SymbolId, instance: Option<InstanceId>) -> Option<Cursor> {
+        let instance = instance.map(|reader| self.declaring_instance(symbol, reader));
         let symbol = match (self.bound.get(&symbol), instance) {
             (Some(name), Some(parent)) => *name.at.get(&parent)?,
             _ => symbol,
@@ -21751,7 +21812,13 @@ impl Builder {
                     return Some(Cursor::Package(*element));
                 }
                 if self.elements[*element].kind.is_instantiated() {
-                    return None;
+                    // An implicit nested instance may exist only in the
+                    // parents where a generate branch was inactive.
+                    return self
+                        .instance_children
+                        .get(&(instance?, symbol))
+                        .copied()
+                        .map(Cursor::Instance);
                 }
                 Some(Cursor::Scope(self.elements[*element].scope, None))
             }

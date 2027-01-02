@@ -1136,6 +1136,544 @@ fn extern_headers_leave_members_to_the_definition() {
     one_error(&design, &["unknown module type `missing`"]);
 }
 
+/// The paths of every instance under `$root`, in the order of the tree.
+fn instance_paths(design: &Design) -> Vec<String> {
+    (1..design.instances().len())
+        .map(|id| design.instance_path(id).join("."))
+        .collect()
+}
+
+/// The scope of the module or the interface `name` that the body of the
+/// element `around` declares.
+fn nested_body(design: &Design, around: &str, name: &str) -> usize {
+    let symbol = design.symbols_of(body(design, around))[name];
+    design
+        .elements()
+        .iter()
+        .find(|element| {
+            element.name == name
+                && design.scopes()[element.scope].parent == Some(design.symbol(symbol).scope)
+        })
+        .unwrap_or_else(|| panic!("{around} declares no element {name:?}"))
+        .scope
+}
+
+#[test]
+fn a_module_declared_in_a_module_is_a_name_of_that_module() {
+    // IEEE 1800 §3.13: the definitions name space holds the modules that
+    // are not nested (a), and a nested one is a name of the module that
+    // declares it (e). So two modules each declare their own `inner`, and
+    // neither is a definition: nothing outside them names it.
+    for (keyword, end) in [
+        ("module", "endmodule"),
+        ("macromodule", "endmodule"),
+        ("interface", "endinterface"),
+    ] {
+        let text = format!(
+            "module a; {keyword} inner; logic in_a; {end} inner i(); logic w = i.in_a; endmodule\n\
+             module b; {keyword} inner; logic in_b; {end} inner i(); logic w = i.in_b; endmodule\n"
+        );
+        let design = resolve(&text);
+        clean(&design);
+        let nested: Vec<_> = design
+            .elements()
+            .iter()
+            .filter(|element| element.name == "inner")
+            .collect();
+        assert_eq!(nested.len(), 2, "{text}");
+        for element in &nested {
+            assert_ne!(
+                design.scopes()[element.scope].parent,
+                Some(design.unit()),
+                "{text}"
+            );
+        }
+        assert_eq!(instance_paths(&design), ["a", "a.i", "b", "b.i"], "{text}");
+        for (around, member) in [("a", "in_a"), ("b", "in_b")] {
+            let Target::Symbol(symbol) = target(&design, &format!("i.{member}")) else {
+                panic!("`i.{member}` names no declaration");
+            };
+            assert_eq!(
+                design.symbol(symbol).scope,
+                nested_body(&design, around, "inner"),
+                "{text}"
+            );
+        }
+
+        let outside =
+            format!("module a; {keyword} inner; {end} endmodule module b; inner i(); endmodule");
+        one_error(&resolve(&outside), &["unknown module type `inner`"]);
+    }
+
+    // The nested module is found before a definition of the same name,
+    // which is what the name names everywhere else (§23.4).
+    let design = resolve(
+        "module inner; wire of_the_definition; endmodule\n\
+         module a; module inner; wire of_a; endmodule inner i(); wire w; assign w = i.of_a; endmodule\n\
+         module b; inner i(); wire w; assign w = i.of_the_definition; endmodule\n",
+    );
+    clean(&design);
+    assert_eq!(instance_paths(&design), ["a", "a.i", "b", "b.i"]);
+
+    // It shares the name space of the body with the nets, the variables
+    // and the instances declared there (§3.13 e).
+    for collision in [
+        "wire inner;",
+        "inner inner();",
+        "interface inner; endinterface",
+    ] {
+        let text = format!("module a;\n  module inner; endmodule\n  {collision}\nendmodule\n");
+        one_error(
+            &resolve(&text),
+            &[
+                "t.sv:3:",
+                "`inner` is already declared in this scope",
+                "2:3",
+            ],
+        );
+    }
+}
+
+#[test]
+fn a_nested_module_reads_the_names_around_it_unless_it_hides_them() {
+    // IEEE 1800 §23.4: the outer name space is visible to the inner
+    // module, unless a local name hides it, when the module is declared
+    // and instantiated in the same scope.
+    let text = "module top;\n\
+                  localparam int N = 2;\n\
+                  typedef logic [1:0] pair_t;\n\
+                  function automatic int twice(input int v); return 2 * v; endfunction\n\
+                  wire outer;\n\
+                  wire hidden;\n\
+                  module inner;\n\
+                    wire hidden;\n\
+                    pair_t p;\n\
+                    wire [N-1:0] bus;\n\
+                    int r = twice(N);\n\
+                    assign bus[0] = outer;\n\
+                    assign bus[1] = hidden;\n\
+                    module innermost; wire z; assign z = outer & hidden; endmodule\n\
+                  endmodule\n\
+                  inner i();\n\
+                endmodule\n";
+    let design = resolve(text);
+    clean(&design);
+    let top = body(&design, "top");
+    let inner = nested_body(&design, "top", "inner");
+    let scope_of = |name: &str| {
+        let scopes: Vec<_> = design
+            .references()
+            .iter()
+            .filter(|reference| reference.node.text() == name)
+            .map(|reference| match reference.target {
+                Some(Target::Symbol(symbol)) => design.symbol(symbol).scope,
+                other => panic!("{name:?} resolved to {other:?}"),
+            })
+            .collect();
+        assert!(!scopes.is_empty(), "no name {name:?}");
+        scopes
+    };
+    for outer in ["N", "pair_t", "twice", "outer"] {
+        assert!(scope_of(outer).iter().all(|&scope| scope == top), "{outer}");
+    }
+    // Both uses, in `inner` and in the module it declares in turn.
+    assert_eq!(scope_of("outer").len(), 2);
+    assert_eq!(scope_of("hidden"), [inner, inner]);
+
+    // A name neither declares is as undeclared there as anywhere.
+    one_error(
+        &resolve("module top; module inner; wire w; assign w = nowhere; endmodule endmodule"),
+        &["`nowhere` is not declared"],
+    );
+}
+
+#[test]
+fn a_nested_module_reads_instances_of_its_own_enclosing_module() {
+    // The lookup of u is lexical (§23.4), but descent must start from the
+    // particular instance of mid that contains the reader. The two port
+    // connections make a descent from the wrong parent observable.
+    for (instance, reader) in [("", "inner"), ("inner i();", "i")] {
+        let design = resolve(&format!(
+            "interface bus_a; logic x; endinterface\n\
+             interface bus_b; logic x; endinterface\n\
+             module leaf(interface p); wire flag = 1; endmodule\n\
+             module mid(interface bus);\n\
+               leaf u(bus);\n\
+               module inner; initial $display(u.flag, u.p.x, bus.x); endmodule\n\
+               {instance}\n\
+             endmodule\n\
+             module top; bus_a a(); bus_b b(); mid m1(a); mid m2(b); endmodule\n"
+        ));
+        clean(&design);
+        assert_eq!(
+            reference(&design, "u.flag").instance,
+            Some(instance_at(&design, "top.m1.u"))
+        );
+        for path in ["u.p.x", "bus.x"] {
+            assert_eq!(
+                resolved_in(&design, path),
+                [
+                    (
+                        format!("top.m1.{reader}"),
+                        Some(interface_member(&design, "bus_a", "x"))
+                    ),
+                    (
+                        format!("top.m2.{reader}"),
+                        Some(interface_member(&design, "bus_b", "x"))
+                    ),
+                ],
+                "{path}"
+            );
+        }
+    }
+
+    let design = resolve(concat!(
+        "module leaf; wire flag; endmodule\n",
+        "module other; wire flag; endmodule\n",
+        "module top; leaf u();\n",
+        "  module inner; other u(); wire z = u.flag;\n",
+        "    module deep; wire z = u.flag; endmodule\n",
+        "  endmodule\n",
+        "endmodule\n",
+    ));
+    clean(&design);
+    let reads: Vec<_> = design
+        .references()
+        .iter()
+        .filter(|r| r.node.text() == "u.flag")
+        .collect();
+    assert_eq!(reads.len(), 2);
+    for read in reads {
+        assert_eq!(
+            read.target,
+            Some(Target::Symbol(symbol_of(&design, "other", "flag")))
+        );
+        assert_eq!(read.instance, Some(instance_at(&design, "top.inner.u")));
+    }
+}
+
+#[test]
+fn a_nested_module_forwards_the_interface_port_of_its_enclosing_instance() {
+    for (ports, instance, reader) in [("(interface q)", "inner i(other);", "i"), ("", "", "inner")]
+    {
+        let design = resolve(&format!(
+            "interface left_bus; logic x; endinterface\n\
+             interface right_bus; logic x; endinterface\n\
+             module leaf(interface p); wire z = p.x; endmodule\n\
+             module mid(interface bus, interface other);\n\
+               module inner{ports}; wire y = bus.x; leaf u(bus); endmodule\n\
+               {instance}\n\
+             endmodule\n\
+             module top; left_bus a(); right_bus b(); mid m(a,b); mid n(b,a); endmodule\n"
+        ));
+        clean(&design);
+        for (path, child) in [("bus.x", ""), ("p.x", ".u")] {
+            assert_eq!(
+                resolved_in(&design, path),
+                [
+                    (
+                        format!("top.m.{reader}{child}"),
+                        Some(interface_member(&design, "left_bus", "x"))
+                    ),
+                    (
+                        format!("top.n.{reader}{child}"),
+                        Some(interface_member(&design, "right_bus", "x"))
+                    ),
+                ],
+                "{reader}: {path}"
+            );
+        }
+    }
+}
+
+#[test]
+fn deeply_nested_module_and_interface_bodies_resolve_on_the_test_stack() {
+    for kind in ["module", "interface"] {
+        let mut source = String::from("module top;\n");
+        for i in 0..400 {
+            source.push_str(&format!("{kind} n{i};\n"));
+        }
+        source.push_str(&format!("end{kind}\n").repeat(400));
+        source.push_str("endmodule\n");
+        assert!(iapyx_syntax::parse_systemverilog(&source).is_ok());
+        let design = resolve(&source);
+        clean(&design);
+        assert_eq!(design.elements().len(), 401);
+        assert_eq!(
+            design.instances().len(),
+            if kind == "module" { 402 } else { 2 }
+        );
+    }
+}
+
+#[test]
+fn a_nested_module_without_ports_is_instantiated_once_where_it_is_declared() {
+    // IEEE 1800 §23.4: a nested module with no ports that is not
+    // explicitly instantiated is instantiated once, with an instance name
+    // identical to the module name; one with ports is ignored.
+    let portless = "module top;\n  module inner;\n    wire x;\n  endmodule\nendmodule\n";
+    let design = resolve(portless);
+    clean(&design);
+    assert_eq!(instance_paths(&design), ["top", "top.inner"]);
+
+    let explicit = "module top; module inner; wire x; endmodule inner i(); endmodule";
+    let design = resolve(explicit);
+    clean(&design);
+    assert_eq!(instance_paths(&design), ["top", "top.i"]);
+
+    for header in ["(input wire a)", "(a)", "#(parameter P = 1)(input wire a)"] {
+        let text = format!("module top; module inner{header}; wire x; endmodule endmodule");
+        let design = resolve(&text);
+        assert_eq!(instance_paths(&design), ["top"], "{text}");
+    }
+    // An empty list of ports is no port, and a parameter is none.
+    for header in ["()", " #(parameter P = 1)"] {
+        let text = format!("module top; module inner{header}; wire x; endmodule endmodule");
+        let design = resolve(&text);
+        clean(&design);
+        assert_eq!(instance_paths(&design), ["top", "top.inner"], "{text}");
+    }
+
+    // The instance is in each instance of the module that declares the
+    // module, and a hierarchical name goes through it by the module's name.
+    let design = resolve(
+        "module mid;\n\
+           module inner; wire x; module innermost; wire z; endmodule endmodule\n\
+           wire w;\n\
+           assign w = inner.x;\n\
+           assign w = inner.innermost.z;\n\
+         endmodule\n\
+         module top; mid a(); mid b(); wire w; assign w = a.inner.x; endmodule\n",
+    );
+    clean(&design);
+    assert_eq!(
+        instance_paths(&design),
+        [
+            "top",
+            "top.a",
+            "top.a.inner",
+            "top.a.inner.innermost",
+            "top.b",
+            "top.b.inner",
+            "top.b.inner.innermost"
+        ]
+    );
+    for name in ["inner.x", "inner.innermost.z", "a.inner.x"] {
+        assert!(matches!(target(&design, name), Target::Symbol(_)), "{name}");
+    }
+
+    // A module with ports has no instance to go through.
+    one_error(
+        &resolve(
+            "module top; module inner(input wire a); wire x; endmodule \
+             wire w; assign w = inner.x; endmodule",
+        ),
+        &["`inner` is not declared", "inner.x"],
+    );
+
+    // An interface is no nested module: it is instantiated where an
+    // instantiation names it, and nowhere else.
+    let design = resolve("module top; interface bus; logic v; endinterface endmodule");
+    clean(&design);
+    assert_eq!(instance_paths(&design), ["top"]);
+}
+
+#[test]
+fn only_an_active_generate_suppresses_the_implicit_nested_instance() {
+    let source = concat!(
+        "module mid #(parameter ON=0);\n",
+        "  module inner; wire x=1; endmodule\n",
+        "  if (ON) begin : g inner i(); wire y=i.x; end\n",
+        "  else begin : other wire y=inner.x; end\n",
+        "endmodule\n",
+        "module top; mid a(); mid #(1) b(); wire z=a.inner.x; endmodule\n",
+    );
+    let design = resolve(source);
+    clean(&design);
+    assert_eq!(
+        instance_paths(&design),
+        ["top", "top.a", "top.a.inner", "top.b", "top.b.i"]
+    );
+    for (path, instance) in [
+        ("inner.x", "top.a.inner"),
+        ("a.inner.x", "top.a.inner"),
+        ("i.x", "top.b.i"),
+    ] {
+        assert_eq!(
+            reference(&design, path).instance,
+            Some(instance_at(&design, instance)),
+            "{path}"
+        );
+    }
+    one_error(
+        &resolve(&source.replace("a.inner.x", "b.inner.x")),
+        &["`inner` is not an instance in `b`", "b.inner.x"],
+    );
+}
+
+#[test]
+fn a_bind_target_scope_references_the_nested_declaration_it_selects() {
+    for global in ["module inner; endmodule\n", ""] {
+        let design = resolve(&format!(
+            "{global}module leaf; endmodule\n\
+             module top;\n\
+               module inner; endmodule\n\
+               inner b();\n\
+               bind inner : b leaf bound();\n\
+             endmodule\n"
+        ));
+        clean(&design);
+        instance_at(&design, "top.b.bound");
+        let local = Target::Symbol(symbol_of(&design, "top", "inner"));
+        let uses: Vec<_> = design
+            .references()
+            .iter()
+            .filter(|r| r.node.text() == "inner")
+            .map(|r| r.target)
+            .collect();
+        assert_eq!(uses, [Some(local), Some(local)], "{global}");
+    }
+}
+
+#[test]
+fn a_nested_declaration_is_named_wherever_its_body_reaches() {
+    // A nested module is named before and after its declaration, in a
+    // generate block and in another module of the same body, and its
+    // parameters and ports are those an instantiation is checked against.
+    let design = resolve(
+        "module top;\n\
+           inner early();\n\
+           module inner #(parameter int W = 1)(input wire [W-1:0] a); wire x; endmodule\n\
+           wire [3:0] s;\n\
+           wire w;\n\
+           assign w = early.x;\n\
+           if (1) begin : g inner #(.W(4)) in_block(.a(s)); end\n\
+           module other; inner beside(); wire y; assign y = beside.x; endmodule\n\
+         endmodule\n",
+    );
+    clean(&design);
+    assert_eq!(
+        instance_paths(&design),
+        [
+            "top",
+            "top.early",
+            "top.other",
+            "top.other.beside",
+            "top.in_block"
+        ]
+    );
+    reports(
+        &resolve(
+            "module top;\n\
+               module inner #(parameter int W = 1)(input wire a); endmodule\n\
+               wire s;\n\
+               inner #(.NOPE(4)) i(.missing(s));\n\
+             endmodule\n",
+        ),
+        &[
+            "parameter `NOPE` is not declared by `inner`",
+            "port `missing` is not declared by `inner`",
+        ],
+    );
+
+    // A `bind` directive names it as its target scope (§23.11), and binds
+    // into its instances.
+    let design = resolve(
+        "module leaf; wire x; endmodule\n\
+         module top;\n\
+           module inner; wire y; endmodule\n\
+           bind inner leaf bound();\n\
+         endmodule\n",
+    );
+    clean(&design);
+    assert_eq!(
+        instance_paths(&design),
+        ["top", "top.inner", "top.inner.bound"]
+    );
+
+    // A nested interface is the type of an instance, of an interface port
+    // and of a virtual interface of the body that declares it (§25.3).
+    for port in ["port", "bus"] {
+        let design = resolve(&format!(
+            "interface bus; endinterface\n\
+             module top;\n\
+               interface bus; logic v; modport m(input v); endinterface\n\
+               bus b();\n\
+               module user(bus.m {port}); wire q; assign q = {port}.v; endmodule\n\
+               user u(b);\n\
+               virtual bus vb;\n\
+               wire w;\n\
+               assign w = b.v;\n\
+             endmodule\n"
+        ));
+        clean(&design);
+        assert_eq!(instance_paths(&design), ["bus", "top", "top.b", "top.u"]);
+        let local = Target::Symbol(symbol_of(&design, "top", "bus"));
+        let uses: Vec<_> = design
+            .references()
+            .iter()
+            .filter(|r| r.node.text() == "bus")
+            .map(|r| r.target)
+            .collect();
+        assert_eq!(uses, [Some(local); 3]);
+        let member = design.symbols_of(nested_body(&design, "top", "bus"))["v"];
+        assert_eq!(
+            target(&design, &format!("{port}.v")),
+            Target::Symbol(member)
+        );
+        assert_eq!(target(&design, "b.v"), Target::Symbol(member));
+    }
+}
+
+#[test]
+fn default_nettype_inside_a_nested_module_is_read_as_inside_any_module() {
+    // A nested module is a design element as the module around it is (IEEE
+    // 1800 §3.2), so a directive in it is misplaced (§22.8) and names the
+    // innermost element. After the nested module's closer the directive
+    // stands in `top`. Neither changes the default net type, and the
+    // nesting is what it is without the directive.
+    let with = |inside: &str, after: &str| {
+        format!(
+            "module top;\n  module inner;\n{inside}\n  endmodule\n{after}\n  assign x = 1;\nendmodule\n"
+        )
+    };
+    let check = |design: &Design, expected: &[&str]| {
+        assert_eq!(rendered(design), expected);
+        assert_eq!(design_net_type(design, "x"), Some(NetType::Wire));
+        assert_eq!(instance_paths(design), ["top", "top.inner"]);
+        assert_ne!(
+            design.scopes()[nested_body(design, "top", "inner")].parent,
+            Some(design.unit())
+        );
+    };
+    check(&resolve(&with("", "")), &[]);
+    for net_type in ["none", "tri"] {
+        let directive = format!("`default_nettype {net_type}");
+        check(
+            &resolve(&with(&directive, "")),
+            &["t.sv:3:1: error: `default_nettype` is not allowed inside the module `inner`"],
+        );
+        check(
+            &resolve(&with("", &directive)),
+            &["t.sv:5:1: error: `default_nettype` is not allowed inside the module `top`"],
+        );
+    }
+    let design = resolve(
+        "module top;\n  interface bus;\n`default_nettype none\n  endinterface\n  assign x = 1;\nendmodule\n",
+    );
+    one_error(
+        &design,
+        &["t.sv:3:1: error: `default_nettype` is not allowed inside the interface `bus`"],
+    );
+    assert_eq!(design_net_type(&design, "x"), Some(NetType::Wire));
+}
+
+/// The net type of the net `name` that the module `top` declares.
+fn design_net_type(design: &Design, name: &str) -> Option<NetType> {
+    let symbol = design.symbols_of(body(design, "top"))[name];
+    design.symbol(symbol).net_type
+}
+
 #[test]
 fn a_name_declared_twice_in_a_scope_is_reported() {
     let design = resolve("module top; integer i;\n integer i; endmodule");
@@ -1176,6 +1714,47 @@ fn a_for_loop_header_declares_its_variables_for_its_body() {
     );
     clean(&design);
     assert!(design.lookup(body(&design, "top"), "i").is_none());
+}
+
+/// Each declaration of a `for` header has a type of its own (IEEE 1800-2017
+/// §12.7.1, Annex A.6.8): the variables of a second one, whose type is a
+/// name, are declared for the loop as those of the first are, and the name
+/// of the type is a reference to the typedef. It was read as a variable of
+/// the declaration before it (#1510).
+#[test]
+fn a_for_loop_header_declares_the_variables_of_each_of_its_declarations() {
+    let design = resolve(concat!(
+        "module top; typedef byte b_t; int s; ",
+        "initial for (int i = 0, b_t k = 2, m = k + 1, bit c = 1; i < 2; i++) s = i + k + m + c; ",
+        "endmodule",
+    ));
+    clean(&design);
+    assert!(matches!(target(&design, "b_t"), Target::Symbol(_)));
+    for name in ["i", "k", "m", "c"] {
+        assert!(
+            design.lookup(body(&design, "top"), name).is_none(),
+            "{name}"
+        );
+    }
+
+    // What a declaration after the first gets wrong is reported where it is
+    // written: a type nothing declares, a name declared by an earlier
+    // declaration of the header, and a variable read after the loop.
+    for (header, after, fragment) in [
+        ("int i = 0, nope_t k = 2", "", "`nope_t` is not declared"),
+        ("int i = 0, b_t i = 2", "", "`i` is already declared"),
+        ("int i = 0, b_t k = 2, k = 3", "", "`k` is already declared"),
+        (
+            "int i = 0, b_t k = 2",
+            "initial s = k;",
+            "`k` is not declared",
+        ),
+    ] {
+        let design = resolve(&format!(
+            "module top; typedef byte b_t; int s; initial for ({header}; i < 2; i++) ; {after} endmodule"
+        ));
+        one_error(&design, &[fragment]);
+    }
 }
 
 #[test]
@@ -12928,9 +13507,9 @@ fn the_label_of_endconfig_names_the_configuration() {
 #[test]
 fn an_end_label_names_the_declaration_it_closes() {
     // `endmodule [ : module_identifier ]`, `endinterface`, `endprogram`,
-    // `endpackage`, `endclass` and `endchecker` (A.1.2), `endfunction [ :
-    // function_identifier ]` and `endtask [ : task_identifier ]` (A.2.3,
-    // A.2.4), and the `end` of a generate block (A.4.2): the label is the
+    // `endpackage`, `endclass` and `endchecker` (A.1.2), `endprimitive`
+    // (A.5.1), `endfunction` and `endtask` (A.2.3, A.2.4), and the `end`
+    // of a generate block (A.4.2). The label is the
     // name of what the construct declares. A label of another name is
     // reported at the label and names nothing.
     let closed = |what: &str, name: &str, rule: &str| {
@@ -12999,6 +13578,14 @@ fn an_end_label_names_the_declaration_it_closes() {
         (
             format!("checker c; endchecker : other\n{top}"),
             closed_element("checker", "c"),
+        ),
+        (
+            format!("primitive inv(output o, input i); table 0 : 1; 1 : 0; endtable endprimitive : other\n{top}"),
+            closed(
+                "primitive",
+                "inv",
+                "the label of `endprimitive` is the name of the primitive (A.5.1)",
+            ),
         ),
         (
             "module top; function void f(); endfunction : other endmodule\n".to_owned(),
@@ -13107,10 +13694,11 @@ fn an_end_label_names_the_declaration_it_closes() {
         "package pk; endpackage : pk\n",
         "class c; endclass : c\n",
         "checker k; endchecker : k\n",
+        "primitive inv(output o, input i); table 0 : 1; 1 : 0; endtable endprimitive : inv\n",
         "module top; function void f(); endfunction : f endmodule\n",
     ));
     clean(&design);
-    for name in ["m", "i", "p", "pk", "c", "k"] {
+    for name in ["m", "i", "p", "pk", "c", "k", "inv"] {
         assert_eq!(cell_of(&design, name), element(&design, name), "{name}");
     }
     assert_eq!(
@@ -17680,6 +18268,333 @@ fn default_nettype_reaches_the_files_after_it() {
     reports(&read(&[none, ("empty.sv", ""), top]), &refused);
     clean(&read(&[none, reset, top]));
     clean(&read(&[top, none]));
+}
+
+/// `default_nettype` "can be used only outside of design elements" (IEEE
+/// 1800-2017 §22.8): a module, an interface, a program, a package, a
+/// checker, a primitive and a configuration (§3.2). One written in any of
+/// them is reported where it stands, with the element that holds it.
+#[test]
+fn default_nettype_inside_a_design_element_is_reported() {
+    for (program, element) in [
+        (
+            "module top;\n`default_nettype wire\nendmodule\n",
+            "the module `top`",
+        ),
+        (
+            "macromodule top;\n`default_nettype none\nendmodule\n",
+            "the module `top`",
+        ),
+        (
+            "interface bus;\n`default_nettype tri\nendinterface\n",
+            "the interface `bus`",
+        ),
+        (
+            "program pg;\n`default_nettype none\nendprogram\n",
+            "the program `pg`",
+        ),
+        (
+            "package pk;\n`default_nettype none\nendpackage\n",
+            "the package `pk`",
+        ),
+        (
+            "checker ck;\n`default_nettype none\nendchecker\n",
+            "the checker `ck`",
+        ),
+        (
+            concat!(
+                "primitive inv(output o, input i);\n`default_nettype none\n",
+                "table 0 : 1; 1 : 0; endtable\nendprimitive\n",
+            ),
+            "the primitive `inv`",
+        ),
+        (
+            "module top; endmodule\nconfig cfg;\n`default_nettype none\ndesign top;\nendconfig\n",
+            "the configuration `cfg`",
+        ),
+        (
+            "module \\top ;\n`default_nettype none\nendmodule\n",
+            "the module `top`",
+        ),
+        (
+            "module \\a+b ;\n`default_nettype none\nendmodule\n",
+            "the module `\\a+b`",
+        ),
+    ] {
+        let line = program
+            .lines()
+            .position(|line| line.starts_with('`'))
+            .unwrap()
+            + 1;
+        assert_eq!(
+            rendered(&resolve(program)),
+            [format!(
+                "t.sv:{line}:1: error: `default_nettype` is not allowed inside {element}"
+            )],
+            "{program}"
+        );
+    }
+}
+
+/// The element is the whole declaration, from its header to the keyword
+/// that closes it: a directive in the header, in a generate block, in a
+/// subprogram, in a class of the element and before `endmodule` is inside
+/// it, and a checker declared in a module holds its own (§22.8, §17.2).
+#[test]
+fn default_nettype_is_inside_an_element_wherever_the_element_holds_it() {
+    for (program, element) in [
+        (
+            "module top\n`default_nettype none\n(input wire a); endmodule\n",
+            "module `top`",
+        ),
+        (
+            "module top #(\n`default_nettype none\nparameter P = 1) (); endmodule\n",
+            "module `top`",
+        ),
+        (
+            "module top;\nif (1) begin : g\n`default_nettype none\nend endmodule\n",
+            "module `top`",
+        ),
+        (
+            concat!(
+                "module top;\nfunction int f(int a);\n`default_nettype none\n",
+                "return a; endfunction endmodule\n",
+            ),
+            "module `top`",
+        ),
+        (
+            "package pk;\nclass C;\n`default_nettype none\nendclass endpackage\n",
+            "package `pk`",
+        ),
+        (
+            "module top; wire x;\n`default_nettype none\nendmodule\n",
+            "module `top`",
+        ),
+        (
+            "module top; wire x; `default_nettype none\nendmodule\n",
+            "module `top`",
+        ),
+        (
+            "module top;\nchecker ck;\n`default_nettype none\nendchecker endmodule\n",
+            "checker `ck`",
+        ),
+        (
+            "module top; checker ck; endchecker\n`default_nettype none\nendmodule\n",
+            "module `top`",
+        ),
+        (
+            "module top; program p; endprogram\n`default_nettype none ;\nendmodule\n",
+            "module `top`",
+        ),
+        (
+            "module top; endmodule\n`default_nettype none\n: top\n",
+            "module `top`",
+        ),
+        (
+            "(* keep *)\n`default_nettype none\nmodule top; endmodule\n",
+            "module `top`",
+        ),
+    ] {
+        let found = rendered(&resolve(program));
+        assert_eq!(found.len(), 1, "{program}: {found:?}");
+        let at = program.find('`').unwrap();
+        let line = program[..at].matches('\n').count() + 1;
+        let column = at - program[..at].rfind('\n').map_or(0, |end| end + 1) + 1;
+        let at = format!("t.sv:{line}:{column}: error:");
+        assert_eq!(
+            found[0],
+            format!("{at} `default_nettype` is not allowed inside the {element}"),
+            "{program}"
+        );
+    }
+}
+
+/// The optional label is part of a SystemVerilog primitive (A.5.1).
+/// Only a directive after the label can lift the preceding `none` (§22.8).
+#[test]
+fn default_nettype_inside_a_primitive_label_leaves_none_in_effect() {
+    let read = |ending: &str| {
+        resolve(&format!(
+            "`default_nettype none\nprimitive inv(output o, input i);\n\
+             table 0 : 1; 1 : 0; endtable\nendprimitive{ending}\n\
+             module top; assign x = 1; endmodule\n"
+        ))
+    };
+    for ending in [
+        "\n`default_nettype wire\n: inv",
+        " :\n`default_nettype wire\ninv",
+    ] {
+        let design = read(ending);
+        reports(
+            &design,
+            &[
+                "t.sv:5:1: error: `default_nettype` is not allowed inside the primitive `inv`",
+                "t.sv:7:20: error: `x` is not declared, and `default_nettype none` forbids an implicit net",
+            ],
+        );
+        assert!(!design.symbols_of(body(&design, "top")).contains_key("x"));
+    }
+    for ending in [
+        " : inv\n`default_nettype wire",
+        " : inv\n`default_nettype wire ;",
+    ] {
+        let design = read(ending);
+        clean(&design);
+        let x = design.symbols_of(body(&design, "top"))["x"];
+        assert_eq!(design.symbol(x).net_type, Some(NetType::Wire));
+    }
+}
+
+/// A directive before the keyword of an element, after the keyword that
+/// closes it or after its label, on the same line or not, is outside the
+/// element. So is one in a class, a function or a task of the compilation
+/// unit, none of which is a design element (§3.2). Each is in effect from
+/// where it stands (§22.8).
+#[test]
+fn default_nettype_outside_a_design_element_is_in_effect() {
+    let refused = "`x` is not declared, and `default_nettype none` forbids an implicit net";
+    let top = "module top; assign x = 1; endmodule\n";
+    for before in [
+        "`default_nettype none\n",
+        "`default_nettype none ",
+        "module a; endmodule `default_nettype none\n",
+        "module a; endmodule\n`default_nettype none\n",
+        "module a; endmodule : a `default_nettype none\n",
+        "module a; endmodule : a `default_nettype none ;\n",
+        "package pk; endpackage : pk\n`default_nettype none\n",
+        "class C;\n`default_nettype none\nendclass\n",
+        "function int f(int a);\n`default_nettype none\nreturn a; endfunction\n",
+        "task t;\n`default_nettype none\nendtask\n",
+        "`default_nettype none\n(* keep *) ",
+    ] {
+        one_error(&resolve(&format!("{before}{top}")), &[refused]);
+    }
+    let design = resolve(&format!(
+        "`default_nettype none\nmodule a; endmodule\n`default_nettype wire ;\n{top}"
+    ));
+    clean(&design);
+    let x = design.symbols_of(body(&design, "top"))["x"];
+    assert_eq!(design.symbol(x).net_type, Some(NetType::Wire));
+
+    for after in [
+        "`default_nettype none\n",
+        " `default_nettype none",
+        "\n`default_nettype none // strict\n",
+    ] {
+        clean(&resolve(&format!("{}{after}", top.trim_end())));
+    }
+}
+
+/// A directive inside a design element is reported and changes nothing:
+/// the default before it stays in effect in the element, in the elements
+/// after it and in the files after its own (§22.8).
+#[test]
+fn default_nettype_inside_a_design_element_leaves_the_default_in_effect() {
+    let misplaced = "`default_nettype` is not allowed inside the module `top`";
+    let refused = "`x` is not declared, and `default_nettype none` forbids an implicit net";
+    // `none` inside the module forbids nothing, there or afterwards.
+    let design = resolve(concat!(
+        "module top;\n`default_nettype none\nassign x = 1; endmodule\n",
+        "module later; assign y = 1; endmodule\n",
+    ));
+    reports(&design, &[&format!("t.sv:2:1: error: {misplaced}")]);
+    for (element, name) in [("top", "x"), ("later", "y")] {
+        let symbol = design.symbols_of(body(&design, element))[name];
+        assert_eq!(design.symbol(symbol).net_type, Some(NetType::Wire));
+    }
+    // `wire` inside the module does not lift the `none` before it.
+    let design = resolve(
+        "`default_nettype none\nmodule top;\n`default_nettype wire\nassign x = 1; endmodule\n",
+    );
+    reports(
+        &design,
+        &[
+            &format!("t.sv:3:1: error: {misplaced}"),
+            &format!("t.sv:4:8: error: {refused}"),
+        ],
+    );
+    assert!(!design.symbols_of(body(&design, "top")).contains_key("x"));
+    // The type before the element is the type of its implicit nets.
+    let design = resolve(
+        "`default_nettype tri0\nmodule top;\n`default_nettype wand\nassign x = 1; endmodule\n",
+    );
+    reports(&design, &[misplaced]);
+    let symbol = design.symbols_of(body(&design, "top"))["x"];
+    assert_eq!(design.symbol(symbol).net_type, Some(NetType::Tri0));
+    // The files after its own read the default it did not change.
+    let design = Design::resolve(vec![
+        SourceFile::systemverilog(
+            "first.sv",
+            "module top;\n`default_nettype none\nendmodule\n",
+        ),
+        SourceFile::systemverilog("second.sv", "module second; assign x = 1; endmodule\n"),
+    ]);
+    reports(&design, &[&format!("first.sv:2:1: error: {misplaced}")]);
+    assert!(design.symbols_of(body(&design, "second")).contains_key("x"));
+}
+
+/// A directive whose operand is missing or no default net type is reported
+/// for its operand alone, inside a design element as outside one, as the
+/// preprocessor reports it (§22.8).
+#[test]
+fn default_nettype_with_a_bad_operand_inside_a_design_element_is_reported_once() {
+    for (directive, error) in [
+        (
+            "`default_nettype bogus",
+            "`default_nettype bogus` names no net type",
+        ),
+        ("`default_nettype", "`default_nettype` names no net type"),
+        (
+            "`default_nettype supply0",
+            "`supply0` is not a valid default net type",
+        ),
+    ] {
+        let design = resolve(&format!(
+            "module top;\n{directive}\nassign x = 1; endmodule\n"
+        ));
+        assert_eq!(rendered(&design), [format!("t.sv:2:1: error: {error}")]);
+        assert!(design.symbols_of(body(&design, "top")).contains_key("x"));
+    }
+}
+
+/// IEEE 1364-2005 §19.2 keeps `default_nettype` "outside of module
+/// definitions" and names no other description, so in a Verilog-2005 file
+/// one inside a module is reported, and one inside a primitive or a
+/// configuration is in effect from where it stands.
+#[test]
+fn default_nettype_in_verilog_2005_is_kept_outside_module_definitions() {
+    let read = |text: &str| Design::resolve(vec![SourceFile::verilog2005("t.v", text)]);
+    for keyword in ["module", "macromodule"] {
+        let design = read(&format!(
+            "{keyword} top;\n`default_nettype none\nassign x = 1; endmodule\n"
+        ));
+        assert_eq!(
+            rendered(&design),
+            ["t.v:2:1: error: `default_nettype` is not allowed inside the module `top`"]
+        );
+        assert!(design.symbols_of(body(&design, "top")).contains_key("x"));
+    }
+    let refused = "`x` is not declared, and `default_nettype none` forbids an implicit net";
+    for (before, line) in [
+        (
+            concat!(
+                "primitive inv(o, i); output o; input i;\n`default_nettype none\n",
+                "table 0 : 1; 1 : 0; endtable\nendprimitive\n",
+            ),
+            5,
+        ),
+        (
+            "config cfg;\n`default_nettype none\ndesign top;\nendconfig\n",
+            5,
+        ),
+    ] {
+        let design = read(&format!("{before}module top; assign x = 1; endmodule\n"));
+        assert_eq!(
+            rendered(&design),
+            [format!("t.v:{line}:20: error: {refused}")],
+            "{before}"
+        );
+    }
 }
 
 /// A checker instance in procedural code declares no implicit net for the
@@ -34097,6 +35012,8 @@ fn a_component_of_a_virtual_interface_is_not_connected_to_a_port_or_a_terminal()
         ("sub s(.i(c), .o(vif.b));", "b", port),
         ("sub s(vif.a, w);", "a", port),
         ("sub s[1:0](.i(c & vif.a), .o());", "a", port),
+        ("module local_sub(input logic i); endmodule local_sub s(.i(vif.a));", "a", port),
+        ("interface local_if(input logic i); endinterface if (1) begin : g local_if u(vif.a); end", "a", port),
         ("ifc u(.i(vif.a));", "a", port),
         ("prg p(vif.a);", "a", port),
         ("inv g(w, vif.a);", "a", port),

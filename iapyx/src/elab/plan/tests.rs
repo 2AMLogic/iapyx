@@ -1322,6 +1322,51 @@ fn every_module_nobody_instantiates_is_a_root_and_a_named_top_is_the_only_one() 
 }
 
 #[test]
+fn nested_names_hide_definitions_only_in_their_body_and_its_descendants() {
+    // Only the instantiation of sibling_name names a definition. The
+    // declaration inside b is invisible in a. Both a.deep and the generate
+    // block see the later declaration in top (IEEE 1800 §23.4).
+    let design = design(concat!(
+        "module outer_name; endmodule\n",
+        "module inner_name; endmodule\n",
+        "module sibling_name; endmodule\n",
+        "module top;\n",
+        "  if (1) begin : g outer_name early(); end\n",
+        "  module a;\n",
+        "    module deep; outer_name u(); sibling_name v(); endmodule\n",
+        "  endmodule\n",
+        "  module b;\n",
+        "    inner_name i();\n",
+        "    interface inner_name; endinterface\n",
+        "    module sibling_name; endmodule\n",
+        "  endmodule\n",
+        "  module \\outer_name ; endmodule\n",
+        "endmodule\n",
+    ));
+    assert!(
+        design.diagnostics.is_empty(),
+        "{}",
+        design.render_diagnostics()
+    );
+    assert_eq!(paths(&design), ["outer_name", "inner_name", "top", "top.g"]);
+}
+
+#[test]
+fn a_flat_body_with_many_instances_keeps_every_instance() {
+    // Looking up a nested declaration by scanning the body for each
+    // instance made even a module without such declarations quadratic.
+    let mut source = String::from("module leaf; endmodule\nmodule top;\n");
+    for i in 0..4096 {
+        source.push_str(&format!("leaf u{i}();\n"));
+    }
+    source.push_str("endmodule\n");
+    let plan = design(&source);
+    assert!(plan.diagnostics.is_empty(), "{}", plan.render_diagnostics());
+    assert_eq!(plan.scopes().count(), 4097);
+    assert!(plan.find("top.u4095").is_some());
+}
+
+#[test]
 fn generate_regions_share_the_enclosing_scope_and_genvar_steps_build_each_iteration() {
     let design = design(concat!(
         "module legacy; parameter N = 3; endmodule\n",
@@ -1523,6 +1568,106 @@ module writer; defparam receiver.u.N=7; endmodule",
     );
     assert!(plan.diagnostics.is_empty(), "{}", plan.render_diagnostics());
     assert_eq!(decimal(&plan, "receiver.u", "N"), "7");
+}
+
+#[test]
+fn a_defparam_distinguishes_skipped_instances_from_nested_declarations() {
+    let plan = design(concat!(
+        "module top;\n",
+        "  local_leaf u(), v();\n",
+        "  module local_leaf #(parameter P = 1); endmodule\n",
+        "  module with_ports(input a); parameter P = 1; endmodule\n",
+        "  interface bus; parameter P = 1; endinterface\n",
+        "  if (1) begin : g bus b(); end\n",
+        "  defparam u.P = 2, top.v.P = 2, g.b.P = 2;\n",
+        "  defparam local_leaf.P = 2, with_ports.P = 2, bus.P = 2;\n",
+        "endmodule\n",
+    ));
+    let rendered = plan.render_diagnostics();
+    assert_eq!(
+        rendered
+            .matches("a defparam through an instance of a nested module")
+            .count(),
+        3,
+        "{rendered}"
+    );
+    for name in ["local_leaf", "with_ports", "bus"] {
+        assert!(
+            rendered.contains(&format!("no instance named `{name}.P`")),
+            "{rendered}"
+        );
+    }
+    assert_eq!(plan.diagnostics.len(), 6, "{rendered}");
+}
+
+#[test]
+fn only_an_instantiation_of_the_same_declaration_suppresses_an_implicit_instance() {
+    // Sibling bodies can instantiate an enclosing declaration or hide it
+    // with a declaration of their own. Neither body is elaborated yet.
+    let plan = design(concat!(
+        "module top;\n",
+        "  module a; explicit_leaf u(); endmodule\n",
+        "  module b; implicit_leaf v(); module implicit_leaf; endmodule endmodule\n",
+        "  module explicit_leaf #(parameter P = 1); endmodule\n",
+        "  module implicit_leaf #(parameter P = 1); endmodule\n",
+        "  defparam explicit_leaf.P = 2, implicit_leaf.P = 3;\n",
+        "endmodule\n",
+    ));
+    let rendered = plan.render_diagnostics();
+    assert_eq!(plan.diagnostics.len(), 2, "{rendered}");
+    assert!(
+        rendered.contains("no instance named `explicit_leaf.P`"),
+        "{rendered}"
+    );
+    assert_eq!(
+        plan.diagnostics[1].code,
+        super::Code::Unsupported,
+        "{rendered}"
+    );
+}
+
+#[test]
+fn only_active_instances_suppress_an_implicit_nested_module_in_their_parent() {
+    let plan = design(concat!(
+        "module mid #(parameter ON=0);\n",
+        "  module inner #(parameter W=1); endmodule\n",
+        "  if (ON) begin : g inner i(); end\n",
+        "endmodule\n",
+        "module top; mid a(); mid #(1) b();\n",
+        "  defparam a.inner.W=7, b.inner.W=8, b.g.i.W=9;\n",
+        "endmodule\n",
+    ));
+    let rendered = plan.render_diagnostics();
+    assert_eq!(plan.diagnostics.len(), 3, "{rendered}");
+    assert_eq!(
+        rendered
+            .matches("a defparam through an instance of a nested module")
+            .count(),
+        2,
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains("no instance named `b.inner.W`"),
+        "{rendered}"
+    );
+}
+
+#[test]
+fn many_defparams_through_skipped_instances_are_all_reported() {
+    let mut source = String::from("module top; module local_leaf #(parameter P = 1); endmodule\n");
+    for i in 0..1024 {
+        source.push_str(&format!("local_leaf u{i}();\n"));
+    }
+    for i in 0..1024 {
+        source.push_str(&format!("defparam u{i}.P = 7;\n"));
+    }
+    source.push_str("endmodule\n");
+    let plan = design(&source);
+    assert_eq!(plan.diagnostics.len(), 1024);
+    assert!(plan
+        .diagnostics
+        .iter()
+        .all(|d| d.code == super::Code::Unsupported));
 }
 
 #[test]

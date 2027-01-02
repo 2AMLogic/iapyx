@@ -7,9 +7,9 @@ use iapyx_syntax::ast::{self, AstNode, GenerateKind, Item};
 use iapyx_syntax::SyntaxKind::*;
 use iapyx_syntax::SyntaxNode;
 
-use super::{const_fn, instantiation_target, loc, Context, DefinitionKind, Plan};
+use super::{const_fn, instantiation_target, loc, Context, DefinitionKind};
 use crate::connections::{match_connections, Reached};
-use crate::design::GateKind;
+use crate::design::{GateKind, Port};
 use crate::elab::{expr, items::gate_drives, ImplicitNets};
 use crate::typing::scope::identifier_key;
 
@@ -25,13 +25,29 @@ impl Context<'_> {
                             .and_then(|lhs| lhs.children().next())
                             .filter(|target| !file.rejects_assignment_target(target))
                         {
-                            self.implicit_operands(&target, ImplicitNets::Target);
+                            self.implicit_operands(&target, ImplicitNets::Target, false);
                         }
                     }
                 }
                 GenerateKind::Item(Item::Instantiation(inst)) => {
-                    connections(self.design, inst, &mut |node, context| {
-                        self.implicit_operands(node, context)
+                    let target = instantiation_target(inst);
+                    let nested = target
+                        .as_ref()
+                        .and_then(|name| self.builder.nested_target(self.design, self.scope, name));
+                    let header = match nested {
+                        Some((_, ports)) => Some((ports, false)),
+                        None => target
+                            .and_then(|name| self.design.definition(&name))
+                            .map(|id| {
+                                let def = &self.design.definitions[id];
+                                (
+                                    def.header_ports.0.as_slice(),
+                                    def.kind == DefinitionKind::Primitive,
+                                )
+                            }),
+                    };
+                    connections(inst, header, &mut |node, context| {
+                        self.implicit_operands(node, context, nested.is_some())
                     })
                 }
                 _ => {}
@@ -39,7 +55,7 @@ impl Context<'_> {
         }
     }
 
-    fn declare_implicit(&mut self, name: &str, node: &SyntaxNode) {
+    fn declare_implicit(&mut self, name: &str, node: &SyntaxNode, nested: bool) {
         let file = self.builder.file(self.scope);
         let key = identifier_key(name);
         let state = &self.builder.scopes[self.scope];
@@ -47,7 +63,8 @@ impl Context<'_> {
             return;
         }
         let at = loc(file, node.text_range());
-        if self.design.default_nettype_at(file, at.start).is_none() {
+        let allowed = self.design.default_nettype_at(file, at.start).is_some();
+        if !allowed && !nested {
             return;
         }
         // A previous declaration of any kind stands for the name. One that
@@ -63,15 +80,21 @@ impl Context<'_> {
             }
             around = self.builder.scopes[owner].scope.lexical_parent();
         }
-        self.builder.scopes[self.scope]
-            .scope
-            .implicit_nets
-            .insert(key.to_owned(), at);
+        let scope = &mut self.builder.scopes[self.scope].scope;
+        if nested {
+            // There is no child whose connections lowering can read.
+            // Keep the spelling and position, even under default_nettype
+            // none so lowering can diagnose the use at the connection.
+            scope.nested_net_uses.push((name.to_owned(), at));
+        }
+        if allowed {
+            scope.implicit_nets.insert(key.to_owned(), at);
+        }
     }
 
     /// Walk value operands, skipping names of callees, selected objects and
     /// constant operands. The order within a connection matters too.
-    fn implicit_operands(&mut self, node: &SyntaxNode, context: ImplicitNets) {
+    fn implicit_operands(&mut self, node: &SyntaxNode, context: ImplicitNets, nested: bool) {
         if node.contains_error_node() {
             return;
         }
@@ -86,7 +109,7 @@ impl Context<'_> {
             match node.kind() {
                 PATH_EXPR => {
                     if let Some(name) = expr::implicit_name(&node) {
-                        self.declare_implicit(name, &node);
+                        self.declare_implicit(name, &node, nested);
                     }
                 }
                 STREAM_CONCAT if context == ImplicitNets::Target => {
@@ -140,17 +163,14 @@ impl Context<'_> {
 }
 
 fn connections(
-    design: &Plan,
     inst: &ast::Instantiation,
+    header: Option<(&[Port], bool)>,
     operands: &mut impl FnMut(&SyntaxNode, ImplicitNets),
 ) {
     let gate = inst
         .target()
         .filter(|_| inst.is_gate())
         .and_then(GateKind::from_name);
-    let definition = instantiation_target(inst)
-        .and_then(|name| design.definition(&name))
-        .map(|id| &design.definitions[id]);
     let mut visit = |connection: &ast::PortConnection, driven| {
         if let Some(written) = connection.expr() {
             if let Some(node) = written.node() {
@@ -167,18 +187,15 @@ fn connections(
             for (index, connection) in list.connections().enumerate() {
                 visit(&connection, gate_drives(kind, index, count));
             }
-        } else if let Some(def) = definition {
+        } else if let Some((ports, primitive)) = header {
             // The ports of a primitive are connected by order or by name,
             // and its output is the first of them.
-            if def.kind == DefinitionKind::Primitive
-                && !list.connections().any(|connection| connection.is_named())
-            {
+            if primitive && !list.connections().any(|connection| connection.is_named()) {
                 for (index, connection) in list.connections().enumerate() {
                     visit(&connection, index == 0);
                 }
                 continue;
             }
-            let ports = &def.header_ports.0;
             let names: Vec<_> = ports
                 .iter()
                 .map(|port| (!port.name.is_empty()).then(|| identifier_key(&port.name)))
