@@ -22,7 +22,7 @@ use super::{
 };
 use crate::connections::{match_connections, Reached};
 use crate::design::{GateKind, Loc, Port};
-use crate::elab::hierarchical::{path_starts, PathStart};
+use crate::elab::hierarchical::PathStart;
 use crate::elab::{expr, items::gate_drives, ImplicitNets};
 use crate::typing::data_type::DataType;
 use crate::typing::scope::{identifier_key, Binding};
@@ -68,29 +68,22 @@ impl Context<'_> {
                             .and_then(|lhs| lhs.children().next())
                             .filter(|target| !file.rejects_assignment_target(target))
                         {
-                            self.implicit_operands(&target, ImplicitNets::Target, false);
+                            self.implicit_operands(&target, ImplicitNets::Target);
                         }
                     }
                 }
                 GenerateKind::Item(Item::Instantiation(inst)) => {
-                    let target = instantiation_target(inst);
-                    let nested = target
-                        .as_ref()
-                        .and_then(|name| self.builder.nested_target(self.design, self.scope, name));
-                    let header = match nested {
-                        Some((_, ports)) => Some((ports, false)),
-                        None => target
-                            .and_then(|name| self.design.definition(&name))
-                            .map(|id| {
-                                let def = &self.design.definitions[id];
-                                (
-                                    def.header_ports.0.as_slice(),
-                                    def.kind == DefinitionKind::Primitive,
-                                )
-                            }),
-                    };
+                    let header = instantiation_target(inst)
+                        .and_then(|name| self.builder.target(self.design, self.scope, &name))
+                        .map(|(id, _)| {
+                            let def = &self.design.definitions[id];
+                            (
+                                def.header_ports.0.as_slice(),
+                                def.kind == DefinitionKind::Primitive,
+                            )
+                        });
                     connections(inst, header, &mut |node, context| {
-                        self.implicit_operands(node, context, nested.is_some())
+                        self.implicit_operands(node, context)
                     })
                 }
                 _ => {}
@@ -98,7 +91,7 @@ impl Context<'_> {
         }
     }
 
-    fn declare_implicit(&mut self, name: &str, node: &SyntaxNode, nested: bool) {
+    fn declare_implicit(&mut self, name: &str, node: &SyntaxNode) {
         let file = self.builder.file(self.scope);
         let key = identifier_key(name);
         let state = &self.builder.scopes[self.scope];
@@ -106,8 +99,7 @@ impl Context<'_> {
             return;
         }
         let at = loc(file, node.text_range());
-        let allowed = self.design.default_nettype_at(file, at.start).is_some();
-        if !allowed && !nested {
+        if self.design.default_nettype_at(file, at.start).is_none() {
             return;
         }
         // A previous declaration of any kind stands for the name. One that
@@ -124,20 +116,12 @@ impl Context<'_> {
             around = self.builder.scopes[owner].scope.lexical_parent();
         }
         let scope = &mut self.builder.scopes[self.scope].scope;
-        if nested {
-            // There is no child whose connections lowering can read.
-            // Keep the spelling and position, even under default_nettype
-            // none so lowering can diagnose the use at the connection.
-            scope.nested_net_uses.push((name.to_owned(), at));
-        }
-        if allowed {
-            scope.implicit_nets.insert(key.to_owned(), at);
-        }
+        scope.implicit_nets.insert(key.to_owned(), at);
     }
 
     /// Walk value operands, skipping names of callees, selected objects and
     /// constant operands. The order within a connection matters too.
-    fn implicit_operands(&mut self, node: &SyntaxNode, context: ImplicitNets, nested: bool) {
+    fn implicit_operands(&mut self, node: &SyntaxNode, context: ImplicitNets) {
         if node.contains_error_node() {
             return;
         }
@@ -152,7 +136,7 @@ impl Context<'_> {
             match node.kind() {
                 PATH_EXPR => {
                     if let Some(name) = expr::implicit_name(&node) {
-                        self.declare_implicit(name, &node, nested);
+                        self.declare_implicit(name, &node);
                     }
                 }
                 STREAM_CONCAT if context == ImplicitNets::Target => {
@@ -346,24 +330,19 @@ impl Context<'_> {
                 return None;
             }
         }
-        let starts = path_starts(
-            self.scope,
-            from_root,
-            |id| scope(id).lexical_parent(),
-            |id| scope(id).parent,
-        );
+        let starts = builder.path_starts(self.scope, from_root);
         'search: for start in starts {
-            let local = matches!(start, PathStart::Local(_));
+            let local = start.is_local();
             let mut target = match start {
                 PathStart::Local(id) | PathStart::Enclosing(id) => {
-                    match ValueScope::planned(id).child(builder, first) {
+                    match ValueScope::planned(id).child(self, first) {
                         Child::Found(child) => child,
                         Child::Missing => continue,
                         Child::Invalid if !local => continue,
                         Child::Invalid | Child::Pending => return None,
                     }
                 }
-                PathStart::Module(id) => {
+                PathStart::Nested { instance: id, .. } | PathStart::Module(id) => {
                     let ScopeKind::Instance { definition } = scope(id).kind else {
                         continue;
                     };
@@ -381,7 +360,7 @@ impl Context<'_> {
                 if target.declares(self, identifier_key(&segment.identifier)) {
                     return None;
                 }
-                target = match target.child(builder, segment) {
+                target = match target.child(self, segment) {
                     Child::Found(child) => child,
                     Child::Missing | Child::Invalid if !local => continue 'search,
                     _ => return None,
@@ -392,7 +371,7 @@ impl Context<'_> {
             }
             if local
                 || !matches!(
-                    target.child(builder, &ScopeSegment::new(key, [])),
+                    target.child(self, &ScopeSegment::new(key, [])),
                     Child::Missing
                 )
             {
@@ -415,7 +394,7 @@ enum Child {
     Missing,
     /// A named array without the requested element, or an unnamed generate.
     Invalid,
-    /// A generate control, an instance bound or a nested body is not known.
+    /// A generate control, an instance bound or a program body is not known.
     Pending,
 }
 
@@ -427,18 +406,23 @@ impl ValueScope {
         }
     }
 
-    fn child(&self, builder: &Builder, segment: &ScopeSegment) -> Child {
+    fn child(&self, cx: &Context<'_>, segment: &ScopeSegment) -> Child {
+        let builder = &*cx.builder;
         let scope = &builder.scopes[self.id].scope;
         let key = identifier_key(&segment.identifier);
         let bodies = if let Some(block) = self.blocks.last() {
             std::slice::from_ref(block)
         } else {
-            // A skipped nested instance is nearer than an enclosing match
-            // (§23.8), but its body has no types to read yet.
-            if builder.scopes[self.id].has_nested_instance(key) || awaits_block(scope, key) {
+            if awaits_block(scope, key) {
                 return Child::Pending;
             }
             if let Some(child) = builder.children_named(self.id, segment) {
+                if builder.scopes[child]
+                    .definition
+                    .is_some_and(|id| cx.design.definitions[id].is_nested_program())
+                {
+                    return Child::Pending;
+                }
                 return if builder.scopes[child].scope.is_unnamed_generate() {
                     Child::Invalid
                 } else {
@@ -449,6 +433,14 @@ impl ValueScope {
                 .children
                 .iter()
                 .any(|&child| identifier_key(builder.scopes[child].scope.identifier()) == key)
+            {
+                return Child::Invalid;
+            }
+            // A local definition without an implicit child still hides a
+            // same-named instance outside this scope (§23.4).
+            if builder.scopes[self.id]
+                .definition
+                .is_some_and(|id| cx.design.definitions[id].nested.contains_key(key))
             {
                 return Child::Invalid;
             }

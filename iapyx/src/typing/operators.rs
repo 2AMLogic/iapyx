@@ -1685,7 +1685,14 @@ impl Evaluator<'_> {
         // count gives a packed vector, a runtime count a string (§6.16).
         let literal_list = operands_of(&inner);
         let literals = string_literals(&inner, &literal_list);
-        let constant_count = if literals {
+        let unread = self.leaves_unread(count, want);
+        let constant_count = if unread {
+            if let Err(reported) = self.check_unread_bound(count) {
+                return reported;
+            }
+            // The type is of the same kind at every count.
+            Some(Index::Known { number: 1 })
+        } else if literals {
             match self.probe_constant(|probe| probe.index_element(count)) {
                 Ok(value) => value,
                 Err(error) => return error,
@@ -1702,7 +1709,11 @@ impl Evaluator<'_> {
             return Self::poison();
         }
         if inner.ty == DataType::String {
-            let repeated = self.repeated(inner, count, node, want);
+            let repeated = if unread {
+                Evaluated::new(DataType::String, None)
+            } else {
+                self.repeated(inner, count, node, want)
+            };
             return self.selected(repeated, node, ctx, want);
         }
         let count_index =

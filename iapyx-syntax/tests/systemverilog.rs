@@ -3941,6 +3941,82 @@ fn assignment_patterns_use_one_key_form_in_every_context() {
     }
 }
 
+/// Every `,` of an assignment pattern has an entry after it (IEEE 1800-2017
+/// Annex A.6.7.1). In each statement `@` stands for the trailing comma, and
+/// the one diagnostic is at the `}` after it.
+#[test]
+fn a_trailing_comma_in_an_assignment_pattern_is_reported_at_the_closing_brace() {
+    for statement in [
+        "a = '{1, 2@};",
+        "a = '{0: 1, 1: 2@};",
+        "a = '{default: 0@};",
+        "a = pair_t'{1, 2@};",
+        "a = pair_t'{0: 1, 1: 2@};",
+        "n = '{'{1, 2@}, 3};",
+        "n = '{'{1, 2}, 3@};",
+        "a = '{2{1, 2}@};",
+        "a = '{2{'{1, 2@}}};",
+        // The same reader takes a pattern that is a target (A.8.5).
+        "'{b, c} = a; '{b, c@} = a;",
+        "'{0: b, 1: c@} = a;",
+        "pair_t'{b, c@} = a;",
+        "pair_t'{0: b, 1: c@} <= a;",
+    ] {
+        let module = |comma: &str| {
+            let statement = statement.replace('@', comma);
+            format!(
+                "module m;\ntypedef int pair_t[2];\npair_t a; int b, c;\n\
+                 initial begin\n{statement}\nb = 7;\nend\nassign c = b;\nendmodule\n"
+            )
+        };
+        for comma in [",", ", ", ",\n  ", ", /* } */ ", ", // }\n"] {
+            let source = module(comma);
+            let parsed = round_trip(&source);
+            let [error] = parsed.diagnostics() else {
+                panic!("{source}\n{}", parsed.render("m.sv"))
+            };
+            assert_eq!(error.severity, iapyx_syntax::Severity::Error);
+            assert_eq!(
+                error.message,
+                "expected an assignment pattern entry after `,`, found `}`"
+            );
+            let before = module("@").find('@').unwrap();
+            let brace = before + comma.len();
+            assert_eq!(error.range.as_usize(), (brace, brace + 1), "{source}");
+            // The statement and the item after the pattern are still read.
+            for (kind, text) in [(BLOCKING_ASSIGN, "b = 7"), (NET_ASSIGN, "c = b")] {
+                assert!(
+                    parsed
+                        .syntax()
+                        .descendants()
+                        .any(|node| node.kind() == kind && node.text().starts_with(text)),
+                    "{source}"
+                );
+            }
+        }
+        let source = module("");
+        let parsed = round_trip(&source);
+        assert!(
+            parsed.diagnostics().is_empty(),
+            "{source}\n{}",
+            parsed.render("m.sv")
+        );
+    }
+}
+
+/// The empty pattern and the matching patterns of §12.6, which the grammar
+/// gives productions of their own, are read as before.
+#[test]
+fn the_trailing_comma_rule_leaves_empty_and_matching_patterns_alone() {
+    for body in [
+        "int q[$]; initial q = '{};",
+        "initial case (a) matches '{.x, .y}: ; '{1, .*,}: ; endcase",
+    ] {
+        let parsed = round_trip(&format!("module m;\n{body}\nendmodule\n"));
+        assert!(parsed.diagnostics().is_empty(), "{}", parsed.render("m.sv"));
+    }
+}
+
 #[test]
 fn a_dynamic_array_allocation_requires_a_variable_initializer_or_blocking_assignment() {
     for body in [

@@ -188,6 +188,9 @@ fn item_declaration(item: &Item, name: &str, in_generate: bool) -> Option<Declar
             _ => Declaration::Other(Some(declarator.syntax().text_range())),
         });
     }
+    if let Some(label) = super::super::nested_label(item) {
+        return named(label.text()).then_some(Declaration::Other(Some(label.text_range())));
+    }
     let declared = if node.child_text(SyntaxKind::NAME).is_some_and(named) {
         Some(node.text_range())
     } else {
@@ -370,7 +373,9 @@ pub(super) fn find_declaration<'a>(
                 })
                 .or(header)
                 .or_else(|| port.then_some(Declaration::Other(None)));
-            return (declared.map(|declared| (id, declared)), later);
+            if let Some(declared) = declared {
+                return (Some((id, declared)), later);
+            }
         } else if let Some(declared) = scope
             .items
             .iter()
@@ -458,18 +463,27 @@ impl Scopes<'_, '_> {
         diagnostics: &mut Diagnostics,
         evaluate: impl FnOnce(&mut Evaluator<'_>) -> T,
     ) -> T {
-        // The site and the generate blocks around it, innermost first.
+        // A call can reach an enclosing module's function (§23.4).
+        // The time scale is that of the innermost module.
         let mut blocks = Vec::new();
         let mut module = id;
-        while let Some(parent) = self.with_scope(module, Scope::lexical_parent) {
+        let mut time_scale = None;
+        loop {
+            let (parent, def) = self.with_scope(module, |scope| {
+                (scope.lexical_parent(), definition(self.plan, scope))
+            });
+            if let Some(def) = def {
+                time_scale.get_or_insert(
+                    self.plan.definitions[def]
+                        .time_scale
+                        .unwrap_or(TimeScale::DEFAULT),
+                );
+            }
+            let Some(parent) = parent else { break };
             blocks.push(module);
             module = parent;
         }
-        let time_scale = self.with_scope(module, |scope| {
-            definition(self.plan, scope)
-                .and_then(|definition| self.plan.definitions[definition].time_scale)
-                .unwrap_or(TimeScale::DEFAULT)
-        });
+        let time_scale = time_scale.unwrap_or(TimeScale::DEFAULT);
         let declared = ScopeView {
             scopes: Self {
                 allow_specparam_values: false,
@@ -1440,9 +1454,9 @@ impl Plan {
     ) -> impl Iterator<Item = (Option<TextRange>, &str, Binding)> {
         std::iter::successors(Some(site), |&id| self.scopes[id].lexical_parent()).flat_map(|id| {
             let scope = &self.scopes[id];
-            let construct = scope
-                .lexical_parent()
-                .and(scope.node.as_ref())
+            let construct = matches!(scope.kind, ScopeKind::Generate { .. })
+                .then_some(scope.node.as_ref())
+                .flatten()
                 .map(SyntaxNode::text_range);
             scope
                 .parameter_bindings()

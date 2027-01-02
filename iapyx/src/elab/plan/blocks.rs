@@ -6,7 +6,7 @@ use iapyx_syntax::ast::{self, opened_scope, AstNode, GenerateKind, Item};
 use iapyx_syntax::SyntaxKind::{BLOCK_ITEM, DECL_ITEM, NAME, PARAM_ASSIGN};
 use iapyx_syntax::{SyntaxNode, TextRange};
 
-use super::{simple_name, Plan, ScopeId};
+use super::{nested_label, simple_name, Plan, ScopeId};
 use crate::typing::scope::identifier_key;
 
 /// The names of the blocks the scope of `container` declares, in source
@@ -65,17 +65,15 @@ pub(super) fn named_block(bodies: &[SyntaxNode], key: &str) -> Option<Vec<Syntax
 }
 
 impl super::Scope {
-    /// Both implicit nested instances (§23.4, §24.3) and explicit instances
-    /// reserve their names, even before array bounds can be read. A path
-    /// through either cannot fall through to an enclosing scope.
+    /// An explicit instance reserves its name before its array bounds
+    /// can be read. A path through it cannot fall through to an outer scope.
     pub(in crate::elab) fn declares_instance(&self, key: &str) -> bool {
-        self.implicit_nested_instances.contains(key)
-            || self.items.iter().any(|item| match item {
-                GenerateKind::Item(Item::Instantiation(inst)) => inst
-                    .instances()
-                    .any(|instance| instance.name().map(identifier_key) == Some(key)),
-                _ => false,
-            })
+        self.items.iter().any(|item| match item {
+            GenerateKind::Item(Item::Instantiation(inst)) => inst
+                .instances()
+                .any(|instance| instance.name().map(identifier_key) == Some(key)),
+            _ => false,
+        })
     }
 
     /// A same-scope declaration that is not lowered to a design object.
@@ -120,6 +118,9 @@ impl super::Scope {
                         .child_nodes(DECL_ITEM)
                         .filter_map(|decl| decl.child_node(NAME))
                         .find(named),
+                    Item::Module(_) | Item::Interface(_) | Item::Program(_) => {
+                        nested_label(item).filter(named)
+                    }
                     Item::Process(_) => None,
                     _ => item.syntax().child_node(NAME).filter(named),
                 };
@@ -131,13 +132,11 @@ impl super::Scope {
         None
     }
 
-    /// The label of each generate block the constructs directly in this
-    /// scope name, in the order of the source: the key of the name and the
-    /// node of the label. The alternatives of one construct that share a
-    /// name give it once, and a block is named whether or not its branch is
-    /// selected (IEEE 1800-2017 §27.5). A block of a construct nested in a
-    /// block of these is a name of another scope and is not listed.
-    pub(in crate::elab) fn generate_labels(&self) -> Vec<(String, SyntaxNode)> {
+    /// Each local definition and generate label of this scope in source
+    /// order, by identifier key and name node. Alternatives of one
+    /// construct can share a label. Count it once, even if no branch
+    /// is selected (IEEE 1800-2017 §27.5).
+    pub(in crate::elab) fn hierarchy_labels(&self) -> Vec<(String, SyntaxNode)> {
         let mut labels = Vec::new();
         let mut named = HashSet::new();
         for item in &self.items {
@@ -148,6 +147,10 @@ impl super::Scope {
                         labels.push((key, block.child_node(NAME).unwrap_or_else(|| block.clone())));
                     }
                 });
+            } else if let GenerateKind::Item(item) = item {
+                if let Some(label) = nested_label(item) {
+                    labels.push((simple_name(label.text()), label));
+                }
             }
         }
         labels
@@ -249,6 +252,17 @@ impl Plan {
                 super::ScopeKind::Top => continue,
             };
             names.entry(simple_name(child.identifier())).or_insert(kind);
+        }
+        // Without an implicit instance a local definition still hides
+        // an outer name, but a path cannot descend through it.
+        for item in &scope.items {
+            if let GenerateKind::Item(item) = item {
+                if let Some(label) = nested_label(item) {
+                    names
+                        .entry(simple_name(label.text()))
+                        .or_insert(NonValueName::LocalDefinition(at(&label)));
+                }
+            }
         }
         names
     }

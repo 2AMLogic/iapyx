@@ -83,13 +83,17 @@ impl UnitTiming {
         &self,
         module: &ModuleDecl,
         file: usize,
+        enclosing: Option<TimeScale>,
         diagnostics: &mut Vec<Diagnostic>,
     ) -> Option<TimeScale> {
         let start = module.syntax().text_range().start.as_u32();
         let index = self.directives.partition_point(|(at, _)| *at <= start);
-        let mut scale = index
-            .checked_sub(1)
-            .and_then(|index| self.directives[index].1)
+        let mut scale = enclosing
+            .or_else(|| {
+                index
+                    .checked_sub(1)
+                    .and_then(|index| self.directives[index].1)
+            })
             .or(self.scale);
         for decl in module.timeunits() {
             scale = apply_time_decl(scale, &decl, file, diagnostics);
