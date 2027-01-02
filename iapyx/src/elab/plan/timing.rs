@@ -7,7 +7,7 @@ use iapyx_syntax::SyntaxNode;
 
 use super::{loc, Code, Diagnostic};
 use crate::design::{Scale, TimeScale};
-use crate::directives::strip_comments;
+use crate::directives::{design_element_at, strip_comments};
 use crate::time_rules;
 
 pub(super) struct UnitTiming {
@@ -32,7 +32,13 @@ impl UnitTiming {
             let mut words = text.split_whitespace();
             let range = token.text_range();
             match words.next() {
-                Some("`resetall") => scale = None,
+                Some(reset @ "`resetall") => {
+                    // NetTypeHistory reports a misplaced reset once for both defaults.
+                    if design_element_at(root, range.start, reset).is_some() {
+                        continue;
+                    }
+                    scale = None;
+                }
                 Some("`timescale") => {
                     let text = words.collect::<Vec<_>>().join(" ");
                     if let Some(parsed) = parse_time_scale(&text) {
@@ -77,13 +83,17 @@ impl UnitTiming {
         &self,
         module: &ModuleDecl,
         file: usize,
+        enclosing: Option<TimeScale>,
         diagnostics: &mut Vec<Diagnostic>,
     ) -> Option<TimeScale> {
         let start = module.syntax().text_range().start.as_u32();
         let index = self.directives.partition_point(|(at, _)| *at <= start);
-        let mut scale = index
-            .checked_sub(1)
-            .and_then(|index| self.directives[index].1)
+        let mut scale = enclosing
+            .or_else(|| {
+                index
+                    .checked_sub(1)
+                    .and_then(|index| self.directives[index].1)
+            })
             .or(self.scale);
         for decl in module.timeunits() {
             scale = apply_time_decl(scale, &decl, file, diagnostics);

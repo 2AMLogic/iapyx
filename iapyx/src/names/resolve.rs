@@ -56,6 +56,7 @@ use super::{
 use crate::connections::{match_connections, Matches, Reached, Wildcard};
 use crate::directives::NetTypeHistory;
 use crate::elab::plan::IndexRead;
+use crate::lvalue::destination_paths;
 use crate::typing::data_type::Range;
 use crate::typing::methods::{
     optional_predicate_method, predicate_locator, EnumMethod, Method, StringMethod,
@@ -869,30 +870,15 @@ fn writes_built_in_type(node: &SyntaxNode) -> Option<bool> {
     written
 }
 
-/// Where the last name of each path that is a target under `root` is
-/// written: of a left-hand side, or of a part of one that is a
-/// concatenation. A name written in a select of a target is not one.
+/// The last name of each path written on a left-hand side, including in
+/// concatenations and assignment patterns (IEEE 1800 A.8.5).
 fn assigned_names(root: &SyntaxNode) -> HashSet<TextRange> {
-    let mut names = HashSet::new();
-    let mut targets: Vec<SyntaxNode> = root
-        .descendants()
+    root.descendants()
         .filter(|node| node.kind() == LVALUE)
-        .collect();
-    while let Some(node) = targets.pop() {
-        for child in node.children() {
-            match child.kind() {
-                PATH_EXPR => names.extend(
-                    child
-                        .child_nodes(PATH_NAME)
-                        .last()
-                        .map(|last| last.text_range()),
-                ),
-                EXPR | PAREN_EXPR | CONCAT | STREAM_CONCAT => targets.push(child),
-                _ => {}
-            }
-        }
-    }
-    names
+        .flat_map(destination_paths)
+        .filter_map(|path| path.child_nodes(PATH_NAME).last())
+        .map(|name| name.text_range())
+        .collect()
 }
 
 fn result_target(cursor: &Cursor) -> Option<Target> {
@@ -2085,13 +2071,23 @@ fn import_parts(item: &SyntaxNode) -> (Option<String>, Option<String>, bool) {
 }
 
 /// The simple names the left of a continuous assignment assigns to: the
-/// name `written` is, and each one among the operands of a concatenation or
-/// of a streaming concatenation (IEEE 1800 §6.10, §11.4.14.3). The index of a
-/// select and the slice size of a stream are constants there (§10.3.1,
-/// §11.4.14.2), which no net is.
+/// name `written` is, and each one among the operands of a concatenation,
+/// a stream or an assignment pattern (IEEE 1800 §6.10, §10.9, §11.4.14.3).
+/// The index of a select and the slice size of a stream are constants
+/// there (§10.3.1, §11.4.14.2), which no net is.
 pub(crate) fn assigned_net_names(written: &SyntaxNode, names: &mut Vec<SyntaxNode>) {
     match ast::expr_kind(written.clone()) {
         Some(ast::ExprKind::Path(path)) => names.push(path.syntax().clone()),
+        Some(ast::ExprKind::TypedPattern(typed)) => {
+            if let Some(pattern) = typed.pattern() {
+                assigned_net_names(pattern.syntax(), names);
+            }
+        }
+        Some(ast::ExprKind::Pattern(pattern)) => {
+            for member in pattern.values() {
+                assigned_net_names(&member, names);
+            }
+        }
         Some(ast::ExprKind::Paren(paren)) => {
             if let Some(inner) = paren.inner() {
                 assigned_net_names(&inner, names);
@@ -4907,8 +4903,8 @@ impl Builder {
         self.visible_definition(scope, &name.text)
     }
 
-    /// A nested module or interface is visible throughout the enclosing
-    /// body, before a file-level definition of the same name (§23.4, §25.3).
+    /// Nested modules, programs and interfaces take precedence over a
+    /// file-level definition throughout the enclosing body (§23.4, §24.3, §25.3).
     fn visible_definition(&self, scope: ScopeId, name: &str) -> Option<SymbolId> {
         let mut next = Some(scope);
         while let Some(scope) = next {
@@ -12459,7 +12455,6 @@ impl Builder {
             .filter(|&site| self.under_bound(site))
             .collect();
         let body = self.elements[element].scope;
-        let type_name = self.elements[element].name.clone();
         // For positional overrides use the same declaration order as
         // elaboration (header parameters, or body parameters without a header).
         let positional: Vec<_> = self
@@ -12467,7 +12462,8 @@ impl Builder {
             .as_ref()
             .and_then(|plan| {
                 plan.definitions.iter().find(|definition| {
-                    definition.name == type_name && definition.file == self.elements[element].file
+                    definition.file == self.elements[element].file
+                        && definition.node == self.elements[element].node
                 })
             })
             .map(|definition| {
@@ -17140,7 +17136,7 @@ impl Builder {
             self.check_bare_member(scope, file, &first.node, symbol, &first.text);
         }
         match found {
-            // A bind or a conditional instantiation of a nested module
+            // A bind or a conditional instantiation of a nested module or program
             // can leave a child of this name in only some parents. Look
             // for that child before searching upward from each reader.
             Ok(symbol)

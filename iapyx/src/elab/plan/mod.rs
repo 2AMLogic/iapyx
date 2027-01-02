@@ -17,7 +17,7 @@ pub(super) use hierarchy::const_fn::{
     Declaration, ExpressionResult, Formals, Lowered, Site,
 };
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
 
 use iapyx_syntax::ast::{self, AstNode, Item};
@@ -141,12 +141,23 @@ pub struct Definition {
     pub(super) port_diagnostics: Vec<Diagnostic>,
     /// The items of the body, in order.
     pub items: Vec<Item>,
-    /// Local headers used by connections in the enclosing body (§23.4, §25.3).
-    nested_ports: HashMap<String, Vec<crate::design::Port>>,
-    /// Portless modules that may need an implicit instance (§23.4).
-    implicit_candidates: HashSet<String>,
+    pub(crate) node: iapyx_syntax::SyntaxNode,
+    /// Local definitions belong to the declaring body, outside the
+    /// compilation-unit definitions namespace (§3.13, §23.4, §24.3, §25.3).
+    pub(crate) enclosing: Option<usize>,
+    nested: HashMap<String, usize>,
+    /// Portless modules and programs in declaration order (§23.4, §24.3).
+    implicit_candidates: Vec<usize>,
     pub(super) time_scale: Option<TimeScale>,
     pub(super) time_diagnostics: Vec<Diagnostic>,
+}
+
+impl Definition {
+    /// The plan keeps a nested program's header and instance sites for
+    /// name resolution and connections, but does not elaborate its body.
+    pub(super) fn is_nested_program(&self) -> bool {
+        self.enclosing.is_some() && self.kind == DefinitionKind::Program
+    }
 }
 
 /// The generate construct a block was taken from.
@@ -289,13 +300,16 @@ pub struct Scope {
     pub genvars: Vec<String>,
     /// Names declared directly in this scope, stored by their identifier keys.
     pub declared_names: HashSet<String>,
-    /// Portless modules left without an explicit instantiation in this
-    /// instance after selecting its generate branches (§23.4).
-    pub(crate) implicit_nested_modules: HashSet<String>,
+    /// For a local definition, the instance that declares it. The
+    /// instantiation site can be in a generate block or a sibling body.
+    pub(super) declaring_instance: Option<ScopeId>,
     /// First use declaring each implicit scalar in this scope.
     implicit_nets: BTreeMap<String, Loc>,
-    /// Uses that can introduce nets in connections with no child to lower.
-    pub(super) nested_net_uses: Vec<(String, Loc)>,
+    /// The replications in this scope's connections that repeat a string a
+    /// hierarchical name holds, by where each is written. The built
+    /// hierarchy gives that type, which lowering has not resolved yet where
+    /// it reads the count (IEEE 1800-2017 §6.16).
+    string_counts: BTreeSet<Loc>,
     /// The processes (`initial`, `always`, `final`) declared directly in
     /// this scope, their nodes.
     pub processes: Vec<iapyx_syntax::SyntaxNode>,
@@ -320,9 +334,9 @@ impl Scope {
             specparams: Vec::new(),
             genvars: Vec::new(),
             declared_names: HashSet::new(),
-            implicit_nested_modules: HashSet::new(),
+            declaring_instance: None,
             implicit_nets: BTreeMap::new(),
-            nested_net_uses: Vec::new(),
+            string_counts: BTreeSet::new(),
             processes: Vec::new(),
             items: Vec::new(),
             instantiation: None,
@@ -341,11 +355,23 @@ impl Scope {
         matches!(self.kind, ScopeKind::Generate { named: false, .. })
     }
 
-    fn lexical_parent(&self) -> Option<ScopeId> {
+    fn block_parent(&self) -> Option<ScopeId> {
         match self.kind {
             ScopeKind::Generate { .. } => self.parent,
             _ => None,
         }
+    }
+
+    fn lexical_parent(&self) -> Option<ScopeId> {
+        self.block_parent().or(self.declaring_instance)
+    }
+
+    /// Whether the replication written at `at` in a connection of this
+    /// scope repeats a string that a hierarchical name holds. Its count is
+    /// then a runtime operand, which can declare an implicit net (IEEE
+    /// 1800-2017 §6.10, §6.16).
+    pub(super) fn repeats_hierarchical_string(&self, at: Loc) -> bool {
+        self.string_counts.contains(&at)
     }
 
     fn loop_index(&self, name: &str) -> Option<i128> {
@@ -447,6 +473,7 @@ fn scope_path<'a>(scope: ScopeId, record: impl Fn(ScopeId) -> &'a Scope) -> Vec<
 pub struct Plan {
     pub files: Vec<SourceFile>,
     pub definitions: Vec<Definition>,
+    globals: HashMap<String, usize>,
     pub scopes: Vec<Scope>,
     pub roots: Vec<ScopeId>,
     pub diagnostics: Vec<Diagnostic>,
@@ -465,6 +492,19 @@ pub(super) fn build(files: Vec<SourceFile>, top: Option<&str>) -> Plan {
 }
 
 impl Plan {
+    /// First uses in source order. The identifier key may have lost the
+    /// backslash of an escaped name, so keep the spelling at the use.
+    pub(super) fn implicit_nets(&self, id: ScopeId) -> impl Iterator<Item = (&str, Loc)> {
+        let scope = &self.scopes[id];
+        let source = self.files[scope.file].parse.source();
+        let mut sites: Vec<_> = scope.implicit_nets.values().copied().collect();
+        sites.sort_unstable();
+        sites.into_iter().map(move |at| {
+            let name = &source[at.start as usize..at.end as usize];
+            (name, at)
+        })
+    }
+
     /// The default net type at an offset, initially wire in each unit.
     pub(super) fn default_nettype_at(
         &self,
@@ -485,6 +525,7 @@ impl Plan {
         let mut design = Plan {
             files,
             definitions: Vec::new(),
+            globals: HashMap::new(),
             scopes: Vec::new(),
             roots: Vec::new(),
             diagnostics: Vec::new(),
@@ -510,9 +551,8 @@ impl Plan {
                 )
             })
             .collect();
-        let mut seen: BTreeMap<String, usize> = BTreeMap::new();
         let mut unsupported: Vec<(usize, TextRange, String)> = Vec::new();
-        let entries: Vec<(usize, String, DefinitionKind, iapyx_syntax::SyntaxNode)> = design
+        let mut entries: VecDeque<_> = design
             .files
             .iter()
             .enumerate()
@@ -545,7 +585,13 @@ impl Plan {
                             | ast::Description::Class(_)
                             | ast::Description::Checker(_) => return None,
                         };
-                        Some((file, simple_name(description.name()?), kind, node.clone()))
+                        Some((
+                            file,
+                            simple_name(description.name()?),
+                            kind,
+                            node.clone(),
+                            None::<usize>,
+                        ))
                     })
                     .collect::<Vec<_>>()
             })
@@ -556,20 +602,31 @@ impl Plan {
                     .in_section(Section::Config),
             );
         }
-        for (file, name, kind, node) in entries {
-            if let Some(&first) = seen.get(name.as_str()) {
+        // Queue local bodies after their parents. All definitions go
+        // through the same header, parameter and item readers.
+        while let Some((file, name, kind, node, enclosing)) = entries.pop_front() {
+            let id = design.definitions.len();
+            let namespace = match enclosing {
+                Some(owner) => &mut design.definitions[owner].nested,
+                None => &mut design.globals,
+            };
+            if let Some(&first) = namespace.get(&name) {
                 design.diagnostics.push(Diagnostic::error(
-                    Code::Duplicate,
+                    if enclosing.is_some() {
+                        Code::Definition
+                    } else {
+                        Code::Duplicate
+                    },
                     loc(file, node.text_range()),
                     format!(
                         "the {} `{name}` is declared twice; the first declaration is in {}",
                         kind_name(kind),
-                        design.files[first].name
+                        design.files[design.definitions[first].file].name
                     ),
                 ));
                 continue;
             }
-            seen.insert(name.clone(), file);
+            namespace.insert(name.clone(), id);
             let mut definition = Definition {
                 kind,
                 name,
@@ -582,7 +639,9 @@ impl Plan {
                 header_ports: Default::default(),
                 port_diagnostics: Vec::new(),
                 items: Vec::new(),
-                nested_ports: HashMap::new(),
+                node: node.clone(),
+                enclosing,
+                nested: HashMap::new(),
                 implicit_candidates: Default::default(),
                 time_scale: None,
                 time_diagnostics: Vec::new(),
@@ -599,9 +658,11 @@ impl Plan {
                 definition.time_scale = timing[file].module(
                     &ast::ModuleDecl::from_syntax(node.clone()),
                     file,
+                    enclosing.and_then(|owner| design.definitions[owner].time_scale),
                     &mut definition.time_diagnostics,
                 );
                 let items: Vec<Item> = match kind {
+                    DefinitionKind::Program if enclosing.is_some() => Vec::new(),
                     DefinitionKind::Interface => ast::InterfaceDecl::from_syntax(node.clone())
                         .items()
                         .collect(),
@@ -626,33 +687,31 @@ impl Plan {
                                 // `sig` of `.EXT(sig)`, and the references of
                                 // a concatenation, `{b, c}` or `.CX({b, c})`;
                                 // the name `CX` is not.
-                                let names = if let Some(concat) = port.child_node(CONCAT) {
-                                    ast::exprs(&concat)
-                                        .filter_map(|operand| super::selected_name(&operand))
-                                        .map(|(name, _)| simple_name(&name))
-                                        .collect::<Vec<_>>()
+                                let concat = if let Some(concat) = port.child_node(CONCAT) {
+                                    Some(concat)
                                 } else if port.child_node(ARG_LIST).is_some() {
                                     match super::port_object(&port) {
                                         super::PortObject::Name(name)
                                         | super::PortObject::Select { name, .. } => {
-                                            vec![simple_name(&name)]
+                                            definition.port_names.push(simple_name(&name));
+                                            None
                                         }
-                                        super::PortObject::Concatenation(concat) => {
-                                            ast::exprs(&concat)
-                                                .filter_map(|operand| {
-                                                    super::selected_name(&operand)
-                                                })
-                                                .map(|(name, _)| simple_name(&name))
-                                                .collect()
-                                        }
-                                        _ => Vec::new(),
+                                        super::PortObject::Concatenation(concat) => Some(concat),
+                                        super::PortObject::Empty | super::PortObject::Other => None,
                                     }
                                 } else {
-                                    super::selected_name(&port)
-                                        .map(|(name, _)| vec![simple_name(&name)])
-                                        .unwrap_or_default()
+                                    if let Some((name, _)) = super::selected_path(&port) {
+                                        definition.port_names.push(simple_name(&name));
+                                    }
+                                    None
                                 };
-                                definition.port_names.extend(names);
+                                definition.port_names.extend(
+                                    concat
+                                        .iter()
+                                        .flat_map(ast::exprs)
+                                        .filter_map(|operand| super::selected_path(&operand))
+                                        .map(|(name, _)| simple_name(&name)),
+                                );
                             }
                             definition.port_names.extend(
                                 port.child_nodes(DECL_ITEM)
@@ -720,19 +779,57 @@ impl Plan {
                         _ => {}
                     }
                 }
+                // With a missing endmodule the rest of the file can
+                // look nested. Leave such bodies to the parser's report.
+                let closed = |node: &iapyx_syntax::SyntaxNode| {
+                    use iapyx_syntax::SyntaxKind::*;
+                    design.files[file].parse.is_ok()
+                        || node.children_with_tokens().any(|part| {
+                            matches!(part.kind(), KW_endmodule | KW_endinterface | KW_endprogram)
+                        })
+                };
+                if closed(&definition.node) {
+                    for item in &items {
+                        let (kind, name) = match item {
+                            Item::Module(module) => (DefinitionKind::Module, module.name()),
+                            Item::Program(program) => (DefinitionKind::Program, program.name()),
+                            Item::Interface(interface) => {
+                                (DefinitionKind::Interface, interface.name())
+                            }
+                            _ => continue,
+                        };
+                        if let Some(name) = name.filter(|_| closed(item.syntax())) {
+                            entries.push_back((
+                                file,
+                                simple_name(name),
+                                kind,
+                                item.syntax().clone(),
+                                Some(id),
+                            ));
+                        }
+                    }
+                }
                 definition.items = items;
-                hierarchy::collect_nested(&mut definition);
+            }
+            if let Some(owner) = enclosing {
+                // Check the syntax, since the port reader can reject a port.
+                if matches!(kind, DefinitionKind::Module | DefinitionKind::Program)
+                    && definition
+                        .ports
+                        .as_ref()
+                        .is_none_or(|list| list.ports().next().is_none())
+                {
+                    design.definitions[owner].implicit_candidates.push(id);
+                }
             }
             design.definitions.push(definition);
         }
         design
     }
 
-    /// The definitions of a file, in order.
+    /// Only a compilation-unit definition can be selected as a root.
     pub fn definition(&self, name: &str) -> Option<usize> {
-        self.definitions
-            .iter()
-            .position(|definition| definition.name == name)
+        self.globals.get(name).copied()
     }
 
     /// The hierarchical name of a scope, `top.u0.blk[2].x`. An escaped
@@ -918,6 +1015,18 @@ fn body_items(items: &[Item]) -> impl Iterator<Item = ast::GenerateKind> + '_ {
         Item::Generate(region) => region.items().map(|item| item.kind()).collect(),
         item => vec![ast::GenerateKind::Item(item.clone())],
     })
+}
+
+/// A local declaration has its identifier in its header. A direct
+/// NAME child, when present, is the closing label.
+fn nested_label(item: &Item) -> Option<iapyx_syntax::SyntaxNode> {
+    use iapyx_syntax::SyntaxKind::{MODULE_HEADER, NAME};
+    match item {
+        Item::Module(_) | Item::Interface(_) | Item::Program(_) => {
+            item.syntax().child_node(MODULE_HEADER)?.child_node(NAME)
+        }
+        _ => None,
+    }
 }
 
 /// The lookup key for an identifier in the hierarchy.

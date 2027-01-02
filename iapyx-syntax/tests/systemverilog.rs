@@ -3557,6 +3557,365 @@ fn typed_assignment_pattern_suffixes_wrap_the_pattern() {
     );
 }
 
+/// The assignments whose target is an assignment pattern: the kind of the
+/// assignment, the type before the apostrophe, the members in the order
+/// written, and the right-hand side.
+fn pattern_targets(
+    parsed: &iapyx_syntax::Parse,
+) -> Vec<(SyntaxKind, Option<String>, Vec<String>, String)> {
+    parsed
+        .syntax()
+        .descendants()
+        .filter(|node| {
+            matches!(
+                node.kind(),
+                NET_ASSIGN | BLOCKING_ASSIGN | NONBLOCKING_ASSIGN
+            )
+        })
+        .filter_map(|assign| {
+            let lvalue = assign.child_node(LVALUE)?;
+            // The whole target is one child of the left-hand side.
+            let mut targets = lvalue.children();
+            let target = targets.next()?;
+            assert!(targets.next().is_none(), "{}", lvalue.text());
+            let (ty, pattern) = match target.kind() {
+                ASSIGN_PATTERN => (None, ast::AssignPattern::from_syntax(target)),
+                TYPED_ASSIGN_PATTERN => {
+                    let typed = ast::TypedAssignPattern::from_syntax(target);
+                    (
+                        Some(typed.data_type().unwrap().text().to_owned()),
+                        typed.pattern().unwrap(),
+                    )
+                }
+                _ => return None,
+            };
+            let members = pattern
+                .items()
+                .map(|item| item.value().unwrap().text().to_owned())
+                .collect();
+            let value = assign
+                .children()
+                .filter(|child| child.kind() != LVALUE)
+                .last()
+                .unwrap();
+            Some((assign.kind(), ty, members, value.text().to_owned()))
+        })
+        .collect()
+}
+
+/// An assignment pattern, bare or after its type, is a `variable_lvalue`
+/// and a `net_lvalue` (IEEE 1800-2017 Annex A.8.5 and A.6.7.1
+/// `assignment_pattern_variable_lvalue` and `assignment_pattern_net_lvalue`,
+/// §10.9): the target of a blocking, a nonblocking and a continuous
+/// assignment is one node, with its members in the order written.
+#[test]
+fn an_assignment_pattern_is_the_target_of_an_assignment() {
+    let parsed = ok(concat!(
+        "module m;\n",
+        "  typedef int a_t[2];\n",
+        "  typedef logic [31:0] n_t [2];\n",
+        "  int a, b;\n",
+        "  int c[2] = '{3, 4};\n",
+        "  wire [31:0] x, y;\n",
+        "  wire [31:0] z[2];\n",
+        "  assign n_t'{x, y} = z;\n",
+        "  assign '{y, x} = z, '{x, y} = z;\n",
+        "  initial begin\n",
+        "    '{a, b} = c;\n",
+        "    a_t'{b, a} = c;\n",
+        "    '{a, b} <= c;\n",
+        "    a_t'{b, a} <= #1 c;\n",
+        "    a_t'{a, b} = '{3, 4};\n",
+        "    lbl: '{a, c[0]} = c;\n",
+        "  end\n",
+        "  initial '{b, a} = c;\n",
+        "  function automatic int f();\n",
+        "    int p, q;\n",
+        "    int r[2] = '{3, 4};\n",
+        "    a_t'{p, q} = r;\n",
+        "    '{q, p} = r;\n",
+        "    return 10*p+q;\n",
+        "  endfunction\n",
+        "endmodule\n",
+    ));
+    let target = |kind, ty: Option<&str>, members: &[&str], value: &str| {
+        (
+            kind,
+            ty.map(str::to_owned),
+            members
+                .iter()
+                .map(|member| (*member).to_owned())
+                .collect::<Vec<_>>(),
+            value.to_owned(),
+        )
+    };
+    assert_eq!(
+        pattern_targets(&parsed),
+        [
+            target(NET_ASSIGN, Some("n_t"), &["x", "y"], "z"),
+            target(NET_ASSIGN, None, &["y", "x"], "z"),
+            target(NET_ASSIGN, None, &["x", "y"], "z"),
+            target(BLOCKING_ASSIGN, None, &["a", "b"], "c"),
+            target(BLOCKING_ASSIGN, Some("a_t"), &["b", "a"], "c"),
+            target(NONBLOCKING_ASSIGN, None, &["a", "b"], "c"),
+            target(NONBLOCKING_ASSIGN, Some("a_t"), &["b", "a"], "c"),
+            target(BLOCKING_ASSIGN, Some("a_t"), &["a", "b"], "'{3, 4}"),
+            target(BLOCKING_ASSIGN, None, &["a", "c[0]"], "c"),
+            target(BLOCKING_ASSIGN, None, &["b", "a"], "c"),
+            target(BLOCKING_ASSIGN, Some("a_t"), &["p", "q"], "r"),
+            target(BLOCKING_ASSIGN, None, &["q", "p"], "r"),
+        ]
+    );
+    // Neither the braces alone nor the type alone is read as something
+    // else: no concatenation, and no task named as the type is.
+    for kind in [CONCAT, TASK_ENABLE, CALL, ERROR] {
+        assert!(parsed.syntax().descendant(kind).is_none(), "{kind:?}");
+    }
+}
+
+/// Each type an assignment pattern expression takes (A.6.7.1
+/// `assignment_pattern_expression_type`) opens a pattern target too, as the
+/// first statement of a block, after another statement and in the clauses
+/// of a `for` header. A pattern written as a member is a target of its own
+/// (A.8.5).
+#[test]
+fn a_pattern_target_takes_each_type_and_stands_where_a_target_does() {
+    for prefix in [
+        "row_t",
+        "pkg::row_t",
+        "$unit::row_t",
+        "C#(int)::row_t",
+        "byte",
+        "shortint",
+        "int",
+        "longint",
+        "integer",
+        "time",
+        "type(c)",
+    ] {
+        // The first statement must get past declaration lookahead. Later
+        // statements must keep their type through statement recovery.
+        for (before, end) in [
+            ("initial begin", "end"),
+            ("initial begin a = 1;", "end"),
+            ("initial fork a = 1;", "join"),
+            ("task t(); a = 1;", "endtask"),
+            ("function void f(); a = 1;", "endfunction"),
+        ] {
+            let source = format!("module m; {before} {prefix}'{{a, b}} = c; {end} endmodule");
+            let parsed = ok(&source);
+            let [(kind, ty, members, value)] = &pattern_targets(&parsed)[..] else {
+                panic!("{source}");
+            };
+            assert_eq!(*kind, BLOCKING_ASSIGN, "{source}");
+            assert_eq!(ty.as_deref(), Some(prefix), "{source}");
+            assert_eq!(members, &["a", "b"], "{source}");
+            assert_eq!(value, "c", "{source}");
+            assert!(parsed.syntax().descendant(BLOCK_ITEM).is_none(), "{source}");
+        }
+        // The first clause of a `for` header stays an assignment: a type
+        // there opens a declaration only before a name (A.6.8).
+        let source = format!(
+            "module m; initial for ({prefix}'{{a, b}} = c; a < 3; {prefix}'{{b, a}} = d) ; endmodule"
+        );
+        let parsed = ok(&source);
+        let targets = pattern_targets(&parsed);
+        let [(_, _, first, init), (_, _, second, step)] = &targets[..] else {
+            panic!("{source}");
+        };
+        for (kind, ty, ..) in &targets {
+            assert_eq!(*kind, BLOCKING_ASSIGN, "{source}");
+            assert_eq!(ty.as_deref(), Some(prefix), "{source}");
+        }
+        assert_eq!(
+            (first, init.as_str()),
+            (&vec!["a".to_owned(), "b".to_owned()], "c")
+        );
+        assert_eq!(
+            (second, step.as_str()),
+            (&vec!["b".to_owned(), "a".to_owned()], "d")
+        );
+        assert!(parsed.syntax().descendant(VAR_DECL).is_none(), "{source}");
+
+        // The same lookahead runs after a comma in an assignment list.
+        let source =
+            format!("module m; initial for (i = 0, {prefix}'{{a, b}} = c; i < 3; i++) ; endmodule");
+        let parsed = ok(&source);
+        assert_eq!(pattern_targets(&parsed), targets[..1], "{source}");
+        assert!(parsed.syntax().descendant(VAR_DECL).is_none(), "{source}");
+    }
+    // A declaration in that clause is still one, a pattern as its value too.
+    for declaration in ["int i = 0", "row_t r = '{1, 2}"] {
+        let source = format!("module m; initial for ({declaration}; a < 3; a++) ; endmodule");
+        let parsed = ok(&source);
+        assert!(pattern_targets(&parsed).is_empty(), "{source}");
+        assert!(parsed.syntax().descendant(VAR_DECL).is_some(), "{source}");
+    }
+    let parsed = ok(concat!(
+        "module m;\n",
+        "  initial begin\n",
+        "    for ('{a, b} = c; a < 3; a_t'{a, b} = c, '{b, a} = c) ;\n",
+        "    '{a, '{b, d}} = s;\n",
+        "    force '{a, b} = c;\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    assert_eq!(pattern_targets(&parsed).len(), 4);
+    let nested = parsed
+        .syntax()
+        .descendants()
+        .filter(|node| node.kind() == ASSIGN_PATTERN)
+        .map(|node| node.text().to_owned())
+        .collect::<Vec<_>>();
+    assert!(nested.contains(&"'{a, '{b, d}}".to_owned()), "{nested:?}");
+    assert!(nested.contains(&"'{b, d}".to_owned()), "{nested:?}");
+    let forced = node(&parsed, PROCD_ASSIGN);
+    let forced = forced.child_node(LVALUE).unwrap();
+    assert!(forced.child_node(ASSIGN_PATTERN).is_some());
+}
+
+/// The targets and the values the pattern target stands beside are read as
+/// before: a braced list is a concatenation, a streaming concatenation is
+/// one, a type before `'(` is a cast, and a pattern on the right is a value.
+#[test]
+fn a_pattern_target_leaves_concatenations_casts_and_pattern_values_alone() {
+    let parsed = ok(concat!(
+        "module m;\n",
+        "  initial begin\n",
+        "    {a, b} = 64'd5;\n",
+        "    {>>{a, b}} = c;\n",
+        "    d = int'(a);\n",
+        "    c = '{a, b};\n",
+        "    c = a_t'{a, b};\n",
+        "    d = type(q)'{4, 5}.size();\n",
+        "  end\n",
+        "  assign {x, y} = z;\n",
+        "endmodule\n",
+    ));
+    assert!(pattern_targets(&parsed).is_empty());
+    let targets = parsed
+        .syntax()
+        .descendants()
+        .filter(|node| node.kind() == LVALUE)
+        .map(|lvalue| lvalue.children().next().unwrap().kind())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        targets,
+        [
+            CONCAT,
+            STREAM_CONCAT,
+            PATH_EXPR,
+            PATH_EXPR,
+            PATH_EXPR,
+            PATH_EXPR,
+            CONCAT
+        ]
+    );
+    assert_eq!(node(&parsed, CAST_EXPR).text(), "int'(a)");
+    let values = parsed
+        .syntax()
+        .descendants()
+        .filter(|node| node.kind() == TYPED_ASSIGN_PATTERN)
+        .count();
+    assert_eq!(values, 2);
+}
+
+/// IEEE 1364-2005 has no assignment pattern, so none is a target there
+/// (Annex A.8.5 of that standard). In IEEE 1800 a `defparam` and a genvar
+/// name an identifier alone (A.4.1.3, A.4.2), a `new[...]` is the value of
+/// a `nonrange_variable_lvalue` alone (A.6.2), which a pattern is not, and
+/// a select or a member of a pattern is no target.
+#[test]
+fn a_pattern_target_is_refused_where_the_grammar_has_none() {
+    for body in [
+        "initial '{a, b} = c;",
+        "initial a_t'{a, b} = c;",
+        "initial '{a, b} <= c;",
+        "initial a_t'{a, b} <= c;",
+        "assign '{x, y} = z;",
+        "assign n_t'{x, y} = z;",
+    ] {
+        let source = format!("module m; {body} endmodule");
+        ok(&source);
+        let verilog = parse(&source);
+        assert!(!verilog.is_ok(), "{source}");
+        assert_eq!(verilog.syntax().text(), source);
+        assert!(
+            verilog.syntax().descendant(ASSIGN_PATTERN).is_none(),
+            "{source}"
+        );
+    }
+    for (body, at, message) in [
+        ("defparam '{a, b} = 1;", "'", "expected a name"),
+        (
+            "for (genvar i = 0; i < 2; '{i} = i + 1) begin end",
+            "'",
+            "expected a name",
+        ),
+        (
+            "initial '{a, b} = new[3];",
+            "new[3]",
+            "whole right-hand side",
+        ),
+        (
+            "initial a_t'{a, b} = new[3];",
+            "new[3]",
+            "whole right-hand side",
+        ),
+        // The pattern is the whole target (A.8.5): nothing selects from it.
+        ("initial a_t'{a, b}[0] = c;", "[", "expected an assignment"),
+        ("initial a_t'{a, b}.x = c;", ".", "expected an assignment"),
+        ("initial '{a, b}[0] = c;", "[", "expected an assignment"),
+    ] {
+        let source = format!("module m; {body} endmodule");
+        let parsed = round_trip(&source);
+        let first = parsed
+            .diagnostics()
+            .first()
+            .unwrap_or_else(|| panic!("{source}"));
+        assert!(
+            first.message.contains(message),
+            "{source}: {}",
+            first.message
+        );
+        assert_eq!(parsed.syntax().text_at(first.range), at, "{source}");
+    }
+}
+
+/// An assignment pattern is a statement as the target of a write alone: it
+/// is no subroutine call (IEEE 1800-2017 A.6.2, A.6.9). The statement after
+/// it is read on its own.
+#[test]
+fn a_pattern_without_an_assignment_is_no_statement() {
+    for pattern in [
+        "'{a, b}",
+        "pair_t'{a, b}",
+        "int'{a, b}",
+        "type(c)'{a, b}",
+        "'{'{a, b}, c}",
+    ] {
+        let source = format!("module m; initial begin {pattern}; a = b; end endmodule");
+        let parsed = round_trip(&source);
+        let [error] = parsed.diagnostics() else {
+            panic!("{source}: {:?}", parsed.diagnostics());
+        };
+        assert!(
+            error.message.contains("expected an assignment"),
+            "{source}: {}",
+            error.message
+        );
+        assert_eq!(parsed.syntax().text_at(error.range), ";", "{source}");
+        assert!(
+            parsed.syntax().descendant(TASK_ENABLE).is_none(),
+            "{source}"
+        );
+        assert!(
+            parsed.syntax().descendant(BLOCKING_ASSIGN).is_some(),
+            "{source}"
+        );
+    }
+}
+
 #[test]
 fn assignment_patterns_use_one_key_form_in_every_context() {
     for (declaration, entry) in [
@@ -3579,6 +3938,82 @@ fn assignment_patterns_use_one_key_form_in_every_context() {
         assert_eq!(error.severity, iapyx_syntax::Severity::Error);
         assert_eq!(error.message, "an assignment pattern gives a key to every value or to none");
         assert_eq!(parsed.syntax().text_at(error.range), entry, "{source}");
+    }
+}
+
+/// Every `,` of an assignment pattern has an entry after it (IEEE 1800-2017
+/// Annex A.6.7.1). In each statement `@` stands for the trailing comma, and
+/// the one diagnostic is at the `}` after it.
+#[test]
+fn a_trailing_comma_in_an_assignment_pattern_is_reported_at_the_closing_brace() {
+    for statement in [
+        "a = '{1, 2@};",
+        "a = '{0: 1, 1: 2@};",
+        "a = '{default: 0@};",
+        "a = pair_t'{1, 2@};",
+        "a = pair_t'{0: 1, 1: 2@};",
+        "n = '{'{1, 2@}, 3};",
+        "n = '{'{1, 2}, 3@};",
+        "a = '{2{1, 2}@};",
+        "a = '{2{'{1, 2@}}};",
+        // The same reader takes a pattern that is a target (A.8.5).
+        "'{b, c} = a; '{b, c@} = a;",
+        "'{0: b, 1: c@} = a;",
+        "pair_t'{b, c@} = a;",
+        "pair_t'{0: b, 1: c@} <= a;",
+    ] {
+        let module = |comma: &str| {
+            let statement = statement.replace('@', comma);
+            format!(
+                "module m;\ntypedef int pair_t[2];\npair_t a; int b, c;\n\
+                 initial begin\n{statement}\nb = 7;\nend\nassign c = b;\nendmodule\n"
+            )
+        };
+        for comma in [",", ", ", ",\n  ", ", /* } */ ", ", // }\n"] {
+            let source = module(comma);
+            let parsed = round_trip(&source);
+            let [error] = parsed.diagnostics() else {
+                panic!("{source}\n{}", parsed.render("m.sv"))
+            };
+            assert_eq!(error.severity, iapyx_syntax::Severity::Error);
+            assert_eq!(
+                error.message,
+                "expected an assignment pattern entry after `,`, found `}`"
+            );
+            let before = module("@").find('@').unwrap();
+            let brace = before + comma.len();
+            assert_eq!(error.range.as_usize(), (brace, brace + 1), "{source}");
+            // The statement and the item after the pattern are still read.
+            for (kind, text) in [(BLOCKING_ASSIGN, "b = 7"), (NET_ASSIGN, "c = b")] {
+                assert!(
+                    parsed
+                        .syntax()
+                        .descendants()
+                        .any(|node| node.kind() == kind && node.text().starts_with(text)),
+                    "{source}"
+                );
+            }
+        }
+        let source = module("");
+        let parsed = round_trip(&source);
+        assert!(
+            parsed.diagnostics().is_empty(),
+            "{source}\n{}",
+            parsed.render("m.sv")
+        );
+    }
+}
+
+/// The empty pattern and the matching patterns of §12.6, which the grammar
+/// gives productions of their own, are read as before.
+#[test]
+fn the_trailing_comma_rule_leaves_empty_and_matching_patterns_alone() {
+    for body in [
+        "int q[$]; initial q = '{};",
+        "initial case (a) matches '{.x, .y}: ; '{1, .*,}: ; endcase",
+    ] {
+        let parsed = round_trip(&format!("module m;\n{body}\nendmodule\n"));
+        assert!(parsed.diagnostics().is_empty(), "{}", parsed.render("m.sv"));
     }
 }
 
@@ -9331,6 +9766,7 @@ fn nested_in(body: &SyntaxNode) -> Vec<(SyntaxKind, Option<String>)> {
         .map(|item| match &item {
             Item::Module(module) => (MODULE_DECL, module.name().map(str::to_string)),
             Item::Interface(interface) => (INTERFACE_DECL, interface.name().map(str::to_string)),
+            Item::Program(program) => (PROGRAM_DECL, program.name().map(str::to_string)),
             item => (item.kind(), None),
         })
         .collect()
@@ -9402,7 +9838,7 @@ fn nested_declarations_stand_beside_programs_and_external_headers() {
     let source = concat!(
         "module top;\n",
         "  extern module e(input a);\n",
-        "  program p; initial $display(\"p\"); endprogram\n",
+        "  (* keep *) program p; initial $display(\"p\"); endprogram\n",
         "  (* keep *) module inner;\n",
         "    module innermost; endmodule\n",
         "    interface bus; endinterface\n",
@@ -9425,7 +9861,7 @@ fn nested_declarations_stand_beside_programs_and_external_headers() {
         kinds,
         [
             MODULE_DECL,
-            ERROR,
+            PROGRAM_DECL,
             MODULE_DECL,
             INTERFACE_DECL,
             INSTANTIATION,
@@ -9433,8 +9869,12 @@ fn nested_declarations_stand_beside_programs_and_external_headers() {
         ]
     );
     assert!(matches!(items[0], Item::ExternHeader(_)));
-    // A program in a module has no item of its own in the typed view yet.
-    assert!(items[1].syntax().child_node(PROGRAM_DECL).is_some());
+    let Item::Program(program) = &items[1] else {
+        panic!("not a program: {:?}", items[1]);
+    };
+    assert_eq!(program.name(), Some("p"));
+    assert_eq!(items[1].syntax().kind(), PROGRAM_DECL);
+    assert!(matches!(program.items().next(), Some(Item::Process(_))));
     let Item::Module(inner) = &items[2] else {
         panic!("not a module: {:?}", items[2]);
     };
@@ -9453,9 +9893,13 @@ fn nested_declarations_stand_beside_programs_and_external_headers() {
         nested_in(bus.syntax())[0],
         (INTERFACE_DECL, Some("leaf".to_string()))
     );
+    assert_eq!(
+        nested_in(bus.syntax())[1],
+        (PROGRAM_DECL, Some("q".to_string()))
+    );
     assert!(matches!(bus.items().nth(2), Some(Item::ExternHeader(_))));
     // The attribute instances are those of the item, as for any other.
-    for item in [2, 3] {
+    for item in [1, 2, 3] {
         let node = top.child_nodes(MODULE_ITEM).nth(item).unwrap();
         assert_eq!(node.child_node(ATTRIBUTE).unwrap().text(), "(* keep *)");
     }
@@ -10948,6 +11392,62 @@ fn for_step_calls_are_confined_to_procedural_systemverilog_steps() {
         let source = format!("module top; integer i; {statement} endmodule");
         let parsed = lang.parse(&source);
         assert!(!parsed.is_ok(), "{statement}");
+    }
+}
+
+/// A `for` step takes a method call on a typed assignment pattern (IEEE
+/// 1800-2017 A.6.8, A.8.2) and a write to one (A.8.5). The pattern alone is
+/// neither, and a member or a select of one is no variable.
+#[test]
+fn a_for_step_tells_a_call_on_a_typed_pattern_from_a_write_to_one() {
+    for (step, kind) in [
+        ("type(q)'{4, 5}.size()", MEMBER_EXPR),
+        ("row_t'{4, 5}.sum()", MEMBER_EXPR),
+        ("row_t'{4, 5}.sum", MEMBER_EXPR),
+        ("row_t'{4, 5}.sum() with (item)", MEMBER_EXPR),
+        ("row_t'{a, b}[0].m()", MEMBER_EXPR),
+        ("pkg::row_t'{4, 5}.sum()", MEMBER_EXPR),
+        ("$unit::row_t'{4, 5}.sum()", MEMBER_EXPR),
+        ("C#(int)::row_t'{4, 5}.sum()", MEMBER_EXPR),
+        ("row_t'{a, b} = c", BLOCKING_ASSIGN),
+        ("$unit::row_t'{a, b} = c", BLOCKING_ASSIGN),
+        ("type(c)'{a, b} = c", BLOCKING_ASSIGN),
+        ("'{a, b} = c", BLOCKING_ASSIGN),
+    ] {
+        for (steps, kinds) in [
+            (step.to_owned(), vec![kind]),
+            (
+                format!("a++, {step}, f()"),
+                vec![BLOCKING_ASSIGN, kind, CALL],
+            ),
+        ] {
+            let source = format!("module m; initial for (; a < 3; {steps}) ; endmodule");
+            let parsed = ok(&source);
+            let found: Vec<_> = node(&parsed, FOR_SPEC)
+                .children()
+                .skip(1)
+                .map(|child| child.kind())
+                .collect();
+            assert_eq!(found, kinds, "{source}");
+        }
+    }
+    for (step, at) in [
+        ("row_t'{a, b}", "row_t"),
+        ("'{a, b}", ")"),
+        ("row_t'{a, b}[0]", "row_t"),
+        ("row_t'{a, b}[0] = 1", "row_t"),
+        ("row_t'{a, b}.x = 1", "row_t"),
+        ("row_t'{a, b}.x[0] = 1", "row_t"),
+        ("row_t'{a, b}.sum() = 1", "row_t"),
+        ("'{a, b}.size()", "."),
+    ] {
+        let source = format!("module m; initial for (; a < 3; {step}) ; endmodule");
+        let parsed = round_trip(&source);
+        let first = parsed
+            .diagnostics()
+            .first()
+            .unwrap_or_else(|| panic!("{source}"));
+        assert_eq!(parsed.syntax().text_at(first.range), at, "{source}");
     }
 }
 

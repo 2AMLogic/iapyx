@@ -6,7 +6,7 @@ use iapyx_syntax::ast::{self, opened_scope, AstNode, GenerateKind, Item};
 use iapyx_syntax::SyntaxKind::{BLOCK_ITEM, DECL_ITEM, NAME, PARAM_ASSIGN};
 use iapyx_syntax::{SyntaxNode, TextRange};
 
-use super::{simple_name, Plan, ScopeId};
+use super::{nested_label, simple_name, Plan, ScopeId};
 use crate::typing::scope::identifier_key;
 
 /// The names of the blocks the scope of `container` declares, in source
@@ -27,7 +27,55 @@ pub(super) fn scoped_blocks(
     process.descendants().filter_map(|node| opened_scope(&node))
 }
 
+/// The declaration reached through a named block, with any unnamed
+/// scopes around it. As in `block_segments`, a direct declaration wins
+/// over one lifted through an anonymous parent, then source order wins.
+pub(super) fn named_block(bodies: &[SyntaxNode], key: &str) -> Option<Vec<SyntaxNode>> {
+    let mut indirect = None;
+    for body in bodies {
+        let mut parents = Vec::<SyntaxNode>::new();
+        let mut nested = None::<TextRange>;
+        for (block, label) in scoped_blocks(body) {
+            let range = block.text_range();
+            if range == body.text_range() || nested.is_some_and(|outer| outer.contains_range(range))
+            {
+                continue;
+            }
+            while parents
+                .last()
+                .is_some_and(|parent| parent.text_range().end <= range.start)
+            {
+                parents.pop();
+            }
+            let Some(label) = label else {
+                parents.push(block);
+                continue;
+            };
+            // Another named block must appear as a segment of its own.
+            nested = Some(range);
+            if label.first_token_text().map(identifier_key) == Some(key) {
+                if parents.is_empty() {
+                    return Some(vec![block]);
+                }
+                indirect.get_or_insert_with(|| parents.iter().cloned().chain([block]).collect());
+            }
+        }
+    }
+    indirect
+}
+
 impl super::Scope {
+    /// An explicit instance reserves its name before its array bounds
+    /// can be read. A path through it cannot fall through to an outer scope.
+    pub(in crate::elab) fn declares_instance(&self, key: &str) -> bool {
+        self.items.iter().any(|item| match item {
+            GenerateKind::Item(Item::Instantiation(inst)) => inst
+                .instances()
+                .any(|instance| instance.name().map(identifier_key) == Some(key)),
+            _ => false,
+        })
+    }
+
     /// A same-scope declaration that is not lowered to a design object.
     /// Explicit generate labels reserve names even in unselected branches.
     pub(in crate::elab) fn other_declaration(&self, name: &str) -> Option<SyntaxNode> {
@@ -70,6 +118,9 @@ impl super::Scope {
                         .child_nodes(DECL_ITEM)
                         .filter_map(|decl| decl.child_node(NAME))
                         .find(named),
+                    Item::Module(_) | Item::Interface(_) | Item::Program(_) => {
+                        nested_label(item).filter(named)
+                    }
                     Item::Process(_) => None,
                     _ => item.syntax().child_node(NAME).filter(named),
                 };
@@ -81,13 +132,11 @@ impl super::Scope {
         None
     }
 
-    /// The label of each generate block the constructs directly in this
-    /// scope name, in the order of the source: the key of the name and the
-    /// node of the label. The alternatives of one construct that share a
-    /// name give it once, and a block is named whether or not its branch is
-    /// selected (IEEE 1800-2017 §27.5). A block of a construct nested in a
-    /// block of these is a name of another scope and is not listed.
-    pub(in crate::elab) fn generate_labels(&self) -> Vec<(String, SyntaxNode)> {
+    /// Each local definition and generate label of this scope in source
+    /// order, by identifier key and name node. Alternatives of one
+    /// construct can share a label. Count it once, even if no branch
+    /// is selected (IEEE 1800-2017 §27.5).
+    pub(in crate::elab) fn hierarchy_labels(&self) -> Vec<(String, SyntaxNode)> {
         let mut labels = Vec::new();
         let mut named = HashSet::new();
         for item in &self.items {
@@ -98,6 +147,10 @@ impl super::Scope {
                         labels.push((key, block.child_node(NAME).unwrap_or_else(|| block.clone())));
                     }
                 });
+            } else if let GenerateKind::Item(item) = item {
+                if let Some(label) = nested_label(item) {
+                    labels.push((simple_name(label.text()), label));
+                }
             }
         }
         labels
@@ -199,6 +252,17 @@ impl Plan {
                 super::ScopeKind::Top => continue,
             };
             names.entry(simple_name(child.identifier())).or_insert(kind);
+        }
+        // Without an implicit instance a local definition still hides
+        // an outer name, but a path cannot descend through it.
+        for item in &scope.items {
+            if let GenerateKind::Item(item) = item {
+                if let Some(label) = nested_label(item) {
+                    names
+                        .entry(simple_name(label.text()))
+                        .or_insert(NonValueName::LocalDefinition(at(&label)));
+                }
+            }
         }
         names
     }

@@ -103,9 +103,9 @@ impl Builder {
             })
             .chain(self.elements_a_bind_instantiates())
             .collect();
-        self.instantiate_nested_modules(&instantiated);
-        // A module or an interface declared in a body is no top-level
-        // instance: its instances are in the instances of that body (§23.4).
+        self.instantiate_implicit_children(&instantiated);
+        // Nested declarations have instances only inside the enclosing
+        // body (IEEE 1800 §23.4, §24.3, §25.3).
         let roots: Vec<_> = (0..self.elements.len())
             .filter(|id| {
                 self.elements[*id].kind.is_instantiated()
@@ -153,30 +153,35 @@ impl Builder {
         self.read_bound_instances();
     }
 
-    /// A portless nested module with no explicit instantiation anywhere
-    /// always denotes its implicit instance (§23.4), even in bodies the
-    /// plan does not elaborate. If there is an instantiation, its generate
-    /// branch can be inactive. Keep the declaration in that case and
-    /// decide for each parent in `instantiate`.
-    fn instantiate_nested_modules(&mut self, instantiated: &BTreeSet<ElementId>) {
-        for symbol in &mut self.symbols {
-            let SymbolKind::Element(element) = symbol.kind else {
-                continue;
-            };
-            let declared = &self.elements[element];
-            if matches!(
-                declared.kind,
-                ElementKind::Module | ElementKind::Macromodule
-            ) && self.scopes[declared.scope].parent != Some(self.unit)
-                && declared.port_order.is_empty()
-                && !instantiated.contains(&element)
-            {
-                symbol.kind = SymbolKind::Instance {
-                    target: Some(element),
-                    gate: false,
-                };
+    /// A portless nested module or program with no explicit instantiation
+    /// always denotes its implicit instance (§23.4, §24.3), even in bodies the
+    /// plan does not elaborate. An explicit use can be inside an unused
+    /// sibling or an inactive generate branch. Leave those declarations
+    /// for the plan to decide per parent in `instantiate`.
+    fn instantiate_implicit_children(&mut self, instantiated: &BTreeSet<ElementId>) {
+        for symbol in 0..self.symbols.len() {
+            if let Some(element) = self.implicit_candidate(symbol) {
+                if !instantiated.contains(&element) {
+                    self.symbols[symbol].kind = SymbolKind::Instance {
+                        target: Some(element),
+                        gate: false,
+                    };
+                }
             }
         }
+    }
+
+    fn implicit_candidate(&self, symbol: SymbolId) -> Option<ElementId> {
+        let SymbolKind::Element(id) = self.symbols[symbol].kind else {
+            return None;
+        };
+        let element = &self.elements[id];
+        (matches!(
+            element.kind,
+            ElementKind::Module | ElementKind::Macromodule | ElementKind::Program
+        ) && self.is_nested(id)
+            && element.port_order.is_empty())
+        .then_some(id)
     }
 
     /// The elements the `bind` directives that are read instantiate (IEEE
@@ -217,6 +222,8 @@ impl Builder {
     fn elaborated(&self, roots: &BTreeSet<ElementId>) -> Option<plan::Plan> {
         if roots.is_empty()
             || (self.generate_sources.is_empty()
+                // An explicit use may be in a sibling that has no instance.
+                && !(0..self.symbols.len()).any(|id| self.implicit_candidate(id).is_some())
                 && !self.declares_interface_port_arrays()
                 && !self.declares_instance_arrays()
                 && self.modules_with_type_parameters.is_empty()
@@ -235,6 +242,7 @@ impl Builder {
             .definitions
             .iter()
             .enumerate()
+            .filter(|(_, definition)| definition.enclosing.is_none())
             .filter_map(|(id, definition)| self.root_named(roots, &definition.name).map(|_| id))
             .collect();
         Some(plan.resolve_roots(&definitions))
@@ -322,17 +330,6 @@ impl Builder {
         bodies
     }
 
-    /// The static tree shares one declaration across the iterations or
-    /// array elements that repeat it. Include an implicit child if any
-    /// corresponding scope in the plan has one (§23.4).
-    fn has_implicit_child(&self, parent: InstanceId, name: &str) -> bool {
-        self.plan.as_ref().is_some_and(|plan| {
-            self.instance_scopes[parent]
-                .iter()
-                .any(|&scope| plan.scopes[scope].implicit_nested_modules.contains(name))
-        })
-    }
-
     pub(super) fn instantiate(
         &mut self,
         element: ElementId,
@@ -414,7 +411,10 @@ impl Builder {
                         gate: false,
                     } => child,
                     SymbolKind::Element(child)
-                        if self.is_nested(child) && self.has_implicit_child(id, &decl.name) =>
+                        if self.is_nested(child)
+                            && body.is_some_and(|body| {
+                                body.children.contains_key(&decl.node.text_range())
+                            }) =>
                     {
                         child
                     }

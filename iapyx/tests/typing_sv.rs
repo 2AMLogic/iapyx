@@ -1348,6 +1348,417 @@ fn invalid_casts_to_unpacked_types_are_language_errors() {
     }
 }
 
+/// The one report of a legal bit-stream cast that is not evaluated: it
+/// spans the cast, no error of the language stands beside it and the cast
+/// gives no value.
+fn assert_unevaluated_bit_stream_cast(scope: &MapScope, expression: &str, source: &str) {
+    let mut diagnostics = Diagnostics::new();
+    assert_eq!(eval_sv_diags(scope, expression, &mut diagnostics), None);
+    assert!(
+        diagnostics.errors().is_empty(),
+        "{expression}: {diagnostics:?}"
+    );
+    let [report] = diagnostics.unsupported_constructs() else {
+        panic!("{expression}: {diagnostics:?}");
+    };
+    assert!(
+        report
+            .message
+            .starts_with(&format!("a bit-stream cast from {source} to ")),
+        "{expression}: {report:?}"
+    );
+    assert_eq!(reported_text(expression, report.range), expression);
+}
+
+/// The one error of a bit-stream cast the language forbids: it spans the
+/// cast, and nothing is reported as unsupported beside it.
+fn assert_illegal_bit_stream_cast(scope: &MapScope, expression: &str) {
+    let mut diagnostics = Diagnostics::new();
+    assert_eq!(eval_sv_diags(scope, expression, &mut diagnostics), None);
+    assert!(
+        diagnostics.unsupported_constructs().is_empty(),
+        "{expression}: {diagnostics:?}"
+    );
+    let [error] = diagnostics.errors() else {
+        panic!("{expression}: {diagnostics:?}");
+    };
+    assert!(
+        error.message.starts_with("a value cannot be cast to"),
+        "{expression}: {error:?}"
+    );
+    assert_eq!(reported_text(expression, error.range), expression);
+}
+
+/// The declarations the tests of a dynamically sized destination share
+/// (IEEE 1800-2017 §6.24.3). `flagged_t` is the destination of the
+/// standard's own example, of 25 or 33 bits.
+const STREAM_TARGETS: &str = "typedef byte b_t[4]; typedef byte d_t[]; typedef byte q_t[$]; \
+     typedef byte bounded_t[$:1]; typedef int w_t[]; typedef byte rows_t[][2]; \
+     typedef byte lists_t[2][]; typedef int nested_t[][]; typedef string names_t[2]; \
+     typedef struct { byte head; byte data[]; byte tail; } m_t; \
+     typedef struct { byte a[$]; bit b; } flagged_t; \
+     typedef struct { byte first[]; int later[$]; string text; } greedy_t; \
+     typedef struct { shortint hi; shortint lo; } s_t; \
+     typedef byte a_t[int]; typedef byte any_t[*]; typedef byte keyed_rows_t[2][int]; \
+     typedef struct { byte a[$]; int keyed[int]; } keyed_member_t; \
+     typedef real r_t[]; typedef struct { real r; byte data[]; } real_member_t; \
+     typedef union { byte a; shortint b; } u_t; typedef u_t unions_t[]; \
+     localparam string S = \"abcd\"; localparam string SHORT = \"abc\"; \
+     localparam string EMPTY = \"\"; \
+     function automatic string text(input int count); \
+       string s = \"\"; \
+       repeat (count) s = {s, \"a\"}; \
+       return s; \
+     endfunction";
+
+/// A destination with a dynamically sized part takes any stream that fills
+/// its fixed-size parts and leaves a whole number of elements for the
+/// first dynamic array, queue or string among them; the ones after it stay
+/// empty (§6.24.3). The cast is legal and not evaluated yet.
+#[test]
+fn bit_stream_casts_to_dynamically_sized_types_are_reported() {
+    let scope = scope_of_sv(STREAM_TARGETS);
+    for expression in [
+        "d_t'(32'h12345678)",
+        "q_t'(32'h12345678)",
+        "d_t'(1'b1 ? 8'h12 : 8'h34)",
+        // The excess of a bounded queue is discarded, which is no error
+        // (§7.10.5).
+        "bounded_t'(32'h12345678)",
+        "w_t'(64'h12345678)",
+        // An element that is an array of a fixed size is filled whole.
+        "rows_t'(32'h12345678)",
+        // The first of two dynamic arrays takes every bit.
+        "lists_t'(24'h123456)",
+        // No element of the outer array has a size before the inner one.
+        "nested_t'(64'h12345678)",
+        // A string is a dynamic array of bytes.
+        "names_t'(24'h616263)",
+        // The two fixed bytes leave 16 bits, or none, for `data`.
+        "m_t'(32'h12345678)",
+        "m_t'(16'h1234)",
+        "flagged_t'(33'h012345678)",
+        "flagged_t'(25'h0123456)",
+        "flagged_t'(1'b1)",
+        "greedy_t'(40'h1234567890)",
+    ] {
+        assert_unevaluated_bit_stream_cast(&scope, expression, "an integral value");
+    }
+}
+
+/// A string gives eight bits for each character its value holds (§6.24.3),
+/// so the same cast is legal for one value and an error for another.
+#[test]
+fn bit_stream_casts_from_strings_are_reported() {
+    let scope = scope_of_sv(STREAM_TARGETS);
+    for expression in [
+        "b_t'(S)",
+        "s_t'(S)",
+        "b_t'(text(4))",
+        "d_t'(S)",
+        "d_t'(SHORT)",
+        "q_t'(text(5))",
+        "w_t'(S)",
+        // An empty string leaves a dynamic array empty.
+        "d_t'(EMPTY)",
+        "m_t'(SHORT)",
+    ] {
+        assert_unevaluated_bit_stream_cast(&scope, expression, "a string");
+    }
+    for expression in [
+        // Three bytes for four elements, and five.
+        "b_t'(SHORT)",
+        "b_t'(text(5))",
+        "b_t'(EMPTY)",
+        // No whole 32-bit element.
+        "w_t'(SHORT)",
+        // One byte for the two fixed ones.
+        "m_t'(text(1))",
+        "a_t'(S)",
+    ] {
+        assert_illegal_bit_stream_cast(&scope, expression);
+    }
+}
+
+/// A streaming concatenation gives the bits its value holds: its type
+/// lacks the operands whose size their value alone gives, and stands as
+/// one zero bit where they hold none (§11.4.14).
+#[test]
+fn bit_stream_casts_take_the_size_of_a_stream_from_its_value() {
+    let scope = scope_of_sv(STREAM_TARGETS);
+    for expression in [
+        "b_t'({>>{S}})",
+        "b_t'({>>{text(4)}})",
+        "b_t'({<< byte {text(3), 8'h64}})",
+        "d_t'({>>{text(3)}})",
+        // No bit at all leaves a dynamic array empty.
+        "d_t'({>>{EMPTY}})",
+        "m_t'({>>{text(2)}})",
+    ] {
+        assert_unevaluated_bit_stream_cast(&scope, expression, "an integral value");
+    }
+    for expression in [
+        "b_t'({>>{SHORT}})",
+        "b_t'({>>{text(5)}})",
+        "b_t'({>>{EMPTY}})",
+        "w_t'({>>{text(3)}})",
+        "m_t'({>>{text(1)}})",
+    ] {
+        assert_illegal_bit_stream_cast(&scope, expression);
+    }
+}
+
+/// A type query checks every known width, including that of a nested
+/// stream, without running the calls in it (§6.24.3, §20.6.2). Only the
+/// value of a string would settle its width.
+#[test]
+fn a_bit_stream_cast_checks_known_widths_without_reading_operands() {
+    let scope = scope_of_sv(&format!(
+        "{STREAM_TARGETS} string s; shortint h; int i; byte a[4]; byte more[]; int words[]; \
+         byte list[$]; byte down[7:4]; localparam shortint pair[1] = '{{1}}; \
+         bit [23:0] triple[1]; int j; \
+         typedef struct {{ shortint header; string data; }} packet_t; \
+         packet_t packets[$]; packet_t four[4]; byte most[$:1]; byte pairs[2][$:0]; \
+         byte rows[2][$]; typedef byte one_t[1]; typedef byte two_t[2]; \
+         localparam int LAST = 3; \
+         typedef byte triple_t[3]; typedef bit [3:0] nibbles_t[3]; \
+         typedef bit [3:0] many_nibbles_t[]; \
+         function automatic string unread(); return s; endfunction \
+         function automatic int place(); return i; endfunction \
+         function automatic shortint half(); return h; endfunction"
+    ));
+    for expression in [
+        "b_t'(s)",
+        "d_t'(s)",
+        "m_t'(s)",
+        "b_t'({>>{s}})",
+        "b_t'({>>{unread()}})",
+        "b_t'({>>{h, ({<<{unread()}})}})",
+        "b_t'({>>{h, ({<<{half()}})}})",
+        "b_t'({>>{32'h1234, {>>{EMPTY}}}})",
+        // What the string adds can make up the difference.
+        "b_t'({>>{16'h1234, s}})",
+        "b_t'({>>{8'h12, ({<<{8'h34, s}})}})",
+        "b_t'({>>{32'h1234, s}})",
+        "d_t'({>>{64'h1234, s}})",
+        "triple_t'({>>{more}})",
+        "b_t'({>>{words}})",
+        // Nibbles take the bytes of a string in pairs.
+        "many_nibbles_t'({>>{4'h1, s}})",
+        // A range names as many elements as its constant bounds say.
+        "b_t'({>>{a with [0:3]}})",
+        "b_t'({>>{a with [0:LAST]}})",
+        "b_t'({>>{a with [LAST-:4]}})",
+        "b_t'({>>{more with [i+:LAST + 1]}})",
+        "b_t'({>>{({>>{a with [0:1]}}), a with [2:3]}})",
+        // The other bounds are not read, and no call in one is run.
+        "b_t'({>>{a with [0:i]}})",
+        "b_t'({>>{a with [0:place()]}})",
+        "b_t'({>>{a with [0+:i]}})",
+        "b_t'({>>{8'h0, down with [6:i]}})",
+        "b_t'({>>{a with [2+:i], a with [1-:j]}})",
+        // The 24-bit selection can supply the remaining three bytes.
+        "b_t'({>>{8'h0, pair with [0+:i], triple with [0+:j]}})",
+        "w_t'({>>{8'h0, words, a with [1+:i]}})",
+        "b_t'({>>{32'h1234, list with [i:0]}})",
+        "b_t'({>>{32'h1234, list with [1:0]}})",
+        "b_t'({>>{32'h1234, a with [0+:0]}})",
+        // Only an empty selection can start outside the array.
+        "b_t'({>>{32'h1234, a with [4+:i]}})",
+        "b_t'({>>{32'h1234, a with [-1-:i]}})",
+        "b_t'({>>{32'h1234, more with [-1+:i]}})",
+        "b_t'({>>{32'h1234, list with [-1-:i]}})",
+        // Two shortints fill the target. Reading the range checks its bounds.
+        "b_t'({>>{pair with [i+:2]}})",
+        // One header and an empty string, or no more than that and a byte.
+        "two_t'({>>{packets}})",
+        "two_t'({>>{four with [0+:i]}})",
+        "triple_t'({>>{8'h0, four with [0+:i]}})",
+        "b_t'({>>{four with [0:i]}})",
+        // Either arm of a conditional can give the queue.
+        "b_t'({>>{i ? most : list}})",
+        "b_t'({>>{i ? list : most}})",
+        "b_t'({>>{const'(i ? most : list)}})",
+        "b_t'({>>{i ? pairs : rows}})",
+        "two_t'({>>{i ? most : most}})",
+    ] {
+        let mut diagnostics = Diagnostics::new();
+        // The cast writes its type, which an operator around it reads.
+        let ty = typed_sv_diags(&scope, expression, &mut diagnostics);
+        assert!(ty.is_aggregate(), "{expression}: {ty}");
+        assert!(
+            diagnostics.errors().is_empty(),
+            "{expression}: {diagnostics:?}"
+        );
+        let [report] = diagnostics.unsupported_constructs() else {
+            panic!("{expression}: {diagnostics:?}");
+        };
+        assert!(
+            report.message.starts_with("a bit-stream cast from "),
+            "{report:?}"
+        );
+        assert_eq!(reported_text(expression, report.range), expression);
+    }
+    for expression in [
+        // The destination itself is an error whatever the size of the stream.
+        "a_t'(s)",
+        "r_t'(s)",
+        // A fixed width is known even when the function is never called.
+        "b_t'({>>{half()}})",
+        "b_t'({>>{({<<{half()}})}})",
+        "w_t'({>>{({<<{h}})}})",
+        // The empty stream's placeholder bit cannot supply the flag.
+        "flagged_t'({>>{EMPTY}})",
+        // More bits are known than the destination holds.
+        "b_t'({>>{64'h0, s}})",
+        "b_t'({>>{16'h0, {>>{32'h0, s}}}})",
+        "b_t'({>>{40'h0, more}})",
+        "b_t'({>>{32'h0, a with [0:i]}})",
+        // No number of elements makes up the difference.
+        "b_t'({>>{4'h0, s}})",
+        "nibbles_t'(s)",
+        "triple_t'({>>{words}})",
+        "w_t'({>>{16'h0, words}})",
+        "flagged_t'(s)",
+        // A range gives the elements it names, and one index gives one.
+        "b_t'({>>{a with [0]}})",
+        "b_t'({>>{a with [i]}})",
+        "b_t'({>>{a with [place()]}})",
+        "b_t'({>>{a with [1:LAST]}})",
+        "b_t'({>>{more with [i+:2]}})",
+        "b_t'({>>{8'h0, {>>{a with [0:1]}}}})",
+        "b_t'({>>{a with [0+:0]}})",
+        "b_t'({>>{list with [1:0]}})",
+        "b_t'({>>{list with [0:7]}})",
+        // The fixed array or the known endpoint caps the number of elements.
+        "b_t'({>>{down with [6:i]}})",
+        "b_t'({>>{down with [i:5]}})",
+        "b_t'({>>{a with [1+:place()]}})",
+        "b_t'({>>{a with [2-:i]}})",
+        "b_t'({>>{16'h1234, a with [4+:i]}})",
+        "b_t'({>>{16'h1234, a with [-1-:i]}})",
+        "b_t'({>>{16'h1234, more with [-1+:i]}})",
+        "b_t'({>>{16'h1234, list with [-1-:i]}})",
+        "b_t'({>>{a with [2+:i], a with [0-:j]}})",
+        // The combined maximum is 40 bits, but neither selection can
+        // supply more than one element. 32 is between possible sizes.
+        "b_t'({>>{pair with [0+:i], triple with [0+:j]}})",
+        "w_t'({>>{8'h0, a with [2+:i]}})",
+        "w_t'({>>{8'h0, words, a with [2+:i]}})",
+        // A string comes with the header of its element.
+        "one_t'({>>{packets}})",
+        "one_t'({>>{four with [0+:i]}})",
+        "one_t'({>>{{>>{four with [0+:i]}}}})",
+        "one_t'({>>{four with [0:i]}})",
+        "two_t'({>>{8'h0, packets}})",
+        // Neither arm holds enough, or the cast discards what is past it.
+        "b_t'({>>{i ? most : most}})",
+        "b_t'({>>{type(most)'(i ? most : list)}})",
+    ] {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            typed_sv_diags(&scope, expression, &mut diagnostics),
+            DataType::Error,
+            "{expression}"
+        );
+        assert!(
+            diagnostics.unsupported_constructs().is_empty(),
+            "{expression}: {diagnostics:?}"
+        );
+        let [error] = diagnostics.errors() else {
+            panic!("{expression}: {diagnostics:?}");
+        };
+        assert!(
+            error.message.starts_with("a value cannot be cast to"),
+            "{error:?}"
+        );
+        assert_eq!(reported_text(expression, error.range), expression);
+    }
+    // Reading two elements from the one-element array fails at the range.
+    let expression = "b_t'({>>{pair with [0+:2]}})";
+    let mut diagnostics = Diagnostics::new();
+    assert_eq!(eval_sv_diags(&scope, expression, &mut diagnostics), None);
+    let [error] = diagnostics.errors() else {
+        panic!("{expression}: {diagnostics:?}");
+    };
+    assert!(diagnostics.unsupported_constructs().is_empty());
+    assert!(error.message.contains("this one names `[0:1]`"));
+    assert_eq!(reported_text(expression, error.range), "[0+:2]");
+}
+
+/// The value of a cast is read after its type, and replaces what its type
+/// reported: one report is left, of the size the value has (§6.24.3).
+#[test]
+fn a_bit_stream_cast_typed_before_its_value_is_reported_once() {
+    let scope = scope_of_sv(&format!(
+        "{STREAM_TARGETS} localparam b_t z = '{{1, 2, 3, 4}};"
+    ));
+    let read = |expression: &str| {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(eval_sv_diags(&scope, expression, &mut diagnostics), None);
+        diagnostics
+    };
+    for count in [3, 4] {
+        for (ty, around) in [
+            ("b_t", "@ == z"),
+            ("b_t", "1 ? @ : z"),
+            ("b_t", "(1 ? @ : z) === z"),
+            ("b_t", "!(z != @)"),
+            // A dynamic bound reads its argument in a separate probe (§20.7).
+            ("w_t", "$size(@)"),
+            ("w_t", "$high(@)"),
+            ("w_t", "$right(@)"),
+        ] {
+            let cast = format!("{ty}'(text({count}))");
+            let expression = around.replace('@', &cast);
+            let diagnostics = read(&expression);
+            let (reports, others) = if count == 4 {
+                (diagnostics.unsupported_constructs(), diagnostics.errors())
+            } else {
+                (diagnostics.errors(), diagnostics.unsupported_constructs())
+            };
+            let [report] = reports else {
+                panic!("{expression}: {diagnostics:?}");
+            };
+            assert!(others.is_empty(), "{expression}: {diagnostics:?}");
+            assert_eq!(reported_text(&expression, report.range), cast);
+        }
+    }
+}
+
+/// A difference in size is an error as soon as the sizes show it, and so
+/// is a destination no stream can fill (§6.24.3): an associative array,
+/// whose keys no bit names, and a part that is no bit-stream type.
+#[test]
+fn bit_stream_casts_that_cannot_fit_are_language_errors() {
+    let scope = scope_of_sv(STREAM_TARGETS);
+    for expression in [
+        // An associative array is illegal as a destination, alone or as a
+        // part of one.
+        "a_t'(32'h12345678)",
+        "any_t'(32'h12345678)",
+        "keyed_rows_t'(32'h12345678)",
+        "keyed_member_t'(32'h12345678)",
+        // No whole element: 16 bits for an `int`, 24 for two-byte rows.
+        "w_t'(16'h1234)",
+        "w_t'(48'h123456789abc)",
+        "rows_t'(24'h123456)",
+        "nested_t'(16'h1234)",
+        // A real and an unpacked union are no bit-stream types.
+        "r_t'(64'h12345678)",
+        "real_member_t'(72'h12345678)",
+        "unions_t'(16'h1234)",
+        // Even the fixed members do not fit.
+        "m_t'(8'h12)",
+        // The example of the standard: 32 bits for 25 or 33.
+        "flagged_t'(32'h12345678)",
+        // A real gives no stream.
+        "d_t'(1.25)",
+    ] {
+        assert_illegal_bit_stream_cast(&scope, expression);
+    }
+}
+
 /// A string cast to an integer type is the unsigned constant of its bytes:
 /// the type keeps its low bytes when it is narrower, with the low bits of
 /// the byte its width cuts, zeros extend it at the left when the type is
@@ -4428,6 +4839,725 @@ fn explicitly_typed_assignment_pattern_errors_locate_the_type_or_value() {
         let (actual, location) = one_diagnostic(body);
         assert!(actual.contains(message), "{body}: {actual}");
         assert_eq!(location, at, "{body}: {actual}");
+    }
+}
+
+/// An assignment pattern on the left of an assignment deconstructs the
+/// value on the right, each member taking the element at its position
+/// (IEEE 1800-2017 §10.9, Annex A.6.7.1 `assignment_pattern_variable_lvalue`):
+/// a pattern after a type takes the elements of that type, and one without
+/// a type those of the right-hand side.
+#[test]
+fn pattern_targets_deconstruct_their_value_in_a_constant_function() {
+    for (write, expected) in [
+        ("a_t'{a, b} = c;", 34),
+        ("'{a, b} = c;", 34),
+        ("a_t'{b, a} = c;", 43),
+        ("'{b, a} = c;", 43),
+        // A value without a type of its own is read in the type written.
+        ("a_t'{a, b} = '{3, 4};", 34),
+        ("a_t'{b, a} = '{default: 4};", 44),
+        ("type(c)'{b, a} = c;", 43),
+        // The right-hand side is read before any member is written.
+        ("a = 3; b = 4; a_t'{b, a} = '{a, b};", 43),
+        ("a = 4; b = 3; a_t'{b, a} = a_t'{a, b};", 34),
+        // An element and a part select are targets as a name is.
+        ("'{r[1], r[0]} = c; a = r[0]; b = r[1];", 43),
+        ("'{a, b} = q;", 34),
+        ("'{a, b} = c; '{a, b} = a_t'{b, a};", 43),
+        // The clauses of a `for` header write through one, the first
+        // after a type that could open a declaration there too (A.6.8).
+        (
+            "for (type(c)'{a, b} = c; a < 5; a_t'{a, b} = '{a + 1, b + 2}) ;",
+            58,
+        ),
+        (
+            "for ('{a, b} = c; b < 6; '{b, a} = a_t'{a + 1, b + 1}) ;",
+            56,
+        ),
+    ] {
+        let scope = scope_of_sv(&format!(
+            "typedef int a_t[2];
+             function automatic int f();
+               int a, b;
+               int c[2] = '{{3, 4}};
+               int r[2];
+               int q[$] = '{{3, 4}};
+               {write}
+               return 10*a+b;
+             endfunction
+             localparam int P = f();"
+        ));
+        assert_eq!(eval_sv(&scope, "P").to_i128(), Some(expected), "{write}");
+    }
+}
+
+/// The elements a pattern target takes are those a positional pattern
+/// gives a value to (§10.9): the members of a struct, the elements of the
+/// first packed dimension from the left (§7.4.1), and the rows of an array
+/// for a pattern written as a member.
+#[test]
+fn pattern_targets_take_the_members_of_structs_and_of_packed_values() {
+    let scope = scope_of_sv(
+        "typedef struct { int x; byte y; } s_t;
+         typedef struct packed { logic [3:0] hi, lo; } pair_t;
+         typedef logic [1:0][3:0] rows_t;
+         typedef int a_t[2];
+         function automatic int members();
+           s_t s = '{7, 2};
+           int a; byte b;
+           '{a, b} = s;
+           return 10*a+b;
+         endfunction
+         function automatic int packed_members();
+           pair_t v = 8'ha3;
+           logic [3:0] x, y;
+           pair_t'{x, y} = v;
+           return 16*y+x;
+         endfunction
+         function automatic int packed_rows();
+           rows_t v = 8'ha3;
+           logic [3:0] x, y;
+           '{y, x} = v;
+           return 16*x+y;
+         endfunction
+         function automatic int nested();
+           int m[2][2] = '{'{1, 2}, '{3, 4}};
+           int a, b, c, d;
+           '{'{a, b}, a_t'{c, d}} = m;
+           return 1000*a + 100*b + 10*c + d;
+         endfunction
+         function automatic int written_members();
+           s_t s;
+           int c[2] = '{5, 6};
+           byte e[2] = '{1, 2};
+           '{s.x, s.x} = c;
+           '{s.y, s.y} = e;
+           return 10*s.x + s.y;
+         endfunction
+         localparam int M = members();
+         localparam int H = packed_members();
+         localparam int R = packed_rows();
+         localparam int N = nested();
+         localparam int W = written_members();",
+    );
+    for (name, expected) in [("M", 72), ("H", 0x3a), ("R", 0x3a), ("N", 1234), ("W", 62)] {
+        assert_eq!(eval_sv(&scope, name).to_i128(), Some(expected), "{name}");
+    }
+}
+
+/// A packed pattern supplies the type of every contextual pattern on the
+/// right (§10.8) and the width of an unbased unsized literal (§5.7.1).
+#[test]
+fn packed_pattern_targets_give_their_values_a_context() {
+    for (value, expected) in [
+        ("1 ? '{4'ha, 4'h3} : '{4'h3, 4'ha}", 0xa3),
+        ("0 ? 8'hff : ('{4'h3, 4'ha})", 0x3a),
+        ("('{4'h1, 4'h2} : '{4'h3, 4'h4} : '{4'h5, 4'h6})", 0x34),
+        ("'1", 0xff),
+        ("('0)", 0),
+        ("1 ? '1 : '0", 0xff),
+        ("(8'h00 : '1 : 8'h00)", 0xff),
+    ] {
+        let scope = scope_of_sv(&format!(
+            "typedef logic [1:0][3:0] pair_t;
+             function automatic int f();
+               logic [3:0] x, y;
+               pair_t'{{x, y}} = {value};
+               return 16*x+y;
+             endfunction
+             localparam int P = f();"
+        ));
+        assert_eq!(eval_sv(&scope, "P").to_i128(), Some(expected), "{value}");
+    }
+}
+
+/// §10.9 requires of a pattern target the positional notation, and of each
+/// member a bit-stream type that is assignment compatible with the element
+/// it takes and has as many bits. Each rule broken is an error at the
+/// member, the pattern or the value that breaks it.
+#[test]
+fn pattern_target_errors_locate_the_member_the_pattern_or_the_value() {
+    for (write, at, message) in [
+        ("'{} = c;", "'{}", "names none"),
+        ("a_t'{} = c;", "'{}", "names none"),
+        ("'{0: a, 1: b} = c;", "0: a", "positional notation"),
+        ("a_t'{default: a} = c;", "default: a", "positional notation"),
+        ("'{2{a}} = c;", "2{a}", "a replication names none"),
+        ("'{a} = c;", "'{a}", "names 1 target, and a value of type"),
+        ("a_t'{a, b, a} = c;", "'{a, b, a}", "names 3 targets"),
+        ("'{a, 3} = c;", "3", "`3` is not a variable"),
+        ("a_t'{a, a + 1} = c;", "a + 1", "`a + 1` is not a variable"),
+        ("'{a, f()} = c;", "f()", "is not a variable"),
+        ("'{a, k} = c;", "k", "cannot assign to const variable `k`"),
+        ("'{a, K} = c;", "K", "shall only assign its own variables"),
+        ("'{a, g} = c;", "g", "shall only assign its own variables"),
+        ("'{a, x} = c;", "x", "bit-stream type"),
+        ("a_t'{x, b} = c;", "x", "bit-stream type"),
+        ("'{a, e} = c;", "e", "the element it takes has type `int`"),
+        (
+            "'{a, b} = t;",
+            "b",
+            "the element it takes has type `string`",
+        ),
+        ("'{a, y} = c;", "y", "`y` has 8 bits"),
+        ("a_t'{y, b} = c;", "y", "of type `int`, has 32"),
+        ("'{w, b} = c;", "w", "`w` has 64 bits"),
+        ("a_t'{a, b} = 5;", "5", "the target has type"),
+        ("a_t'{a, b} = d;", "d", "the target has type"),
+        ("a_t'{a, b} = '{3, 4, 5};", "'{3, 4, 5}", "2 elements"),
+        ("pair_t'{n, n} = 16'h1234;", "16'h1234", "has 16 bits"),
+        ("pair_t'{n, n} = 1'b1;", "1'b1", "has 1 bit,"),
+        (
+            "pair_t'{n, n} = 1 ? '1 : 1'b0;",
+            "1 ? '1 : 1'b0",
+            "has 1 bit,",
+        ),
+        (
+            "pair_t'{n, n} = 1 ? '{4'h1, 4'h2} : 16'h1234;",
+            "1 ? '{4'h1, 4'h2} : 16'h1234",
+            "has 16 bits",
+        ),
+        ("'{a, b} = '{3, 4};", "'{3, 4}", "from the other side"),
+        ("'{a, b} = 5;", "'{a, b}", "has 32 elements"),
+        (
+            "'{a, b} = x;",
+            "'{a, b}",
+            "constructs an array or a structure",
+        ),
+        (
+            "missing_t'{a, b} = c;",
+            "missing_t",
+            "`missing_t` is not a name",
+        ),
+        ("'{r, '{b}} = m;", "'{b}", "names 1 target"),
+        ("'{a_t'{a, b}, '{y, b}} = m;", "y", "`y` has 8 bits"),
+        ("'{a, b} += c;", "'{a, b}", "takes `=` or `<=` alone"),
+        ("a_t'{a, b}++;", "a_t'{a, b}", "takes `=` or `<=` alone"),
+    ] {
+        // Each write is checked where it stands and in a branch not taken.
+        for guard in ["", "if (0) "] {
+            let body = format!(
+                "typedef int a_t[2];
+                 typedef struct packed {{ logic [3:0] hi, lo; }} pair_t;
+                 typedef struct {{ int x; string y; }} t_t;
+                 typedef enum {{ E0, E1 }} e_t;
+                 localparam int K = 1;
+                 int g;
+                 function automatic int f();
+                   int a, b;
+                   int c[2] = '{{3, 4}};
+                   const int k = 1;
+                   real x;
+                   e_t e;
+                   byte y;
+                   longint w;
+                   byte d[2];
+                   logic [3:0] n;
+                   t_t t;
+                   int m[2][2];
+                   int r[2];
+                   {guard}{write}
+                   return 10*a+b;
+                 endfunction
+                 localparam int P = f();"
+            );
+            let (actual, location) = one_diagnostic(&body);
+            assert!(actual.contains(message), "{guard}{write}: {actual}");
+            assert_eq!(location, at, "{guard}{write}: {actual}");
+        }
+    }
+}
+
+/// A dynamic array or a queue has its size only where the write runs
+/// (§7.5, §7.10): a pattern of another count is an error at the pattern
+/// then, and no error in a branch that does not run.
+#[test]
+fn a_pattern_target_counts_the_elements_of_a_queue_where_it_runs() {
+    let function = |guard: &str| {
+        format!(
+            "function automatic int f();
+               int a, b;
+               int q[$] = '{{3, 4, 5}};
+               {guard}'{{a, b}} = q;
+               return 10*a+b;
+             endfunction
+             localparam int P = f();"
+        )
+    };
+    let (message, location) = one_diagnostic(&function(""));
+    assert!(
+        message.contains("names 2 targets") && message.contains("another number of elements"),
+        "{message}"
+    );
+    assert_eq!(location, "'{a, b}");
+    let scope = scope_of_sv(&function("if (0) "));
+    assert_eq!(eval_sv(&scope, "P").to_i128(), Some(0));
+
+    let (message, location) = one_diagnostic(
+        "function automatic int f();
+           int a, b, c;
+           int q[2][$] = '{'{1, 2, 3}, '{4}};
+           '{'{a, b}, '{c}} = q;
+           return a;
+         endfunction
+         localparam int P = f();",
+    );
+    assert!(message.contains("names 2 targets"), "{message}");
+    assert_eq!(location, "'{a, b}");
+}
+
+/// A failed index calculation must stop the write (§7.10.1, §10.9).
+/// An out-of-range index only skips that member, and a call in the index
+/// runs once.
+#[test]
+fn a_pattern_target_checks_a_queue_index_computed_from_the_last_element() {
+    for prefix in ["", "type(c)"] {
+        let function = |offset: &str, remaining: usize| {
+            format!(
+                "function automatic int idx();
+                   int x, y;
+                   int v[$] = '{{0}};
+                   '{{x, y}} = v;
+                   return x;
+                 endfunction
+                 function automatic int f();
+                   int q[$] = '{{1, 2}};
+                   int offsets[$] = '{{1, 0}};
+                   int z = 0;
+                   int c[2] = '{{7, 8}};
+                   {prefix}'{{q[$-{offset}], z}} = c;
+                   if (offsets.size() != {remaining}) return -1;
+                   return 100*q[0] + 10*q[1] + z;
+                 endfunction
+                 localparam int P = f();"
+            )
+        };
+        let (message, location) = one_diagnostic(&function("idx()", 2));
+        assert!(message.contains("names 2 targets"), "{prefix}: {message}");
+        assert_eq!(location, "'{x, y}", "{prefix}: {message}");
+
+        for (offset, remaining, expected) in [
+            ("0", 2, 178),
+            ("2", 2, 128),
+            ("offsets.pop_front()", 1, 728),
+        ] {
+            let scope = scope_of_sv(&function(offset, remaining));
+            assert_eq!(
+                eval_sv(&scope, "P").to_i128(),
+                Some(expected),
+                "{prefix} offset {offset}"
+            );
+        }
+    }
+}
+
+/// Queue bounds do not distinguish the types of conditional arms (§6.22.1).
+/// Only a written type can impose a bound on the selected value (§10.9).
+#[test]
+fn a_pattern_target_keeps_the_queue_the_conditional_selects() {
+    let function = |target: &str, value: &str| {
+        format!(
+            "function automatic int f();
+               int a[$:1] = '{{1}};
+               int b[$] = '{{7, 8, 9}};
+               int x, y, z;
+               {target} = {value};
+               return 100*x + 10*y + z;
+             endfunction
+             localparam int P = f();"
+        )
+    };
+    for value in ["0 ? a : b", "1 ? b : a"] {
+        for target in ["'{x, y, z}", "type(b)'{x, y, z}"] {
+            let scope = scope_of_sv(&function(target, value));
+            assert_eq!(
+                eval_sv(&scope, "P").to_i128(),
+                Some(789),
+                "{target} = {value}"
+            );
+        }
+        let (message, location) = one_diagnostic(&function("'{x, y}", value));
+        assert!(message.contains("names 2 targets"), "{value}: {message}");
+        assert_eq!(location, "'{x, y}");
+        for target in ["type(a)'{x, y}", "type(a)'{x, y, z}"] {
+            let (message, location) = one_diagnostic(&function(target, value));
+            assert!(
+                message.contains("has 96 bits"),
+                "{target} = {value}: {message}"
+            );
+            assert_eq!(location, value);
+        }
+    }
+    // A contextual value is still constructed in the written queue type.
+    for value in ["1 ? a : b", "0 ? b : a", "1 ? '{1} : b"] {
+        let scope = scope_of_sv(&function("type(a)'{x}", value));
+        assert_eq!(eval_sv(&scope, "P").to_i128(), Some(100), "{value}");
+    }
+}
+
+#[test]
+fn a_pattern_target_preserves_selected_queues_inside_arrays() {
+    let function = |target: &str, value: &str| {
+        format!(
+            "function automatic int f();
+               int a[1][$:1] = '{{'{{1}}}};
+               int b[1][$] = '{{'{{7, 8, 9}}}};
+               int r[$], x, y, z;
+               {target} = {value};
+               return r.size() + 100*x + 10*y + z;
+             endfunction
+             localparam int P = f();"
+        )
+    };
+    for value in ["0 ? a : b", "1 ? b : a"] {
+        for (target, expected) in [("'{r}", 3), ("'{'{x, y, z}}", 789)] {
+            let scope = scope_of_sv(&function(target, value));
+            assert_eq!(
+                eval_sv(&scope, "P").to_i128(),
+                Some(expected),
+                "{target} = {value}"
+            );
+        }
+        let (message, location) = one_diagnostic(&function("type(a)'{r}", value));
+        assert!(message.contains("has 96 bits"), "{value}: {message}");
+        assert_eq!(location, value);
+    }
+}
+
+/// A stream's width can depend on the value of a range (§11.4.14.4).
+/// The assignment must check that width before narrowing the stream (§10.9).
+#[test]
+fn a_pattern_target_checks_the_evaluated_stream_width() {
+    let function = |high: u8, value: &str, remaining: u8| {
+        format!(
+            "typedef logic [1:0][{high}:0] pair_t;
+             function automatic int f();
+               byte b[2] = '{{8'h12, 8'h34}};
+               int indices[$] = '{{0, 1}};
+               logic [{high}:0] x, y;
+               pair_t'{{x, y}} = {value};
+               if (indices.size() != {remaining}) return -1;
+               return {{x, y}};
+             endfunction
+             localparam int P = f();"
+        )
+    };
+    for value in ["{>>{b with [0:1]}}", "({>>{b with [0 +: 2]}})", "{>>{b}}"] {
+        let (message, location) = one_diagnostic(&function(3, value, 2));
+        assert!(message.contains("has 16 bits"), "{value}: {message}");
+        assert_eq!(location, value);
+        let scope = scope_of_sv(&function(7, value, 2));
+        assert_eq!(eval_sv(&scope, "P").to_i128(), Some(0x1234), "{value}");
+    }
+    // Evaluating the range a second time would consume the other index.
+    for (value, remaining, expected) in [
+        ("{>>{b with [1]}}", 2, 0x34),
+        ("{>>{b with [indices.pop_front()]}}", 1, 0x12),
+    ] {
+        let scope = scope_of_sv(&function(3, value, remaining));
+        assert_eq!(eval_sv(&scope, "P").to_i128(), Some(expected), "{value}");
+    }
+}
+
+/// A fixed array takes as many elements as it has (§7.6), which a queue or
+/// a dynamic array has only where the write runs: a member that cannot hold
+/// them is an error at the member then, as in an ordinary assignment, and
+/// no error in a branch that does not run.
+#[test]
+fn a_pattern_target_member_takes_as_many_elements_as_it_has() {
+    let function = |element: &str, value: &str, write: &str| {
+        format!(
+            "typedef int row_t[2];
+             function automatic int f();
+               int b[2], x, y;
+               int d[];
+               int c[1]{element} = '{{{value}}};
+               {write}
+               return 100*b[0] + 10*b[1] + d.size;
+             endfunction
+             localparam int P = f();"
+        )
+    };
+    for element in ["[$]", "[]"] {
+        for (value, held) in [
+            ("'{1}", "holds 1 element"),
+            ("'{1, 2, 3}", "holds 3 elements"),
+        ] {
+            for (write, at) in [
+                ("'{b} = c;", "b"),
+                ("'{'{b[0], b[1]}} = c;", "'{b[0], b[1]}"),
+                ("'{row_t'{b[0], b[1]}} = c;", "'{b[0], b[1]}"),
+            ] {
+                let (message, location) = one_diagnostic(&function(element, value, write));
+                assert_eq!(location, at, "{write} {value}: {message}");
+                if write != "'{'{b[0], b[1]}} = c;" {
+                    assert!(message.contains(held), "{write} {value}: {message}");
+                }
+                let scope = scope_of_sv(&function(element, value, &format!("if (0) {write}")));
+                assert_eq!(eval_sv(&scope, "P").to_i128(), Some(0), "{write} {value}");
+            }
+            // A member of no fixed size takes any number of them.
+            let scope = scope_of_sv(&function(element, value, "'{d} = c;"));
+            let count = value.matches(',').count() as i128 + 1;
+            assert_eq!(eval_sv(&scope, "P").to_i128(), Some(count), "{value}");
+        }
+        for write in ["'{b} = c;", "'{row_t'{b[0], b[1]}} = c;"] {
+            let scope = scope_of_sv(&function(element, "'{1, 2}", write));
+            assert_eq!(eval_sv(&scope, "P").to_i128(), Some(120), "{write}");
+        }
+    }
+}
+
+/// A member has as many bits as the element it takes (§10.9) where the size
+/// is in the value too: a conversion that drops the elements past the bound
+/// of a queue (§7.10.3) or changes the bits of a string (§6.16) is an error
+/// at the member. An ordinary assignment converts the same values.
+#[test]
+fn a_pattern_target_member_keeps_every_bit_of_its_element() {
+    let function = |write: &str| {
+        format!(
+            "function automatic int f();
+               int q[$:1], n[2][$:1], x, y;
+               string s;
+               int three[1][$] = '{{'{{11, 22, 33}}}};
+               int two[1][$] = '{{'{{11, 22}}}};
+               int fixed[1][3] = '{{'{{11, 22, 33}}}};
+               int nested[1][2][$] = '{{'{{'{{1, 2}}, '{{3, 4, 5}}}}}};
+               int popped[$][$] = '{{'{{1, 2, 3}}}};
+               bit one[1] = '{{1'b1}};
+               byte zero[1] = '{{0}};
+               byte letter[1] = '{{8'h41}};
+               string word[1] = '{{\"abc\"}};
+               {write}
+               return 100*q.size + (q.size > 1 ? q[1] : 0) + 10*x + y + $bits(s);
+             endfunction
+             localparam int P = f();"
+        )
+    };
+    // `always`: the types alone show that no value has the size.
+    for (target, value, always, message) in [
+        ("q", "three", false, "the element has 96 bits"),
+        ("n", "nested", false, "the element has 160 bits"),
+        ("type(q)'{x, y}", "three", false, "the element has 96 bits"),
+        ("s", "zero", false, "the element has 8 bits"),
+        ("s", "one", true, "no value of it has 1 bit"),
+        ("q", "fixed", true, "no value of it has 96 bits"),
+        (
+            "type(q)'{x, y}",
+            "fixed",
+            true,
+            "no value of it has 96 bits",
+        ),
+    ] {
+        for prefix in ["'".to_owned(), format!("type({value})'")] {
+            let write = format!("{prefix}{{{target}}} = {value};");
+            let (actual, location) = one_diagnostic(&function(&write));
+            assert!(actual.contains(message), "{write}: {actual}");
+            assert!(target.ends_with(&location), "{write}: {location}");
+            let skipped = function(&format!("if (0) {write}"));
+            if always {
+                assert!(one_diagnostic(&skipped).0.contains(message), "{write}");
+            } else {
+                assert_eq!(eval_sv(&scope_of_sv(&skipped), "P").to_i128(), Some(0));
+            }
+        }
+    }
+    for (target, value, expected) in [
+        ("q", "two", 222),
+        ("type(q)'{x, y}", "two", 132),
+        ("s", "letter", 8),
+        ("s", "word", 24),
+    ] {
+        for prefix in ["'".to_owned(), format!("type({value})'")] {
+            let write = format!("{prefix}{{{target}}} = {value};");
+            let scope = scope_of_sv(&function(&write));
+            assert_eq!(eval_sv(&scope, "P").to_i128(), Some(expected), "{write}");
+        }
+    }
+    // The type before a pattern takes the whole value, which has as many
+    // bits as it. A value with no type of its own is read in that type.
+    for (value, at) in [
+        ("three[0]", "three[0]"),
+        ("popped.pop_front()", "popped.pop_front()"),
+        ("fixed[0]", "fixed[0]"),
+    ] {
+        let write = format!("type(q)'{{x, y}} = {value};");
+        let (actual, location) = one_diagnostic(&function(&write));
+        assert!(actual.contains("has 96 bits"), "{write}: {actual}");
+        assert_eq!(location, at, "{write}: {actual}");
+    }
+    for (write, expected) in [
+        ("type(q)'{x, y} = two[0];", 132),
+        ("type(q)'{x, y} = '{11, 22};", 132),
+        ("type(q)'{x, y} = {11, 22, 33};", 132),
+        ("q = three[0];", 222),
+        ("s = one[0];", 8),
+    ] {
+        let scope = scope_of_sv(&function(write));
+        assert_eq!(eval_sv(&scope, "P").to_i128(), Some(expected), "{write}");
+    }
+}
+
+/// What a method gives is no variable, with or without parentheses (§10.9,
+/// Annex A.8.2, A.8.5), and a member of a struct of the same name is one.
+#[test]
+fn a_pattern_target_member_is_no_method_result() {
+    for member in [
+        "q.size",
+        "q.pop_front",
+        "q.sum",
+        "s.len",
+        "e.next",
+        "h.size.size",
+    ] {
+        for target in ["'", "type(c)'"] {
+            for guard in ["", "if (0) "] {
+                let (message, location) = one_diagnostic(&format!(
+                    "typedef enum int {{ E0, E1 }} e_t;
+                     typedef struct {{ int size[$]; }} h_t;
+                     function automatic int f();
+                       int q[$], a;
+                       int c[2] = '{{3, 4}};
+                       string s;
+                       e_t e;
+                       h_t h;
+                       {guard}{target}{{a, {member}}} = c;
+                       return a;
+                     endfunction
+                     localparam int P = f();"
+                ));
+                let write = format!("{guard}{target}{{a, {member}}}");
+                assert!(
+                    message.contains("is what a method gives"),
+                    "{write}: {message}"
+                );
+                assert_eq!(location, member, "{write}: {message}");
+            }
+        }
+    }
+    let scope = scope_of_sv(
+        "typedef struct { int size; int len[2]; } s_t;
+         function automatic int f();
+           s_t s, r[2];
+           int c[4] = '{1, 2, 3, 4};
+           '{s.size, s.len[1], r[1].size, r[0].len[0]} = c;
+           return 1000*s.size + 100*s.len[1] + 10*r[1].size + r[0].len[0];
+         endfunction
+         localparam int P = f();",
+    );
+    assert_eq!(eval_sv(&scope, "P").to_i128(), Some(1234));
+}
+
+/// A real is no bit stream (§6.24.3), so it has no number of bits that a
+/// target could have as many of (§10.9). An ordinary assignment rounds it.
+#[test]
+fn a_pattern_target_takes_no_real() {
+    for (write, at, message) in [
+        (
+            "'{b} = c;",
+            "b",
+            "has type `real`, which is no bit-stream type",
+        ),
+        (
+            "type(c)'{b} = c;",
+            "b",
+            "has type `real`, which is no bit-stream type",
+        ),
+        (
+            "'{w} = c;",
+            "w",
+            "has type `real`, which is no bit-stream type",
+        ),
+        (
+            "'{w} = h;",
+            "w",
+            "has type `shortreal`, which is no bit-stream type",
+        ),
+        (
+            "'{b, w} = s;",
+            "b",
+            "has type `real`, which is no bit-stream type",
+        ),
+        (
+            "'{'{b}} = m;",
+            "b",
+            "has type `real`, which is no bit-stream type",
+        ),
+        (
+            "'{pair_t'{n, n}} = c;",
+            "pair_t'{n, n}",
+            "has type `real`, which is no bit-stream type",
+        ),
+        (
+            "pair_t'{n, n} = c[0];",
+            "c[0]",
+            "has type `real`, which is no bit-stream type",
+        ),
+        (
+            "pair_t'{n, n} = 3.0;",
+            "3.0",
+            "has type `real`, which is no bit-stream type",
+        ),
+    ] {
+        for guard in ["", "if (0) "] {
+            let (actual, location) = one_diagnostic(&format!(
+                "typedef logic [1:0][3:0] pair_t;
+                 typedef struct {{ real x; longint y; }} s_t;
+                 function automatic int f();
+                   byte b;
+                   longint w;
+                   logic [3:0] n;
+                   real c[1] = '{{513.0}};
+                   shortreal h[1] = '{{2.0}};
+                   real m[1][1] = '{{'{{1.0}}}};
+                   s_t s;
+                   {guard}{write}
+                   return b;
+                 endfunction
+                 localparam int P = f();"
+            ));
+            assert!(actual.contains(message), "{guard}{write}: {actual}");
+            assert_eq!(location, at, "{guard}{write}: {actual}");
+        }
+    }
+}
+
+#[test]
+fn nested_pattern_targets_check_names_in_source_order() {
+    let (message, location) = one_diagnostic(
+        "typedef int row_t[2];
+         function automatic int f();
+           int a, m[2][2];
+           '{row_t'{a, first_missing}, second_missing} = m;
+           return a;
+         endfunction
+         localparam int P = f();",
+    );
+    assert_eq!(location, "first_missing", "{message}");
+}
+
+/// A constant function has no nonblocking assignment (IEEE 1800-2017
+/// §13.4.3), whatever its target is.
+#[test]
+fn a_nonblocking_assignment_to_a_pattern_stays_refused_in_a_constant_function() {
+    for write in ["'{a, b} <= c;", "a_t'{a, b} <= c;", "if (0) '{a, b} <= c;"] {
+        let body = format!(
+            "typedef int a_t[2];
+             function automatic int f();
+               int a, b;
+               int c[2] = '{{3, 4}};
+               {write}
+               return 10*a+b;
+             endfunction
+             localparam int P = f();"
+        );
+        let (message, location) = one_diagnostic(&body);
+        assert!(
+            message.contains("a nonblocking assignment in a constant function"),
+            "{write}: {message}"
+        );
+        assert!(location.ends_with("<= c;"), "{write}: {location}");
     }
 }
 
@@ -15596,6 +16726,28 @@ fn a_with_range_names_as_many_elements_as_it_counts() {
             eval_sv(&scope, same).to_string(),
             "{expression}"
         );
+    }
+}
+
+/// A zero count names no index, even when the base lies outside the array.
+/// An unselected arm never reads its range (§11.4.14.4).
+#[test]
+fn a_with_range_checks_bounds_only_when_elements_are_read() {
+    let scope = scope_of_sv(&format!(
+        "{RANGED} parameter int N = 6; \
+         function automatic int up(int n); return int'({{>>{{16'h5, A with [4+:n]}}}}); endfunction \
+         function automatic int down(int n); return int'({{>>{{16'h5, A with [-1-:n]}}}}); endfunction"
+    ));
+    for (expression, expected) in [
+        ("up(0)", "5"),
+        ("down(0)", "5"),
+        ("N < 4 ? int'({>>{A with [0:N]}}) : 9", "9"),
+        ("N <= 4 ? int'({>>{A with [0+:N]}}) : 9", "9"),
+    ] {
+        let mut diagnostics = Diagnostics::new();
+        let value = eval_sv_diags(&scope, expression, &mut diagnostics);
+        assert!(diagnostics.is_empty(), "{expression}: {diagnostics:?}");
+        assert_eq!(value, Some(eval_sv(&scope, expected)), "{expression}");
     }
 }
 

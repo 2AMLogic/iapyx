@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use iapyx::design::{Code, Diagnostic, Section, Severity, SourceUnit, Sources};
 use iapyx::elab::{elaborate, SourceFile};
-use iapyx_preproc::{preprocess, Options};
+use iapyx_preproc::{preprocess, preprocess_for_elaboration, FsLoader, Options};
 use iapyx_syntax::Language;
 
 const USAGE: &str = "\
@@ -167,7 +167,11 @@ fn run(arguments: Arguments) -> u8 {
         defines: arguments.defines,
         ..Options::default()
     };
-    let preprocessed = preprocess(&arguments.files, &options);
+    let preprocessed = if arguments.stop_after == Stage::Parsing {
+        preprocess(&arguments.files, &options)
+    } else {
+        preprocess_for_elaboration(&FsLoader, &arguments.files, &options)
+    };
     for diagnostic in &preprocessed.diagnostics {
         eprintln!("{diagnostic}");
     }

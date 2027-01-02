@@ -57,6 +57,7 @@ impl Ctx {
             array_actual: false,
             fold_selects: false,
             implicit_nets: ImplicitNets::None,
+            destination: false,
             initializer: None,
             names: HierarchicalNames::Read,
             body: crate::body_rules::Body::Process,
@@ -119,6 +120,66 @@ struct Segment {
     name: String,
     indices: Vec<i64>,
     loc: Loc,
+}
+
+/// Where to look for the first name of a value path (IEEE 1800 §23.8).
+/// A local child decides the path. For an upward match, try the whole
+/// path before accepting it, including the final object or subroutine.
+#[derive(Clone, Copy)]
+pub(super) enum PathStart<S> {
+    Local(S),
+    /// The nested module's own name at the boundary of its body.
+    Nested {
+        instance: S,
+        owner: S,
+    },
+    Module(S),
+    Enclosing(S),
+    Root,
+}
+
+impl<S> PathStart<S> {
+    pub(super) fn is_local(&self) -> bool {
+        matches!(self, Self::Local(_) | Self::Nested { .. })
+    }
+}
+
+/// Planning and lowering have different scope tables, but search them in
+/// the same order. First search lexical scopes, including the declaring
+/// instances of nested bodies (§23.4). At a module boundary its own
+/// name refers to this instance before the search can reach its local
+/// definition in the declaring scope. Otherwise, if no declaration
+/// matches, restart at the original module and follow instantiation
+/// sites upward (§23.8).
+pub(super) fn path_starts<S: Copy>(
+    scope: S,
+    from_root: bool,
+    lexical_parent: impl Fn(S) -> Option<S>,
+    block_parent: impl Fn(S) -> Option<S>,
+    instance_parent: impl Fn(S) -> Option<S>,
+) -> impl Iterator<Item = PathStart<S>> {
+    use PathStart::*;
+    let first = if from_root { Root } else { Local(scope) };
+    std::iter::successors(Some(first), move |&start| match start {
+        Local(id) => Some(match lexical_parent(id) {
+            Some(owner) if block_parent(id).is_none() => Nested {
+                instance: id,
+                owner,
+            },
+            Some(parent) => Local(parent),
+            None => {
+                let mut module = scope;
+                while let Some(parent) = block_parent(module) {
+                    module = parent;
+                }
+                Module(module)
+            }
+        }),
+        Nested { owner, .. } => Some(Local(owner)),
+        Module(id) => Some(instance_parent(id).map_or(Root, Enclosing)),
+        Enclosing(id) => Some(block_parent(id).map_or(Module(id), Enclosing)),
+        Root => None,
+    })
 }
 
 /// What a hierarchical name is lowered as.
@@ -1859,8 +1920,8 @@ impl Elaborator<'_> {
     }
 
     /// Resolves a hierarchical name from the scope it is written in (IEEE
-    /// 1800 §23.8). A first name of a scope around it, up to the instance's
-    /// own, decides the path. Otherwise the first name is the module the
+    /// 1800 §23.8). A first name declared in a lexical scope around it
+    /// decides the path. Otherwise the first name is the module the
     /// name is written in, or a scope or the module of an enclosing
     /// instance, nearest first, where a path that does not lead to the end
     /// does not end the search; and last a top-level module. Where no scope
@@ -1874,61 +1935,53 @@ impl Elaborator<'_> {
         let mut fault = None;
         // An object of an enclosing instance the first name is that of.
         let mut object = None;
-        // A path from a candidate for the first name: whether it ends the
-        // search, or its fault is kept and the search goes on.
-        let mut attempt = |candidate: Result<Node, Miss>| match candidate
-            .and_then(|node| self.descend(tree, node, rest))
-        {
-            Err(Miss::Fault(found)) => {
-                fault.get_or_insert(found);
-                None
-            }
-            decided => Some(decided),
-        };
-        if !reference.root {
-            let mut instance = design.scope(reference.ctx.scope).instance;
-            for scope in self.scopes_around(reference.ctx.scope) {
-                if let Some(child) = self.child(tree, scope, first) {
-                    return child.and_then(|node| self.descend(tree, node, rest));
-                }
-                if self.declares_unread(tree, scope, &first.name) {
-                    return Err(Miss::Unread);
-                }
-            }
-            loop {
-                if self.is_module_name(instance, first) {
-                    if let Some(decided) = attempt(Ok(Node::Instance(instance))) {
-                        return decided;
+        let starts = path_starts(
+            reference.ctx.scope,
+            reference.root,
+            |id| self.lexical_parent(id),
+            |id| design.scope(id).parent,
+            |id| design.instance(design.scope(id).instance).parent_scope,
+        );
+        for start in starts {
+            let candidate = match start {
+                PathStart::Local(scope) | PathStart::Enclosing(scope) => {
+                    if matches!(start, PathStart::Enclosing(_)) {
+                        object = object.or_else(|| design.lookup(scope, &first.name));
                     }
-                }
-                let found = design.instance(instance);
-                let (Some(parent), Some(around)) = (found.parent, found.parent_scope) else {
-                    break;
-                };
-                for scope in self.scopes_around(around) {
-                    object = object.or_else(|| design.lookup(scope, &first.name));
-                    match self.child(tree, scope, first) {
-                        Some(child) => {
-                            if let Some(decided) = attempt(child) {
-                                return decided;
-                            }
-                        }
-                        None if self.declares_unread(tree, scope, &first.name) => {
+                    let Some(child) = self.child(tree, scope, first) else {
+                        if self.declares_unread(tree, scope, &first.name) {
                             return Err(Miss::Unread);
                         }
-                        None => {}
-                    }
+                        continue;
+                    };
+                    child
                 }
-                instance = parent;
-            }
-        }
-        if let Some(&root) = tree
-            .roots
-            .get(identifier_key(&first.name))
-            .filter(|_| first.indices.is_empty())
-        {
-            if let Some(decided) = attempt(Ok(Node::Instance(root))) {
-                return decided;
+                PathStart::Nested {
+                    instance: scope, ..
+                }
+                | PathStart::Module(scope) => {
+                    let instance = design.scope(scope).instance;
+                    if !self.is_module_name(instance, first) {
+                        continue;
+                    }
+                    Ok(Node::Instance(instance))
+                }
+                PathStart::Root => {
+                    let Some(&root) = tree
+                        .roots
+                        .get(identifier_key(&first.name))
+                        .filter(|_| first.indices.is_empty())
+                    else {
+                        continue;
+                    };
+                    Ok(Node::Instance(root))
+                }
+            };
+            match candidate.and_then(|node| self.descend(tree, node, rest)) {
+                Err(Miss::Fault(found)) if !start.is_local() => {
+                    fault.get_or_insert(found);
+                }
+                decided => return decided,
             }
         }
         if let Some(fault) = fault {
@@ -1976,6 +2029,14 @@ impl Elaborator<'_> {
                 message,
             ))))
         };
+        if matches!(
+            self.non_value(scope, name),
+            Some(NonValueName::LocalDefinition(_))
+        ) {
+            return fault(format!(
+                "`{name}` names a local definition with no instance of that name"
+            ));
+        }
         let elements = tree
             .children
             .get(&(scope, identifier_key(name).to_owned()))?;
@@ -2185,14 +2246,10 @@ impl Elaborator<'_> {
                 });
         };
         let planned = &self.hierarchy.scopes[planned];
-        if !planned.incomplete_generates.is_empty() {
+        if !planned.incomplete_generates.is_empty() || planned.declares_instance(key) {
             return true;
         }
         let unread = planned.items.iter().any(|item| match item {
-            ast::GenerateKind::Item(Item::Instantiation(inst)) => inst
-                .syntax()
-                .child_nodes(INSTANCE)
-                .any(|instance| instance.child_text(NAME).map(identifier_key) == Some(key)),
             ast::GenerateKind::Item(item) => is_unread_item(item) && names(item.syntax()),
             _ => false,
         });
@@ -2630,6 +2687,9 @@ fn is_unread_item(item: &Item) -> bool {
             | Item::Specify(_)
             | Item::Timeunit(_)
             | Item::ExternHeader(_)
+            | Item::Module(_)
+            | Item::Interface(_)
+            | Item::Program(_)
             | Item::Error(_)
             | Item::Clocking(_)
     )

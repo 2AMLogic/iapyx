@@ -850,6 +850,9 @@ pub enum Item {
     /// An interface declared in a module or in an interface (IEEE 1800
     /// §25.3, §A.1.4, §A.1.6).
     Interface(InterfaceDecl),
+    /// A program declared in a module or an interface (IEEE 1800 §24.3,
+    /// §A.1.4, §A.1.6).
+    Program(ProgramDecl),
     /// The parser could not read this item.
     Error(SyntaxNode),
 }
@@ -900,6 +903,7 @@ impl Item {
             _ if extern_header_keyword(&inner).is_some() => Item::ExternHeader(inner),
             MODULE_DECL => Item::Module(ModuleDecl::from_syntax(inner)),
             INTERFACE_DECL => Item::Interface(InterfaceDecl::from_syntax(inner)),
+            PROGRAM_DECL => Item::Program(ProgramDecl::from_syntax(inner)),
             _ => Item::Error(node),
         }
     }
@@ -940,6 +944,7 @@ impl Item {
             Item::Dpi(node) | Item::ExternHeader(node) => node,
             Item::Module(node) => node.syntax(),
             Item::Interface(node) => node.syntax(),
+            Item::Program(node) => node.syntax(),
             Item::Error(node) => node,
         }
     }
@@ -984,6 +989,7 @@ impl Item {
             Item::Dpi(node) | Item::ExternHeader(node) => node.kind(),
             Item::Module(_) => MODULE_DECL,
             Item::Interface(_) => INTERFACE_DECL,
+            Item::Program(_) => PROGRAM_DECL,
             Item::Error(_) => ERROR,
         }
     }

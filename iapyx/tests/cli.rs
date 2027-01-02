@@ -240,11 +240,10 @@ fn a_construct_that_is_not_read_yet_is_unsupported_under_its_section() {
     assert!(lines[0].ends_with(" [coverage]"), "{}", lines[0]);
 }
 
-/// A module and an interface declared in a module parse (IEEE 1800 §23.4,
-/// A.1.4), and the run reports each once as not elaborated yet: no error
-/// of the name, of a type or of a closing keyword follows from it.
+/// IEEE 1800 §23.4, §24.3, §25.3. Nested programs and full interface
+/// semantics remain unsupported.
 #[test]
-fn a_nested_module_or_interface_parses_and_is_unsupported_once() {
+fn nested_declarations_parse_and_modules_elaborate() {
     let sources = Sources::new("nested-declarations");
     sources
         .write(
@@ -259,11 +258,21 @@ fn a_nested_module_or_interface_parses_and_is_unsupported_once() {
         .write(
             "interface.sv",
             "module top;\n  interface inner; endinterface\nendmodule\n",
+        )
+        .write(
+            "program.sv",
+            "module top;\n  program inner; initial $display(\"p\"); endprogram\nendmodule\n",
+        )
+        .write(
+            "explicit.sv",
+            "module top;\n  program inner; initial $display(\"p\"); endprogram\n  inner i();\nendmodule\n",
         );
-    for (file, what, section) in [
-        ("module.sv", "module", "hierarchy"),
-        ("instance.sv", "module", "hierarchy"),
-        ("interface.sv", "interface", "interfaces"),
+    for file in [
+        "module.sv",
+        "instance.sv",
+        "interface.sv",
+        "program.sv",
+        "explicit.sv",
     ] {
         let parsed = sources.iapyx(&["--stop-after", "parsing", file]);
         assert_eq!(
@@ -276,11 +285,23 @@ fn a_nested_module_or_interface_parses_and_is_unsupported_once() {
             "{file}"
         );
         let run = sources.iapyx(&[file]);
+        let (what, section) = match file {
+            "interface.sv" => (
+                "the full semantics of an interface declaration",
+                "interfaces",
+            ),
+            "program.sv" | "explicit.sv" => ("the nested program `inner`", "programs"),
+            _ => {
+                assert_eq!(run.status, ACCEPTED, "{file}: {}", run.stderr);
+                assert!(run.stderr.is_empty(), "{}", run.stderr);
+                continue;
+            }
+        };
         assert_eq!(run.status, UNSUPPORTED, "{file}: {}", run.stderr);
         let lines = run.lines();
         assert_eq!(lines.len(), 1, "{file}: {}", run.stderr);
         assert!(
-            lines[0].starts_with(&format!("{file}:2:3: error: the nested {what} `inner` (")),
+            lines[0].starts_with(&format!("{file}:2:3: error: {what} (")),
             "{}",
             lines[0]
         );
@@ -325,19 +346,17 @@ fn malformed_nested_declarations_keep_the_parser_error() {
         assert!(run.stderr.contains(error), "{}", run.stderr);
     }
 
-    // A complete body in the same file still gets its own report.
+    // A complete body in the same file still elaborates.
     let mixed = "module ok; module inner; endmodule endmodule : ok\n\
                  module bad; module last; endmodule\n";
     let run = sources.write("mixed.sv", mixed).iapyx(&["mixed.sv"]);
-    assert_eq!(run.status, UNSUPPORTED, "{}", run.stderr);
-    let lines = run.lines();
-    assert_eq!(lines.len(), 2, "{}", run.stderr);
+    assert_eq!(run.status, REJECTED, "{}", run.stderr);
+    assert_eq!(run.lines().len(), 1, "{}", run.stderr);
     assert!(
-        lines[0].contains("the nested module `inner`"),
+        run.stderr.contains("expected `endmodule`"),
         "{}",
         run.stderr
     );
-    assert!(lines[1].contains("expected `endmodule`"), "{}", run.stderr);
 }
 
 fn cast_module(declaration: &str, operand: &str) -> String {
@@ -375,18 +394,527 @@ endmodule\n",
         ("concat.sv", "3:22"),
         ("struct.sv", "4:13"),
     ] {
-        let run = sources.iapyx(&[file]);
-        assert_eq!(run.status, UNSUPPORTED, "{}", run.stderr);
+        assert_only_the_cast_is_unsupported(&sources, file, location);
+    }
+}
+
+/// The run of `file` waits on one construct alone, the bit-stream cast at
+/// `location`, which the typing section reports.
+fn assert_only_the_cast_is_unsupported(sources: &Sources, file: &str, location: &str) {
+    let run = sources.iapyx(&[file]);
+    assert_eq!(run.status, UNSUPPORTED, "{file}: {}", run.stderr);
+    assert_eq!(run.lines().len(), 1, "{file}: {}", run.stderr);
+    assert!(
+        run.stderr
+            .starts_with(&format!("{file}:{location}: error: ")),
+        "{}",
+        run.stderr
+    );
+    assert!(run.stderr.contains("bit-stream cast"), "{}", run.stderr);
+    assert!(run.stderr.ends_with(" [typing]\n"), "{}", run.stderr);
+}
+
+fn assert_only_the_cast_is_rejected(sources: &Sources, source: &str, location: &str) {
+    let run = sources.write("cast.sv", source).iapyx(&["cast.sv"]);
+    assert_eq!(run.status, REJECTED, "{source}{}", run.stderr);
+    assert_eq!(run.lines().len(), 1, "{source}{}", run.stderr);
+    assert!(
+        run.stderr.starts_with(&format!(
+            "cast.sv:{location}: error: a value cannot be cast to"
+        )),
+        "{source}{}",
+        run.stderr
+    );
+    assert!(!run.stderr.contains(" [typing]"), "{}", run.stderr);
+}
+
+/// A cast to `b_t` in a constant function that declares the type: a
+/// typedef of a dynamically sized array in the module is reported by
+/// elaboration before the cast is read.
+fn local_cast_module(declaration: &str, operand: &str, result: &str) -> String {
+    format!(
+        "module top;
+  function automatic int f();
+    typedef {declaration};
+    b_t b = b_t'({operand});
+    return {result};
+  endfunction
+  localparam int P = f();
+endmodule\n",
+    )
+}
+
+/// A module whose last declaration reads the string parameter `S`, beside
+/// an array type of four bytes.
+fn string_cast_module(text: &str, declaration: &str) -> String {
+    format!(
+        "module top;
+  typedef byte b_t[4];
+  localparam string S = \"{text}\";
+  {declaration}
+endmodule\n",
+    )
+}
+
+/// The member `data` of the struct takes what its two fixed bytes leave.
+const DYNAMIC_MEMBER: &str = "struct { byte head; byte data[]; byte tail; } b_t";
+
+/// A bit-stream cast whose size a value gives is legal where the stream
+/// fits: into a dynamic array, a queue or a struct with one, and from a
+/// string (IEEE 1800-2017 §6.24.3). It waits on the evaluator and is no
+/// error of the source.
+#[test]
+fn a_bit_stream_cast_of_a_dynamic_size_reports_only_the_cast() {
+    let sources = Sources::new("dynamic-bit-stream-cast");
+    for (file, declaration, result) in [
+        ("dynamic.sv", "byte b_t[]", "b.size()"),
+        ("queue.sv", "byte b_t[$]", "b.size()"),
+        ("member.sv", DYNAMIC_MEMBER, "b.data.size()"),
+    ] {
+        sources.write(
+            file,
+            &local_cast_module(declaration, "32'h12345678", result),
+        );
+        assert_only_the_cast_is_unsupported(&sources, file, "4:13");
+    }
+    sources.write(
+        "string.sv",
+        &string_cast_module("abcd", "localparam b_t X = b_t'(S);"),
+    );
+    assert_only_the_cast_is_unsupported(&sources, "string.sv", "4:22");
+}
+
+/// A stream the destination cannot take is an error of the source, and
+/// nothing is reported as unsupported beside it (IEEE 1800-2017 §6.24.3).
+#[test]
+fn a_bit_stream_cast_that_cannot_fit_is_rejected() {
+    let sources = Sources::new("bit-stream-cast-fit");
+    let sized = |declaration, operand, result| local_cast_module(declaration, operand, result);
+    let queried = |operand: &str| {
+        format!(
+            "module top;
+  typedef byte b_t[4];
+  string s; byte a[4]; int i;
+  localparam int P = $bits(b_t'({operand}));
+endmodule\n",
+        )
+    };
+    for (source, location) in [
+        // An associative array is illegal as a destination.
+        (sized("byte b_t[int]", "32'h12345678", "b.size()"), "4:13"),
+        // No whole 32-bit element fits.
+        (sized("int b_t[]", "16'h1234", "b.size()"), "4:13"),
+        // A real is no part of a bit stream.
+        (sized("real b_t[]", "64'h12345678", "b.size()"), "4:13"),
+        // Even the two fixed members do not fit.
+        (sized(DYNAMIC_MEMBER, "8'h12", "b.data.size()"), "4:13"),
+        // Three bytes for four elements.
+        (
+            string_cast_module("abc", "localparam b_t X = b_t'(S);"),
+            "4:22",
+        ),
+        // A type query still checks a stream of known width.
+        (queried("{>>{16'h1234}}"), "4:28"),
+        (queried("{>>{64'h1234}}"), "4:28"),
+        // More bits are known than the target holds, whatever `s` adds.
+        (queried("{>>{64'h0, s}}"), "4:28"),
+        (queried("{>>{16'h0, {>>{32'h0, s}}}}"), "4:28"),
+        // One element, as the select `a[0]` gives.
+        (queried("{>>{a with [0]}}"), "4:28"),
+        (queried("{>>{a with [i]}}"), "4:28"),
+        (queried("{>>{a[0]}}"), "4:28"),
+        // The conditional types both arms before reading the selected one.
+        (
+            "module top;
+  function automatic int f();
+    typedef int b_t[];
+    b_t z;
+    b_t b = 1 ? b_t'({>>{16'h1234}}) : z;
+    return b.size();
+  endfunction
+  localparam int P = f();
+endmodule\n"
+                .to_owned(),
+            "5:17",
+        ),
+    ] {
+        assert_only_the_cast_is_rejected(&sources, &source, location);
+    }
+    for operand in [
+        "{>>{32'h1234}}",
+        "{>>{s}}",
+        "{>>{16'h0, s}}",
+        "{>>{a with [0:3]}}",
+        "{>>{a with [0:i]}}",
+    ] {
+        sources.write("fits.sv", &queried(operand));
+        assert_only_the_cast_is_unsupported(&sources, "fits.sv", "4:28");
+    }
+}
+
+/// A stream of unread selections must be able to fill the target with
+/// whole elements from within the declared bounds (§11.4.14.4, §6.24.3).
+#[test]
+fn a_bit_stream_cast_counts_only_attainable_selection_widths() {
+    let sources = Sources::new("bit-stream-cast-selections");
+    for (operands, bytes, fits) in [
+        ("a with [0+:i], b with [0+:j]", 1, false),
+        ("{>>{a with [0+:i]}}, b with [0+:j]", 1, false),
+        ("a with [0+:i], b with [0+:j]", 2, true),
+        ("a with [0+:i], b with [0+:j]", 3, true),
+        ("c with [0:i]", 4, false),
+        ("c with [0:i]", 2, true),
+    ] {
+        let source = format!(
+            "module top;
+  typedef byte b_t[{bytes}];
+  shortint a[4]; bit [23:0] b[4]; int i, j; byte c[2];
+  localparam int P = $bits(b_t'({{>>{{{operands}}}}}));
+endmodule\n"
+        );
+        if fits {
+            sources.write("cast.sv", &source);
+            assert_only_the_cast_is_unsupported(&sources, "cast.sv", "4:28");
+        } else {
+            assert_only_the_cast_is_rejected(&sources, &source, "4:28");
+        }
+    }
+}
+
+/// What a struct holds in a dynamically sized member comes with its fixed
+/// members: no selected element gives no bit, and each one gives its header
+/// (§11.4.14.4, §6.24.3).
+#[test]
+fn a_bit_stream_cast_counts_a_payload_only_beside_its_header() {
+    let sources = Sources::new("bit-stream-cast-payload");
+    let selected = "p with [0+:i]";
+    for (payload, operand, bytes, fits) in [
+        ("string data", selected, 1, false),
+        ("string data", "{>>{p with [0+:i]}}", 1, false),
+        ("string data", "q with [0+:i]", 1, false),
+        ("string data", selected, 2, true),
+        ("string data", selected, 3, true),
+        ("string data", "q with [0+:i]", 2, true),
+        // One element holds one `int` at most, beside its two bytes.
+        ("int data[$:0]", selected, 4, true),
+        ("int data[$:0]", selected, 6, true),
+        ("longint data[$:0]", selected, 18, false),
+        ("longint data[$:0]", selected, 20, true),
+    ] {
+        let source = format!(
+            "module top;
+  typedef byte b_t[{bytes}];
+  function automatic int f(int i);
+    typedef struct {{ shortint header; {payload}; }} pkt_t;
+    pkt_t p[4], q[$];
+    return $bits(b_t'({{>>{{{operand}}}}}));
+  endfunction
+  localparam int P = f(0);
+endmodule\n"
+        );
+        if fits {
+            sources.write("cast.sv", &source);
+            assert_only_the_cast_is_unsupported(&sources, "cast.sv", "6:18");
+        } else {
+            assert_only_the_cast_is_rejected(&sources, &source, "6:18");
+        }
+    }
+}
+
+/// A conditional has the type of its first arm and the value of either, so
+/// a queue it gives can be longer than the bound of that type (§11.4.11).
+/// A cast to the type of an arm discards the excess (§7.10.5).
+#[test]
+fn a_bit_stream_cast_counts_the_queue_of_either_arm() {
+    let sources = Sources::new("bit-stream-cast-arms");
+    for (operand, fits) in [
+        ("0 ? A : B", true),
+        ("1 ? B : A", true),
+        ("1 ? A : B", false),
+        ("0 ? B : A", false),
+        ("0 ? A : C", false),
+        ("0 ? A : 0 ? C : B", true),
+        ("0 ? (1 ? A : C) : B", true),
+        ("(A : 0 ? A : B : A)", true),
+        ("0 ? D : E", true),
+        ("const'(0 ? A : B)", true),
+        ("const'(1 ? B : A)", true),
+        ("const'(1 ? A : B)", false),
+        ("type(A)'(0 ? A : B)", false),
+        ("const'(type(A)'(0 ? A : B))", false),
+    ] {
+        let source = format!(
+            "module top;
+  function automatic int f();
+    typedef struct {{ byte header[3]; byte data[]; }} b_t;
+    byte A[$:1] = '{{1}}, B[$] = '{{7, 8, 9, 10}}, C[$:1] = '{{2}};
+    byte D[1][$:1] = '{{'{{1}}}}, E[1][$] = '{{'{{1, 2, 3}}}};
+    b_t b = b_t'({{>>{{{operand}}}}});
+    return b.data.size();
+  endfunction
+  localparam int P = f();
+endmodule\n"
+        );
+        if fits {
+            sources.write("cast.sv", &source);
+            assert_only_the_cast_is_unsupported(&sources, "cast.sv", "6:13");
+        } else {
+            assert_only_the_cast_is_rejected(&sources, &source, "6:13");
+        }
+    }
+}
+
+/// An indexed range starting outside the array can contribute zero elements.
+/// A nonzero count fails at the range before the cast can be reported.
+#[test]
+fn a_bit_stream_cast_checks_the_selected_elements_of_a_with_range() {
+    let sources = Sources::new("bit-stream-cast-empty-range");
+    for (range, indices) in [("4+:n", "[4:4]"), ("-1-:n", "[-1:-1]")] {
+        let module = |count| {
+            format!(
+                "module top;
+  function automatic int f(int n);
+    typedef byte b_t[2];
+    byte a[4] = '{{1, 2, 3, 4}};
+    b_t b = b_t'({{>>{{16'h5, a with [{range}]}}}});
+    return b[0];
+  endfunction
+  localparam int P = f({count});
+endmodule\n"
+            )
+        };
+        sources.write("empty.sv", &module(0));
+        assert_only_the_cast_is_unsupported(&sources, "empty.sv", "5:13");
+        let run = sources.write("bad.sv", &module(1)).iapyx(&["bad.sv"]);
+        assert_eq!(run.status, REJECTED, "{}", run.stderr);
         assert_eq!(run.lines().len(), 1, "{}", run.stderr);
         assert!(
-            run.stderr
-                .starts_with(&format!("{file}:{location}: error: ")),
+            run.stderr.contains(&format!("this one names `{indices}`")),
             "{}",
             run.stderr
         );
-        assert!(run.stderr.contains("bit-stream cast"), "{}", run.stderr);
-        assert!(run.stderr.ends_with(" [typing]\n"), "{}", run.stderr);
     }
+}
+
+/// A module with a cast of the call `g()` in a constant expression, where
+/// `g` returns `value` of type `ty`. The declaration stands on line 8.
+fn operand_call_module(ty: &str, value: &str, declaration: &str) -> String {
+    format!(
+        "module top;
+  typedef byte b_t[4]; typedef b_t c_t;
+  int runtime_value;
+  function automatic {ty} g();
+    return {value};
+  endfunction
+  localparam b_t z = '{{1, 2, 3, 4}};
+  {declaration}
+endmodule\n",
+    )
+}
+
+/// An operator types its operands before it reads them. What the value of a
+/// cast shows is reported all the same: the size of a string that does not
+/// fit and a read that is no constant are errors of the source, and the
+/// cast is unsupported only where nothing else is wrong with it.
+#[test]
+fn a_bit_stream_cast_under_an_operator_reports_what_its_value_shows() {
+    let sources = Sources::new("bit-stream-cast-operators");
+    for (declaration, column) in [
+        ("localparam b_t X = 1 ? b_t'(g()) : z;", 26),
+        ("localparam b_t X = 0 ? z : b_t'(g());", 30),
+        ("localparam b_t X = 1'bx ? z : b_t'(g());", 33),
+        ("localparam int X = b_t'(g()) == z;", 22),
+        ("localparam int X = z !== b_t'(g());", 28),
+        // An equivalent array cast or a const cast reads the inner cast.
+        // Only the inner cast or the offending read in g is reported.
+        ("localparam c_t X = c_t'(b_t'(g()));", 27),
+        ("localparam b_t X = const'(b_t'(g()));", 29),
+        // The type of the parameter is read first, and its value after it.
+        ("localparam X = b_t'(g()) == z;", 18),
+        ("localparam int X = (1 ? b_t'(g()) : z) == z;", 27),
+        ("localparam b_t X = (z : b_t'(g()) : z);", 27),
+        ("localparam int X = 1 inside {b_t'(g())};", 32),
+        ("localparam int X = b_t'(g()).sum();", 22),
+        ("localparam int X = {>>{b_t'(g())}};", 26),
+        ("if (b_t'(g()) == z) begin : named wire w; end", 7),
+        (
+            "function automatic int f(); b_t y; b_t b = 1 ? b_t'(g()) : y; return b[0]; \
+             endfunction localparam int X = f();",
+            50,
+        ),
+        (
+            "function automatic int f(); case (b_t'(g()) == z) 1: return 1; \
+             default: return 0; endcase endfunction localparam int X = f();",
+            37,
+        ),
+    ] {
+        let rejected = |source: String, start: &str| {
+            let run = sources.write("cast.sv", &source).iapyx(&["cast.sv"]);
+            assert_eq!(run.status, REJECTED, "{source}{}", run.stderr);
+            assert_eq!(run.lines().len(), 1, "{source}{}", run.stderr);
+            assert!(
+                run.stderr.starts_with(&format!("cast.sv:{start}")),
+                "{source}{}",
+                run.stderr
+            );
+        };
+        rejected(
+            operand_call_module("string", "\"abc\"", declaration),
+            &format!("8:{column}: error: a value cannot be cast to"),
+        );
+        rejected(
+            operand_call_module("int", "runtime_value", declaration),
+            "5:12: error: `runtime_value` is a variable",
+        );
+        for (ty, value) in [("string", "\"abcd\""), ("int", "42")] {
+            sources.write("fits.sv", &operand_call_module(ty, value, declaration));
+            assert_only_the_cast_is_unsupported(&sources, "fits.sv", &format!("8:{column}"));
+        }
+    }
+}
+
+/// A cast that is typed and not run stays unsupported, and the string it
+/// would read is not counted: its function does not run. An error of the
+/// source in the same expression is the one report.
+#[test]
+fn a_bit_stream_cast_that_is_not_run_reads_no_operand() {
+    let sources = Sources::new("bit-stream-cast-unread");
+    for (declaration, location) in [
+        ("localparam b_t X = 1 ? z : b_t'(g());", "8:30"),
+        ("localparam int X = 1 || b_t'(g()) == z;", "8:27"),
+        ("localparam int X = $bits(b_t'(g()));", "8:28"),
+        ("localparam int X = $bits(1 ? b_t'(g()) : z);", "8:32"),
+        ("localparam int X = $bits(c_t'(b_t'(g())));", "8:33"),
+        ("localparam b_t X = 0 ? const'(b_t'(g())) : z;", "8:33"),
+    ] {
+        for value in ["\"abc\"", "\"abcd\""] {
+            sources.write(
+                "cast.sv",
+                &operand_call_module("string", value, declaration),
+            );
+            assert_only_the_cast_is_unsupported(&sources, "cast.sv", location);
+        }
+    }
+    for (declaration, location) in [
+        // The body of `g` is checked, though the arm is not selected.
+        ("localparam b_t X = 1 ? z : b_t'(g());", "5:12"),
+        // No operator takes an array and an integer.
+        ("localparam int X = b_t'(g()) + 1;", "8:22"),
+    ] {
+        let source = operand_call_module("int", "runtime_value", declaration);
+        let run = sources.write("cast.sv", &source).iapyx(&["cast.sv"]);
+        assert_eq!(run.status, REJECTED, "{source}{}", run.stderr);
+        assert_eq!(run.lines().len(), 1, "{source}{}", run.stderr);
+        assert!(
+            run.stderr
+                .starts_with(&format!("cast.sv:{location}: error: ")),
+            "{source}{}",
+            run.stderr
+        );
+    }
+}
+
+/// The length of a dynamic array depends on the value being cast. Its
+/// left bound needs only the type (§20.7).
+#[test]
+fn a_query_reads_a_bit_stream_cast_only_when_it_needs_the_length() {
+    let sources = Sources::new("bit-stream-cast-query");
+    for (query, column) in [("size", 18), ("high", 18), ("right", 19), ("left", 18)] {
+        let module = |text: &str| {
+            format!(
+                "module top;
+  function automatic string g();
+    return \"{text}\";
+  endfunction
+  function automatic int f();
+    typedef int b_t[];
+    return ${query}(b_t'(g()));
+  endfunction
+  localparam int P = f();
+endmodule\n"
+            )
+        };
+        let at = format!("7:{column}");
+        sources.write("query.sv", &module("abcd"));
+        assert_only_the_cast_is_unsupported(&sources, "query.sv", &at);
+        if query == "left" {
+            sources.write("query.sv", &module("abc"));
+            assert_only_the_cast_is_unsupported(&sources, "query.sv", &at);
+        } else {
+            assert_only_the_cast_is_rejected(&sources, &module("abc"), &at);
+        }
+    }
+}
+
+/// A function under a fixed-size query is checked even though it never runs.
+#[test]
+fn a_bit_stream_cast_in_a_type_query_checks_the_call_body() {
+    let sources = Sources::new("bit-stream-cast-body");
+    let declaration = "localparam int X = $bits(b_t'(g()));";
+    let source = operand_call_module("string", "1.25", declaration);
+    let run = sources.write("body.sv", &source).iapyx(&["body.sv"]);
+    assert_eq!(run.status, REJECTED, "{}", run.stderr);
+    assert_eq!(run.lines().len(), 1, "{}", run.stderr);
+    assert!(
+        run.stderr.starts_with("body.sv:5:12: error: "),
+        "{}",
+        run.stderr
+    );
+    assert!(run.stderr.contains("string"), "{}", run.stderr);
+    assert!(run.stderr.contains("real"), "{}", run.stderr);
+}
+
+/// The return type of `g` supplies the width in both forms. A constant
+/// initializer also needs its value, so an illegal read in `g` is the
+/// diagnostic even though the evaluator cannot perform the cast.
+#[test]
+fn a_bit_stream_cast_checks_its_constant_operand() {
+    let sources = Sources::new("bit-stream-cast-operand");
+    for operand in ["g()", "{>>{g()}}", "forward()", "{>>{forward()}}"] {
+        let module = |value: &str| {
+            format!(
+                "module top;
+  int runtime_value;
+  function automatic int g();
+    return {value};
+  endfunction
+  function automatic int forward();
+    return g();
+  endfunction
+  function automatic int f();
+    typedef byte b_t[];
+    b_t b = b_t'({operand});
+    return b.size();
+  endfunction
+  localparam int P = f();
+endmodule\n",
+            )
+        };
+        let run = sources
+            .write("read.sv", &module("runtime_value"))
+            .iapyx(&["read.sv"]);
+        assert_eq!(run.status, REJECTED, "{operand}: {}", run.stderr);
+        assert_eq!(run.lines().len(), 1, "{operand}: {}", run.stderr);
+        assert!(
+            run.stderr
+                .starts_with("read.sv:4:12: error: `runtime_value` is a variable"),
+            "{operand}: {}",
+            run.stderr
+        );
+        sources.write("constant.sv", &module("42"));
+        assert_only_the_cast_is_unsupported(&sources, "constant.sv", "11:13");
+    }
+}
+
+/// A string cast to an integral type is no bit-stream cast to an unpacked
+/// type: it is evaluated (IEEE 1800-2017 §6.24.1).
+#[test]
+fn a_string_cast_to_an_integral_type_is_accepted() {
+    let sources = Sources::new("string-integral-cast");
+    let source = string_cast_module("abcd", "localparam int X = int'(S);");
+    let run = sources.write("string.sv", &source).iapyx(&["string.sv"]);
+    assert_eq!(run.status, ACCEPTED, "{source}{}", run.stderr);
+    assert_eq!(run.stderr, "");
 }
 
 #[test]
@@ -863,6 +1391,120 @@ fn a_default_nettype_inside_a_module_is_reported_where_it_is_written() {
     let run = sources.iapyx(&["outside.sv"]);
     assert_eq!(run.status, ACCEPTED, "{}", run.stderr);
     assert!(run.lines().is_empty(), "{}", run.stderr);
+}
+
+#[test]
+fn a_misplaced_resetall_is_reported_once_and_keeps_none_in_effect() {
+    let sources = Sources::new("resetall-placement");
+    sources
+        .write(
+            "top.sv",
+            concat!(
+                "`default_nettype none\n",
+                "module top;\n",
+                "`include \"reset.svh\"\n",
+                "  assign x = 1;\n",
+                "endmodule\n",
+                "`include \"reset.svh\"\n",
+                "module later; assign y = 1; endmodule\n",
+            ),
+        )
+        .write("reset.svh", "  `resetall\n");
+    for args in [&["top.sv"][..], &["--verilog", "top.sv"]] {
+        let run = sources.iapyx(args);
+        assert_eq!(run.status, REJECTED, "{}", run.stderr);
+        assert_eq!(
+            run.lines(),
+            [
+                "reset.svh:1:3: error: `resetall` is not allowed inside the module `top`",
+                "top.sv:4:10: error: `x` is not declared, and `default_nettype none` forbids an implicit net",
+            ],
+            "{}",
+            run.stderr
+        );
+    }
+    let parsed = sources.iapyx(&["--stop-after", "parsing", "top.sv"]);
+    assert_eq!(parsed.status, REJECTED);
+    assert_eq!(
+        parsed.lines(),
+        ["reset.svh:1:3: error: `resetall` is not allowed inside a design element"]
+    );
+}
+
+#[test]
+fn a_resetall_in_an_unterminated_module_is_reported_with_the_missing_keyword() {
+    let sources = Sources::new("resetall-unterminated");
+    sources.write(
+        "missing.v",
+        concat!(
+            "`default_nettype none\n",
+            "`timescale 10ns/1ps\n",
+            "module m;\n",
+            "  `resetall\n",
+            "primitive inv(o, i); output o; input i;\n",
+            "  table 0 : 1; 1 : 0; endtable\n",
+            "endprimitive\n",
+            "module top; assign x = 1; endmodule\n",
+        ),
+    );
+    let run = sources.iapyx(&["--verilog", "missing.v"]);
+    assert_eq!(run.status, REJECTED);
+    let mut lines = run.lines();
+    lines.sort_unstable();
+    assert_eq!(
+        lines,
+        [
+            "missing.v:4:3: error: `resetall` is not allowed inside the module `m`",
+            "missing.v:5:1: error: expected `endmodule`, found `primitive`",
+            "missing.v:8:20: error: `x` is not declared, and `default_nettype none` forbids an implicit net",
+        ],
+        "{}",
+        run.stderr
+    );
+}
+
+#[test]
+fn resetall_placement_uses_the_declarations_in_each_expansion() {
+    let sources = Sources::new("resetall-macro");
+    sources.write(
+        "top.sv",
+        concat!(
+            "`define CLEAR `resetall\n",
+            "`default_nettype none\n",
+            "module top; endmodule\n",
+            "`CLEAR\n",
+            ": top\n",
+            "`CLEAR\n",
+            "module later; assign x = 1; endmodule\n",
+        ),
+    );
+    let run = sources.iapyx(&["top.sv"]);
+    assert_eq!(run.status, REJECTED);
+    assert_eq!(
+        run.lines(),
+        [
+            "top.sv:1:15: error: `resetall` is not allowed inside the module `top`",
+            "top.sv:4:1: note: in this expansion of macro `CLEAR`",
+            "top.sv:1:9: note: macro `CLEAR` defined here",
+        ]
+    );
+}
+
+/// A keyword count would mistake this Verilog net for a second element.
+#[test]
+fn a_net_named_interface_does_not_block_a_verilog_resetall() {
+    let sources = Sources::new("resetall-verilog");
+    sources.write(
+        "top.v",
+        concat!(
+            "`default_nettype none\n",
+            "module a; wire interface; endmodule\n",
+            "`resetall\n",
+            "module top; assign x = 1; endmodule\n",
+        ),
+    );
+    let run = sources.iapyx(&["--verilog", "top.v"]);
+    assert_eq!((run.status, run.stderr.as_str()), (ACCEPTED, ""));
 }
 
 #[test]
