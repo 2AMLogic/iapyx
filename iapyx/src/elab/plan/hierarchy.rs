@@ -169,9 +169,9 @@ struct ScopeState {
     /// scope, named or not (IEEE 1800 §27.5, §27.6).
     generate_counter: u32,
     declared_names: HashSet<String>,
-    /// Modules and interfaces declared here, indexed before any instance
-    /// is built so that forward references see them too (IEEE 1800 §23.4).
-    nested_names: HashSet<String>,
+    /// The definition of this instance, including a root. Generate
+    /// blocks use the lexical parent to find its local headers.
+    definition: Option<usize>,
     /// Explicit instances of nested declarations skipped in this scope.
     explicit_nested_instances: HashSet<String>,
 }
@@ -300,9 +300,8 @@ pub(super) fn root_definitions(design: &mut super::Plan, top: Option<&str>) -> V
     }
     let mut instantiated: HashSet<String> = HashSet::new();
     for definition in &design.definitions {
-        let local: HashSet<_> = definition.items.iter().filter_map(nested_name).collect();
         visit_instantiations(definition.items.iter(), |target| {
-            if target != definition.name && !local.contains(&target) {
+            if target != definition.name && !definition.nested_ports.contains_key(&target) {
                 instantiated.insert(target);
             }
         });
@@ -318,28 +317,41 @@ pub(super) fn root_definitions(design: &mut super::Plan, top: Option<&str>) -> V
         .collect()
 }
 
-/// A portless nested module has an implicit instance under its own name
-/// unless an instantiation names it (§23.4). Only scan skipped nested
-/// bodies here. The enclosing body selects its own active instantiations
-/// in each instance, including those inside generate blocks.
-pub(super) fn implicit_candidates(items: &[Item]) -> HashSet<String> {
-    let mut implicit = HashSet::new();
-    for item in items {
-        let Item::Module(module) = item else { continue };
-        let ports = module.header().and_then(|header| header.ports());
-        if ports.is_none_or(|list| list.ports().next().is_none()) {
-            implicit.extend(nested_name(item));
+/// Index the local headers once per definition, before any connection
+/// can name them. Only a portless module can have an implicit instance
+/// (§23.4). Check the syntax for that, as some ports are unsupported.
+pub(super) fn collect_nested(definition: &mut super::Definition) {
+    let implicit = &mut definition.implicit_candidates;
+    for item in &definition.items {
+        let Some(name) = nested_name(item) else {
+            continue;
+        };
+        if let Item::Module(module) = item {
+            let ports = module.header().and_then(|header| header.ports());
+            if ports.is_none_or(|list| list.ports().next().is_none()) {
+                implicit.insert(name.clone());
+            }
         }
+        // Use the ordinary header reader for port names and directions.
+        // The nested declaration already gets one report as a whole.
+        let (ports, _) = crate::elab::DeclarationReader {
+            file: definition.file,
+            diagnostics: &mut Vec::new(),
+        }
+        .header_ports(&ast::ModuleDecl::from_syntax(item.syntax().clone()));
+        definition.nested_ports.insert(name, ports);
     }
+    // Only scan skipped bodies here. Each enclosing instance selects
+    // its own active instantiations, including those in generate blocks.
     if !implicit.is_empty() {
-        let nested = items
+        let nested = definition
+            .items
             .iter()
             .filter(|item| matches!(item, Item::Module(_) | Item::Interface(_)));
         visit_instantiations(nested, |target| {
             implicit.remove(&target);
         });
     }
-    implicit
 }
 
 /// Visit instantiation targets visible at the level of this body. A
@@ -1003,7 +1015,7 @@ impl Builder {
             specparams: Vec::new(),
             generate_counter: 0,
             declared_names: HashSet::new(),
-            nested_names: HashSet::new(),
+            definition: None,
             explicit_nested_instances: HashSet::new(),
         });
         id
@@ -1416,6 +1428,7 @@ impl Builder {
         if root {
             self.roots.push(id);
         }
+        self.scopes[id].definition = Some(definition);
         self.scopes[id].params = design.definitions[definition]
             .params
             .iter()
@@ -1441,6 +1454,11 @@ impl Builder {
         self.scopes[id]
             .declared_names
             .extend(definition.port_names.iter().cloned());
+        // An unnamed generate block must avoid every local name (§27.6),
+        // even one declared later.
+        self.scopes[id]
+            .declared_names
+            .extend(definition.nested_ports.keys().cloned());
         let items = super::body_items(&definition.items).collect::<Vec<_>>();
         self.depth += 1;
         self.elab_items(design, id, &items);
@@ -1576,9 +1594,6 @@ impl Builder {
             }
             if let GenerateKind::Item(item) = item {
                 self.check_specparam_names(scope, &specparam_names, item);
-                if let Some(name) = nested_name(item) {
-                    self.scopes[scope].nested_names.insert(name);
-                }
             }
             let state = &mut self.scopes[scope];
             match item {
@@ -2387,11 +2402,19 @@ impl Builder {
         self.elab_items(design, id, items);
     }
 
-    /// The instance that declares a nested target, walking out of any
-    /// intervening generate blocks (§23.4, §25.3).
-    fn nested_owner(&self, scope: ScopeId, name: &str) -> Option<ScopeId> {
-        std::iter::successors(Some(scope), |&id| self.scopes[id].scope.lexical_parent())
-            .find(|&id| self.scopes[id].nested_names.contains(name))
+    /// The declaring instance and header of a local target, walking out
+    /// of any intervening generate blocks (§23.4, §25.3).
+    fn nested_target<'a>(
+        &self,
+        design: &'a Plan,
+        scope: ScopeId,
+        name: &str,
+    ) -> Option<(ScopeId, &'a [crate::design::Port])> {
+        let owner =
+            std::iter::successors(Some(scope), |&id| self.scopes[id].scope.lexical_parent())
+                .last()?;
+        let definition = &design.definitions[self.scopes[owner].definition?];
+        Some((owner, definition.nested_ports.get(name)?))
     }
 
     fn instantiation(
@@ -2422,7 +2445,7 @@ impl Builder {
         };
         let definition = if inst.is_gate() {
             None
-        } else if let Some(owner) = self.nested_owner(scope, &target) {
+        } else if let Some((owner, _)) = self.nested_target(design, scope, &target) {
             // Nested declarations take precedence over definitions (§23.4).
             // Only active instantiations reach this point. Suppress the
             // implicit child in this parent and remember the explicit

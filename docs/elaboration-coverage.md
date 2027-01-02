@@ -483,6 +483,8 @@ table, under a heading that names the row: `What is not elaborated` and
 - `tests/elaboration.rs::a_later_name_of_an_enclosing_scope_that_is_no_object_leaves_the_block_its_net`
 - `tests/elaboration.rs::a_connection_reads_a_later_parameter_of_its_own_scope`
 - `tests/elaboration.rs::an_unnamed_generate_block_does_not_take_the_name_of_an_implicit_net`
+- `tests/elaboration.rs::connections_to_nested_declarations_create_implicit_nets_in_the_parent`
+- `tests/elaboration.rs::a_nested_connection_uses_the_local_direction_and_the_enclosing_nettype`
 - `tests/elaboration.rs::the_index_of_a_named_primitive_output_declares_no_net`
 - `tests/elaboration.rs::a_constant_count_or_width_in_a_connection_has_a_valid_value`
 - `tests/elaboration.rs::a_selected_replication_in_a_connection_needs_a_positive_count`
@@ -539,7 +541,8 @@ table, under a heading that names the row: `What is not elaborated` and
 
 **What is not elaborated**
 
-- A module declared in a module (IEEE 1800 §23.4) is reported once, by its name and at its keyword, whatever instantiates the module around it: neither it nor an instance of it is built, the instance §23.4 gives a nested module without ports included (#1511). An instantiation that names it builds nothing and is no unknown module, and a definition of the same name stays a module that nothing instantiates. An interface declared in a module or in an interface (§25.3) is reported the same way under `interfaces`. Icarus Verilog 13.0 builds the instance of a nested module without ports and finds no nested module that an instantiation names; Verilator 5.054 reports each nested declaration as unsupported ([`grammar-coverage.md`](grammar-coverage.md#nested-modules-and-interfaces-against-the-pinned-simulators)).
+- Elaboration reports a nested module once at its keyword and names it in the diagnostic (IEEE 1800 §23.4). It skips the body and all its instances, including the implicit instance of a portless module (#1511). A nested interface (§25.3) gets the same treatment under `interfaces`. An instantiation selects the local declaration and leaves a file-level definition of the same name available as a root. Icarus Verilog 13.0 builds the implicit instance but fails to find a nested module named by an explicit instantiation. Verilator 5.054 reports each nested declaration as unsupported ([`grammar-coverage.md`](grammar-coverage.md#nested-modules-and-interfaces-against-the-pinned-simulators)).
+- The enclosing scope reserves the nested name when numbering unnamed generate blocks (§27.6). Connections to a skipped instance can still declare scalar nets there (§6.10). The local header gives the port names and directions, even when a file-level definition has the same name.
 - If a nested declaration lacks a name or either body lacks its closing keyword, the parser reports the syntax error. Elaboration skips the nested declaration's unsupported report so that one missing `endmodule` does not produce a report for every later module in the file.
 - A `defparam` through a skipped nested instance is reported as unsupported. Once a relative path reaches that instance, lookup stops, even after matching several segments (§23.8). An explicit `$root` path still reaches the root. Each enclosing instance selects its own generate branches. An inactive branch leaves the implicit instance of a portless module in place (§23.4).
 - An `extern module` header (§23.5) is reported where it stands, and the definition it declares is elaborated from its own declaration.
@@ -550,6 +553,7 @@ table, under a heading that names the row: `What is not elaborated` and
 - `tests/elaboration.rs::the_top_modules_are_the_modules_nothing_instantiates`
 - `tests/elaboration.rs::an_instance_tree_that_loops_a_module_that_is_missing_or_a_design_without_modules_is_reported`
 - `tests/elaboration.rs::a_nested_module_or_interface_is_reported_once_where_it_is_declared`
+- `tests/elaboration.rs::an_unnamed_generate_block_leaves_the_nested_instance_its_name`
 - `tests/elaboration.rs::a_defparam_through_a_nested_instance_cannot_change_a_root_of_the_same_name`
 - `tests/elaboration.rs::a_defparam_stops_at_a_nested_instance_after_matching_an_enclosing_name`
 - `tests/elaboration.rs::an_inactive_generate_keeps_the_implicit_nested_instance_ahead_of_a_root`

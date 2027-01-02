@@ -17,7 +17,7 @@ pub(super) use hierarchy::const_fn::{
     Declaration, ExpressionResult, Formals, Lowered, Site,
 };
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 
 use iapyx_syntax::ast::{self, AstNode, Item};
@@ -141,6 +141,8 @@ pub struct Definition {
     pub(super) port_diagnostics: Vec<Diagnostic>,
     /// The items of the body, in order.
     pub items: Vec<Item>,
+    /// Local headers used by connections in the enclosing body (§23.4, §25.3).
+    nested_ports: HashMap<String, Vec<crate::design::Port>>,
     /// Portless modules that may need an implicit instance (§23.4).
     implicit_candidates: HashSet<String>,
     pub(super) time_scale: Option<TimeScale>,
@@ -286,6 +288,8 @@ pub struct Scope {
     pub(crate) implicit_nested_modules: HashSet<String>,
     /// First use declaring each implicit scalar in this scope.
     implicit_nets: BTreeMap<String, Loc>,
+    /// Uses that can introduce nets in connections with no child to lower.
+    pub(super) nested_net_uses: Vec<(String, Loc)>,
     /// The processes (`initial`, `always`, `final`) declared directly in
     /// this scope, their nodes.
     pub processes: Vec<iapyx_syntax::SyntaxNode>,
@@ -312,6 +316,7 @@ impl Scope {
             declared_names: HashSet::new(),
             implicit_nested_modules: HashSet::new(),
             implicit_nets: BTreeMap::new(),
+            nested_net_uses: Vec::new(),
             processes: Vec::new(),
             items: Vec::new(),
             instantiation: None,
@@ -571,6 +576,7 @@ impl Plan {
                 header_ports: Default::default(),
                 port_diagnostics: Vec::new(),
                 items: Vec::new(),
+                nested_ports: HashMap::new(),
                 implicit_candidates: Default::default(),
                 time_scale: None,
                 time_diagnostics: Vec::new(),
@@ -708,8 +714,8 @@ impl Plan {
                         _ => {}
                     }
                 }
-                definition.implicit_candidates = hierarchy::implicit_candidates(&items);
                 definition.items = items;
+                hierarchy::collect_nested(&mut definition);
             }
             design.definitions.push(definition);
         }

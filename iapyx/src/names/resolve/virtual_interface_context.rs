@@ -13,6 +13,9 @@ pub(in crate::names) use written::{Callees as SubprogramCalls, SensitivityLists}
 
 /// A component reached through a virtual interface, and where it is named.
 pub(in crate::names) struct VirtualComponent {
+    /// The lexical scope of the use, where its enclosing instantiation
+    /// selects a local module or interface before a global definition.
+    scope: ScopeId,
     file: FileId,
     node: SyntaxNode,
     /// Whether it is a net or a variable.
@@ -27,7 +30,7 @@ pub(in crate::names) struct VirtualComponent {
 }
 
 use super::{Builder, Cursor, ValueMembers, VirtualMember};
-use crate::names::{path, ElementKind, FileId, InstanceId, SymbolId, SymbolKind};
+use crate::names::{path, ElementKind, FileId, InstanceId, ScopeId, SymbolId, SymbolKind};
 use iapyx_syntax::ast::{is_expr, AstNode, EventControl};
 use iapyx_syntax::syntax::SyntaxNode;
 use iapyx_syntax::text::TextRange;
@@ -49,7 +52,7 @@ impl Builder {
         ty: &ValueMembers,
         name: &str,
         receiver_indices: usize,
-        file: FileId,
+        (scope, file): (ScopeId, FileId),
         node: &SyntaxNode,
         text: &str,
     ) {
@@ -65,6 +68,7 @@ impl Builder {
             return;
         };
         self.virtual_components.borrow_mut().push(VirtualComponent {
+            scope,
             file,
             node: node.clone(),
             signal: self.is_signal(&member),
@@ -123,17 +127,21 @@ impl Builder {
     /// definition, or a port connection of a module, an interface, a program
     /// or a primitive (§23.3.3). The actual of a checker instance is none
     /// (§17.3).
-    fn connected_in(&self, file: FileId, instantiation: &SyntaxNode) -> Option<&'static str> {
+    fn connected_in(
+        &self,
+        component: &VirtualComponent,
+        instantiation: &SyntaxNode,
+    ) -> Option<&'static str> {
         if self
             .procedural_instantiations
-            .contains_key(&(file, instantiation.text_range().start))
+            .contains_key(&(component.file, instantiation.text_range().start))
         {
             return None;
         }
         let Some(type_node) = instantiation.child_node(PATH_EXPR) else {
             return Some("a gate terminal connection");
         };
-        let definition = self.instance_definition(self.unit, &path::parse(&type_node))?;
+        let definition = self.instance_definition(component.scope, &path::parse(&type_node))?;
         match self.symbols[definition].kind {
             SymbolKind::Element(element) => {
                 let kind = self.elements[element].kind;
@@ -254,7 +262,7 @@ impl Builder {
             if child.kind() == PORT_CONNECTION {
                 if let Some(used_in) = instantiation
                     .as_ref()
-                    .and_then(|i| self.connected_in(file, i))
+                    .and_then(|i| self.connected_in(component, i))
                 {
                     return Some(used_in);
                 }

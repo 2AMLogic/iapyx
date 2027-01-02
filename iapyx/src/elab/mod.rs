@@ -1697,6 +1697,7 @@ impl Elaborator<'_> {
         // Connections can declare implicit nets. Lower children in source order
         // with the enclosing items so later expressions can see those nets.
         let mut children = scope.children.iter().copied().peekable();
+        let mut nested_nets = scope.nested_net_uses.iter().peekable();
         for item in &scope.items {
             if let ast::GenerateKind::Item(item) = item {
                 let start = item.syntax().text_range().start;
@@ -1708,6 +1709,14 @@ impl Elaborator<'_> {
                 }) {
                     self.lower_scope(hierarchy, child, Some(ctx));
                     self.unit = unit;
+                }
+                // A skipped nested instance still declares nets at its
+                // connections in this scope (§6.10).
+                if matches!(item, Item::Instantiation(_)) {
+                    let site = self.loc(item.syntax());
+                    while let Some((name, at)) = nested_nets.next_if(|(_, at)| site.contains(*at)) {
+                        self.expression_object(ctx.connection(false), name, *at, true);
+                    }
                 }
                 // An initializer of a subroutine names what a statement
                 // here would, so it is lowered in its place among the items.

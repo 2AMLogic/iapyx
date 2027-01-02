@@ -34968,6 +34968,8 @@ fn a_component_of_a_virtual_interface_is_not_connected_to_a_port_or_a_terminal()
         ("sub s(.i(c), .o(vif.b));", "b", port),
         ("sub s(vif.a, w);", "a", port),
         ("sub s[1:0](.i(c & vif.a), .o());", "a", port),
+        ("module local_sub(input logic i); endmodule local_sub s(.i(vif.a));", "a", port),
+        ("interface local_if(input logic i); endinterface if (1) begin : g local_if u(vif.a); end", "a", port),
         ("ifc u(.i(vif.a));", "a", port),
         ("prg p(vif.a);", "a", port),
         ("inv g(w, vif.a);", "a", port),

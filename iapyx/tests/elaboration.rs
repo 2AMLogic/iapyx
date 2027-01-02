@@ -393,6 +393,121 @@ fn a_nested_module_or_interface_is_reported_once_where_it_is_declared() {
 }
 
 #[test]
+fn connections_to_nested_declarations_create_implicit_nets_in_the_parent() {
+    // The local header determines which connections can declare nets,
+    // both for generate selection and for the assignments that follow.
+    for global in ["", "module inner(output wire b); endmodule\n"] {
+        for (declaration, connection) in [
+            ("module inner(input wire a); endmodule", "inner i(x);"),
+            ("module inner(a); input a; endmodule", "inner i(.a(~x));"),
+            (
+                "interface inner(input wire a); endinterface",
+                "inner i(.a(x));",
+            ),
+        ] {
+            let source = format!(
+                "{global}module top;\n  {declaration}\n  {connection}\n  \
+                 if ($bits(x) == 1) begin : live wire w; end\n  wire y = x;\nendmodule\n"
+            );
+            let found = systemverilog(&source);
+            let [report] = found.diagnostics.as_slice() else {
+                panic!("{source}\n{}", found.render());
+            };
+            assert_eq!(report.code, Code::Unsupported);
+            assert!(report.message.contains("the nested "), "{}", found.render());
+            let x = object(&found, "top.x");
+            let net = found.design.object(x);
+            assert!(net.implicit);
+            assert_eq!(net.kind, ObjKind::Net(NetType::Wire));
+            assert_eq!(found.design.r#type(net.ty).width(), Some(1));
+            object(&found, "top.live.w");
+            let assignments = assigns(&found, "top");
+            let [(lhs, rhs)] = assignments.as_slice() else {
+                panic!("{assignments:?}");
+            };
+            assert_eq!(expr(&found, *lhs).kind, Ref(object(&found, "top.y")));
+            assert_eq!(expr(&found, *rhs).kind, Ref(x));
+        }
+    }
+}
+
+#[test]
+fn a_nested_connection_uses_the_local_direction_and_the_enclosing_nettype() {
+    // The later local declaration wins even inside g. Only the local
+    // input direction lets the operand of ~ declare a net.
+    let found = systemverilog(concat!(
+        "`default_nettype tri\n",
+        "module inner(output wire a); endmodule\n",
+        "module top;\n",
+        "  if (1) begin : g\n",
+        "    inner i(.a(~x)), j(.a(~x));\n",
+        "    if ($bits(x) == 1) begin : live wire w; end\n",
+        "    wire y = x;\n",
+        "  end\n",
+        "  module inner(input wire a); endmodule\n",
+        "endmodule\n",
+    ));
+    assert_eq!(found.diagnostics.len(), 1, "{}", found.render());
+    assert_eq!(found.diagnostics[0].code, Code::Unsupported);
+    let net = found.design.object(object(&found, "top.g.x"));
+    assert!(net.implicit);
+    assert_eq!(net.kind, ObjKind::Net(NetType::Tri));
+    object(&found, "top.g.live.w");
+    assert!(found.design.find("top.x").is_none());
+
+    // An output's index cannot declare a net, even if a global header
+    // would have made the same connection an input.
+    let found = systemverilog(concat!(
+        "module inner(input wire b); endmodule\n",
+        "module top;\n",
+        "  module inner(output wire b); endmodule\n",
+        "  wire [1:0] v; inner i(.b(v[idx]));\n",
+        "endmodule\n",
+    ));
+    assert!(found.design.find("top.idx").is_none());
+
+    let found = systemverilog(concat!(
+        "`default_nettype none\n",
+        "module top;\n",
+        "  module inner(input wire a); endmodule\n",
+        "  inner i(x);\n",
+        "endmodule\n",
+    ));
+    assert!(found.design.find("top.x").is_none());
+    assert_eq!(found.diagnostics.len(), 2, "{}", found.render());
+    assert!(
+        found
+            .render()
+            .contains("top.sv:4:11: error: `x` is not declared, and `default_nettype none`"),
+        "{}",
+        found.render()
+    );
+}
+
+#[test]
+fn an_unnamed_generate_block_leaves_the_nested_instance_its_name() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  module genblk1; wire x = 1; endmodule\n",
+        "  if (1) begin wire w; end\n",
+        "  wire y = genblk1.x;\n",
+        "endmodule\n",
+    ));
+    object(&found, "top.genblk01.w");
+    // A path through the skipped instance remains unsupported until #1511.
+    assert_eq!(found.diagnostics.len(), 2, "{}", found.render());
+    assert!(
+        found
+            .diagnostics
+            .iter()
+            .all(|d| d.code == Code::Unsupported),
+        "{}",
+        found.render()
+    );
+    assert!(found.render().contains("a hierarchical reference"));
+}
+
+#[test]
 fn a_defparam_through_a_nested_instance_cannot_change_a_root_of_the_same_name() {
     for (path, expected) in [
         ("inner", 2),
