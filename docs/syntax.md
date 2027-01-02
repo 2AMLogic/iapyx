@@ -758,7 +758,11 @@ the file still parses.
   declaration. A variable of a header takes no dimension after its name:
   `word_t k[2] = src` is one error at the `[`, which both references
   refuse too, and an array is declared with a type named by a typedef. The
-  dimension is still read, as an `UNPACKED_DIMENSION` of the name.
+  dimension is still read, as an `UNPACKED_DIMENSION` of the name. Each
+  variable requires its initializer: `int i = 0, word_t k` is one error at
+  `k`, and the names after it are read. The parser reports it, so a loop
+  that is never lowered, as in a constant function or in a generate branch
+  that is not taken, has the error too.
   The initialization either assigns or declares: a
   declaration after an assignment, `i = 0, word_t k = 2`, is one error
   where the declaration starts, and is read as an `ERROR` node.

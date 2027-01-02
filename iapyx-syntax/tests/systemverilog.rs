@@ -10796,48 +10796,14 @@ fn a_for_header_groups_its_variables_by_the_type_before_them() {
         ]
     );
 
-    // What is no type with a declared name after it is the next variable,
-    // one whose initializer is missing as well. The parser reads a variable
-    // without an initializer, which elaboration reports (§12.7.1).
-    for (header, declarations) in [
-        (
-            "int i = 0, j",
-            vec![("int", vec![initialized("i", "0"), ("j".to_owned(), None)])],
-        ),
-        (
-            "int i = 0, b_t k",
-            vec![
-                ("int", vec![initialized("i", "0")]),
-                ("b_t", vec![("k".to_owned(), None)]),
-            ],
-        ),
-        (
-            "int i = 0, b_t k, m = 3",
-            vec![
-                ("int", vec![initialized("i", "0")]),
-                ("b_t", vec![("k".to_owned(), None), initialized("m", "3")]),
-            ],
-        ),
-        (
-            "var int i = 0, var b_t k = 2",
-            vec![
-                ("var int", vec![initialized("i", "0")]),
-                ("var b_t", vec![initialized("k", "2")]),
-            ],
-        ),
-    ] {
-        let source = format!("module m; initial for ({header}; i < 2; i++) ; endmodule");
-        let parsed = ok(&source);
-        let wanted: Vec<_> = declarations
-            .into_iter()
-            .map(|(ty, names)| (ty.to_owned(), names))
-            .collect();
-        assert_eq!(
-            header_declarations(&node(&parsed, FOR_SPEC)),
-            wanted,
-            "{source}"
-        );
-    }
+    let parsed = ok("module m; initial for (var int i = 0, var b_t k = 2; i < 2; i++) ; endmodule");
+    assert_eq!(
+        header_declarations(&node(&parsed, FOR_SPEC)),
+        [
+            ("var int".to_owned(), vec![initialized("i", "0")]),
+            ("var b_t".to_owned(), vec![initialized("k", "2")]),
+        ]
+    );
 
     // A header that assigns is as it was: each assignment a child of the
     // header, and no declaration.
@@ -10850,6 +10816,137 @@ fn a_for_header_groups_its_variables_by_the_type_before_them() {
         .map(|assign| assign.text().to_owned())
         .collect();
     assert_eq!(assigned, ["i = 0", "j = 1", "a[0] = 2", "p::v = 3", "i++"]);
+}
+
+/// A variable of a `for` header is `variable_identifier = expression` (IEEE
+/// 1800-2017 §12.7.1, Annex A.6.8 `for_variable_declaration`). Each name
+/// without its initializer is one error, at the name, in the first
+/// declaration and in a later one, for the first name of a type and for one
+/// that goes on with it. The parser reports it wherever the loop stands,
+/// because only some loops are lowered. The names after it, their types and
+/// the rest of the header are read in their places.
+#[test]
+fn a_name_without_an_initializer_in_a_for_header_is_one_error() {
+    let missing = |name: &str| (name.to_owned(), None);
+    // The header, the text from each name reported, and the declarations.
+    for (header, at, declarations) in [
+        ("int i", vec!["i;"], vec![("int", vec![missing("i")])]),
+        (
+            "var b_t k",
+            vec!["k;"],
+            vec![("var b_t", vec![missing("k")])],
+        ),
+        (
+            "int i = 0, j",
+            vec!["j;"],
+            vec![("int", vec![initialized("i", "0"), missing("j")])],
+        ),
+        (
+            "int i = 0, b_t k",
+            vec!["k;"],
+            vec![
+                ("int", vec![initialized("i", "0")]),
+                ("b_t", vec![missing("k")]),
+            ],
+        ),
+        (
+            "int i = 0, b_t k = 2, m",
+            vec!["m;"],
+            vec![
+                ("int", vec![initialized("i", "0")]),
+                ("b_t", vec![initialized("k", "2"), missing("m")]),
+            ],
+        ),
+        (
+            "int i = 0, b_t k, m = 3",
+            vec!["k, m"],
+            vec![
+                ("int", vec![initialized("i", "0")]),
+                ("b_t", vec![missing("k"), initialized("m", "3")]),
+            ],
+        ),
+        // Each name has its own error.
+        (
+            "int i, b_t k, m = 3, n, var bit c",
+            vec!["i, b_t", "k, m", "n, var", "c;"],
+            vec![
+                ("int", vec![missing("i")]),
+                (
+                    "b_t",
+                    vec![missing("k"), initialized("m", "3"), missing("n")],
+                ),
+                ("var bit", vec![missing("c")]),
+            ],
+        ),
+    ] {
+        let source = format!("module top; initial for ({header}; i < 2; i++) j = k; endmodule");
+        let parsed = round_trip(&source);
+        let wanted: String = at
+            .iter()
+            .map(|at| {
+                format!(
+                    "test.sv:1:{}: error: a variable declared in a `for` header requires an \
+                     initializer (IEEE 1800 §12.7.1)\n",
+                    position(&source, at).1
+                )
+            })
+            .collect();
+        assert_eq!(parsed.render("test.sv"), wanted, "{source}");
+        let spec = node(&parsed, FOR_SPEC);
+        let declarations: Vec<_> = declarations
+            .into_iter()
+            .map(|(ty, names)| (ty.to_owned(), names))
+            .collect();
+        assert_eq!(header_declarations(&spec), declarations, "{source}");
+        let kinds: Vec<_> = spec.children().map(|child| child.kind()).collect();
+        assert_eq!(
+            kinds[kinds.len() - 2..],
+            [EXPR, BLOCKING_ASSIGN],
+            "{source}"
+        );
+        let r#for = ast::ForStmt::cast(node(&parsed, FOR_STMT)).unwrap();
+        assert_eq!(r#for.body().unwrap().text(), "j = k;", "{source}");
+    }
+
+    // One error for a name that is wrong in another way too, and one for a
+    // declaration that follows an assignment. What is wrong after the `,`
+    // or the `;` is an error of its own.
+    for (header, errors) in [
+        (
+            "int k[2], m; i < 2; i++",
+            vec![("[2]", "takes no dimension"), ("m;", "an initializer")],
+        ),
+        ("int k = ; i < 2; i++", vec![("; i <", "")]),
+        (
+            "i = 0, b_t k, m; i < 2; i++",
+            vec![("b_t", "a declaration cannot follow an assignment")],
+        ),
+        (
+            "int k; i < ; i++",
+            vec![("k;", "an initializer"), ("; i++", "")],
+        ),
+    ] {
+        let source = format!("module top; initial for ({header}) ; endmodule");
+        let parsed = round_trip(&source);
+        let rendered = parsed.render("test.sv");
+        let lines: Vec<_> = rendered.lines().collect();
+        assert_eq!(lines.len(), errors.len(), "{source}\n{rendered}");
+        for (line, (at, message)) in lines.iter().zip(errors) {
+            let place = format!("test.sv:1:{}: error: ", position(&source, at).1);
+            assert!(
+                line.starts_with(&place) && line.contains(message),
+                "{source}\n{rendered}"
+            );
+        }
+    }
+
+    // Where the grammar makes the initializer optional it still is.
+    ok(concat!(
+        "module m; b_t k, n = 1; int i;\n",
+        "  initial begin b_t k, n = 1; automatic int j, l = 2; for (; i < 2; i++) ; end\n",
+        "  function automatic int f(); b_t k, n; return k; endfunction\n",
+        "endmodule\n",
+    ));
 }
 
 /// The initialization of a `for` header either assigns or declares (IEEE

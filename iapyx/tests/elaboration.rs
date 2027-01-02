@@ -32222,6 +32222,79 @@ fn a_later_declaration_of_a_for_header_requires_its_initializer() {
     );
 }
 
+/// The missing initializer of a variable of a `for` header is an error
+/// wherever the loop stands (IEEE 1800-2017 §12.7.1, Annex A.6.8), once: in
+/// a constant function, which runs the loop and decides what is generated,
+/// in a function nothing calls, and in a branch that is not generated. It
+/// was reported only where the loop was lowered, so the constant function
+/// below gave 0, the default of a `byte`, and generated `zero` without an
+/// error.
+#[test]
+fn a_for_header_requires_its_initializers_where_the_loop_is_not_lowered() {
+    let constant = |header: &str| {
+        systemverilog(&format!(
+            "module top;\n\
+             \x20 typedef byte b_t;\n\
+             \x20 function automatic int f();\n\
+             \x20   for ({header}; i < 1; i++)\n\
+             \x20     return int'(k);\n\
+             \x20   return -1;\n\
+             \x20 endfunction\n\
+             \x20 localparam int P = f();\n\
+             \x20 if (P == 0) begin : zero wire hit; end\n\
+             \x20 if (P == 2) begin : two wire hit; end\n\
+             endmodule\n"
+        ))
+    };
+    let missing = |place: &str| {
+        format!(
+            "top.sv:{place}: a variable declared in a `for` header requires an initializer \
+             (IEEE 1800 §12.7.1)"
+        )
+    };
+    for (header, place) in [
+        ("int i = 0, b_t k", "4:25"),
+        ("int i = 0, b_t k = 2, m", "4:32"),
+        ("b_t k, int i = 0", "4:14"),
+    ] {
+        let found = constant(header);
+        assert_eq!(
+            problems(&found, Severity::Error),
+            [missing(place)],
+            "{header}\n{}",
+            found.render()
+        );
+    }
+    let found = constant("int i = 0, b_t k = 2");
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert_eq!(value_of(&found, "top.P"), Some(Const::int(2, 32, true)));
+
+    let loop_in = |before: &str, after: &str| {
+        systemverilog(&format!(
+            "module top;\n\
+             \x20 typedef byte b_t;\n\
+             \x20 {before}\n\
+             \x20   for (int i = 0, b_t k = 2, m; i < 1; i++) ;\n\
+             \x20 {after}\n\
+             endmodule\n"
+        ))
+    };
+    for (before, after) in [
+        ("if (0) begin : off initial", "end"),
+        ("function automatic void unused();", "endfunction"),
+        ("task automatic unused();", "endtask"),
+        ("initial", ""),
+    ] {
+        let found = loop_in(before, after);
+        assert_eq!(
+            problems(&found, Severity::Error),
+            [missing("4:32")],
+            "{before}\n{}",
+            found.render()
+        );
+    }
+}
+
 /// The initialization of a `for` header either assigns or declares (IEEE
 /// 1800-2017 Annex A.6.8 `for_initialization`). A declaration after an
 /// assignment is the parser's one error, where the declaration starts, and

@@ -217,3 +217,114 @@ fn a_dimension_after_a_name_in_a_for_header_is_refused_as_the_references_refuse_
         }
     }
 }
+
+/// A variable of a `for` header is `variable_identifier = expression` (IEEE
+/// 1800-2017 §12.7.1, Annex A.6.8 `for_variable_declaration`), so a name
+/// without its initializer is an error, in the first declaration and in a
+/// later one, and for a name that goes on with the type before it. Both
+/// references refuse each header, in an `initial`, in a constant function
+/// and in a branch that is not generated; Verilator 5.054 names the token
+/// where the `=` is missing, and the error here is at the name before it.
+/// With the initializer the header is read here and by Verilator.
+#[test]
+fn a_missing_initializer_in_a_for_header_is_refused_as_the_references_refuse_it() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "for-header-initializers");
+    let path = work.path().join("top.sv");
+    let initial = |header: &str| {
+        format!(
+            "module top;\n\
+             \x20 typedef byte b_t;\n\
+             \x20 initial for ({header}; i < 1; i++) $display(\"%0d\", i);\n\
+             endmodule\n"
+        )
+    };
+    let constant = |header: &str| {
+        format!(
+            "module top;\n\
+             \x20 typedef byte b_t;\n\
+             \x20 function automatic int f();\n\
+             \x20   for ({header}; i < 1; i++) return int'(k);\n\
+             \x20   return -1;\n\
+             \x20 endfunction\n\
+             \x20 localparam int P = f();\n\
+             \x20 if (P == 0) begin : zero wire hit; end\n\
+             \x20 if (P == 2) begin : two wire hit; end\n\
+             endmodule\n"
+        )
+    };
+    let inactive = |header: &str| {
+        format!(
+            "module top;\n\
+             \x20 typedef byte b_t;\n\
+             \x20 if (0) begin : off\n\
+             \x20   initial for ({header}; i < 1; i++) ;\n\
+             \x20 end\n\
+             endmodule\n"
+        )
+    };
+    // The program, the text from the name without an initializer, and the
+    // program with it.
+    for (program, name, control) in [
+        (initial("int i"), "i; i <", initial("int i = 0")),
+        (
+            initial("int i = 0, b_t k"),
+            "k; i <",
+            initial("int i = 0, b_t k = 2"),
+        ),
+        (
+            initial("int i = 0, b_t k = 2, m"),
+            "m; i <",
+            initial("int i = 0, b_t k = 2, m = 3"),
+        ),
+        (
+            initial("b_t k, int i = 0"),
+            "k, int",
+            initial("b_t k = 2, int i = 0"),
+        ),
+        (
+            constant("int i = 0, b_t k"),
+            "k; i <",
+            constant("int i = 0, b_t k = 2"),
+        ),
+        (
+            inactive("int i = 0, b_t k"),
+            "k; i <",
+            inactive("int i = 0, b_t k = 2"),
+        ),
+    ] {
+        let at = program.find(name).expect("the name is in the program");
+        assert_eq!(
+            Language::SystemVerilog.parse(&program).render("top.sv"),
+            format!(
+                "top.sv:{}: error: a variable declared in a `for` header requires an \
+                 initializer (IEEE 1800 §12.7.1)\n",
+                line_column(&program, at)
+            ),
+            "{program}"
+        );
+        if let Err(error) = ours(&control, Language::SystemVerilog) {
+            panic!("{control}{error}");
+        }
+        for (program, valid) in [(&program, false), (&control, true)] {
+            fs::write(&path, program).expect("the source");
+            for (simulator, _, version) in &references {
+                let (accepted, stderr) = read_by(simulator, Language::SystemVerilog, &path);
+                if *simulator == "iverilog" {
+                    // It reads one variable alone, and refuses each header
+                    // that declares a second.
+                    let one = !program.contains("b_t k");
+                    assert_eq!(accepted, valid && one, "{version}: {program}{stderr}");
+                } else {
+                    assert_eq!(accepted, valid, "{version}: {program}{stderr}");
+                    // The token after the name, which is one letter.
+                    let next = line_column(program, at + 1);
+                    assert!(
+                        valid || stderr.contains(&format!("top.sv:{next}: syntax error")),
+                        "{version}: {program}{stderr}"
+                    );
+                }
+            }
+        }
+    }
+}

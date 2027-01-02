@@ -15,6 +15,7 @@ use alloc::format;
 
 use crate::diagnostics::Diagnostic;
 use crate::syntax_kind::SyntaxKind::{self, *};
+use crate::text::TextRange;
 
 use super::{is_compound_assignment, ConcatContext, Event, ExprContext, Parser, PathStart};
 
@@ -743,9 +744,9 @@ impl<'s> Parser<'s> {
     /// The data declaration without the `;` that ends it. A `var` may
     /// stand without a data type, which is then implicit (§A.2.1.1
     /// `var_data_type`), in a body. The header of a `for` requires a data
-    /// type and an expression for the initializer, gives its names no
-    /// dimensions, and its list of names ends before a comma that the next
-    /// declaration of the header follows (§12.7.1, Annex A.6.8).
+    /// type, and an expression as the initializer of each name, gives its
+    /// names no dimensions, and its list of names ends before a comma that
+    /// the next declaration of the header follows (§12.7.1, Annex A.6.8).
     pub(super) fn sv_data_declaration_body(&mut self, in_body: bool) {
         let mut var = false;
         while self.at_any(&[KW_const, KW_var]) || self.kind().is_lifetime() {
@@ -761,8 +762,7 @@ impl<'s> Parser<'s> {
             self.decl_items(Self::variable_initializer);
         } else {
             self.decl_items_until(
-                Self::for_variable_dimensions,
-                Self::expr,
+                Self::for_variable_initializer,
                 Self::at_comma_before_for_variable_declaration,
             );
         }
@@ -1853,6 +1853,29 @@ impl<'s> Parser<'s> {
         let declares = self.at_for_variable_declaration();
         self.pos = saved;
         declares
+    }
+
+    /// What follows `name` in a `for_variable_declaration`: `= expression`
+    /// (§A.6.8). A name without it is reported here, and not where the loop
+    /// is lowered, because a constant function runs the loop without
+    /// lowering it and a generate branch that is not taken does neither. At
+    /// the `,` or the `;` only the initializer is missing, so what a later
+    /// name or the condition gets wrong is reported too, unless the header
+    /// had its error before this name.
+    fn for_variable_initializer(&mut self, name: TextRange) {
+        let reported = self.suppress;
+        self.for_variable_dimensions();
+        if self.eat(EQ) {
+            self.expr();
+            return;
+        }
+        self.error_at(
+            name,
+            "a variable declared in a `for` header requires an initializer (IEEE 1800 §12.7.1)",
+        );
+        if !reported && self.at_any(&[COMMA, SEMI]) {
+            self.reset_suppress();
+        }
     }
 
     /// A `for_variable_declaration` is `variable_identifier = expression`

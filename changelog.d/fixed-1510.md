@@ -9,6 +9,10 @@
   starts, where it was several. A dimension after the name of a variable
   in the header, `for (int a[2] = b; ...)`, is an error, as Annex A.6.8
   derives none: it was accepted.
+- A variable of a `for` header without an initializer, `for (int i; ...)`,
+  is an error wherever the loop stands. It was accepted in a constant
+  function, where the variable started at the default of its type, and in a
+  generate branch that is not taken.
 - A file with many selects or dimensions that nothing closes is read in
   time linear in its length: looking past the brackets started over at
   each token.

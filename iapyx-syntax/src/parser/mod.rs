@@ -1858,8 +1858,12 @@ impl<'s> Parser<'s> {
     /// (§A.2.1.2 `list_of_variable_identifiers`).
     fn decl_items(&mut self, initializer: fn(&mut Self)) {
         self.decl_items_until(
-            Self::name_dimensions,
-            initializer,
+            |parser, _| {
+                parser.name_dimensions();
+                if parser.eat(EQ) {
+                    initializer(parser);
+                }
+            },
             Self::at_comma_before_type_keyword,
         );
     }
@@ -1883,15 +1887,15 @@ impl<'s> Parser<'s> {
         self.is_sv() && (self.nth(1) == KW_var || self.nth(1).is_data_type_keyword())
     }
 
-    /// The name list of a declaration: after each name `dimensions` reads
-    /// what stands in brackets, and the list ends before a comma that
-    /// `ends_list` says another declaration follows. The header of a `for`
-    /// gives its names no dimensions, and tells the next declaration from
-    /// the next name by more than a keyword (§A.6.8).
+    /// The name list of a declaration: `after_name` reads the dimensions and
+    /// the initializer of each name, whose range it is given, and the list
+    /// ends before a comma that `ends_list` says another declaration
+    /// follows. The header of a `for` gives its names no dimensions,
+    /// requires their initializers, and tells the next declaration from the
+    /// next name by more than a keyword (§A.6.8).
     fn decl_items_until(
         &mut self,
-        dimensions: fn(&mut Self),
-        initializer: fn(&mut Self),
+        after_name: impl Fn(&mut Self, TextRange),
         ends_list: fn(&mut Self) -> bool,
     ) {
         loop {
@@ -1899,11 +1903,9 @@ impl<'s> Parser<'s> {
             let item = self.start(DECL_ITEM);
             self.operand_attributes();
             if self.at_any(&[IDENT, ESCAPED_IDENT]) {
+                let name = self.range();
                 self.name();
-                dimensions(self);
-                if self.eat(EQ) {
-                    initializer(self);
-                }
+                after_name(self, name);
                 self.complete(item);
             } else {
                 self.error("expected a name");
