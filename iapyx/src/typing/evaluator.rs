@@ -182,10 +182,21 @@ pub(crate) enum OperandState {
     /// whose operands hold no bit, which a stream around it ignores alike
     /// (§11.4.14.1).
     Ignored,
-    /// A streaming concatenation with an unread dynamically sized operand
-    /// (§11.4.14). Its vector type accounts for only the known parts, so
-    /// a cast or an enclosing stream cannot use it as the full width.
-    IncompleteStream,
+    /// A streaming concatenation with an operand whose size no type gives
+    /// and whose value was not read (§11.4.14), or that operand under a
+    /// `with` range (§11.4.14.4). The vector type of the stream lacks it, so
+    /// a cast or an enclosing stream takes what is known of the width here.
+    OpenStream(StreamWidth),
+}
+
+/// What is known of the number of bits a stream holds before its operands
+/// are read (IEEE 1800-2017 §11.4.14): `least` bits, and any whole number of
+/// times `step` bits more. The width is exact where `step` is zero. Both are
+/// past the widest value there is long before they are past 32 bits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct StreamWidth {
+    pub least: u32,
+    pub step: u32,
 }
 
 /// What an expression is: its self-determined type, and its value when it
@@ -236,7 +247,7 @@ impl Evaluated {
     pub(crate) fn operand_two_state(&self) -> bool {
         let known = self.value.as_ref().is_none_or(|value| !value.is_unknown());
         match self.state {
-            OperandState::Typed | OperandState::IncompleteStream => {
+            OperandState::Typed | OperandState::OpenStream(_) => {
                 self.ty.is_integral() && self.ty.is_two_state() && known
             }
             OperandState::Literal => known,
@@ -861,7 +872,8 @@ impl<'a> Evaluator<'a> {
     /// The self-determined type of `expr`: its bit length and signedness,
     /// or `real`, or `string` (IEEE 1364-2005 §5.4.1, Table 5-22; IEEE
     /// 1800-2017 §11.6.1, Table 11-21). The expression need not be constant.
-    /// [`DataType::Error`] when it reports a diagnostic.
+    /// [`DataType::Error`] when it reports a diagnostic, but for a legal cast
+    /// whose value iapyx does not give: the cast writes its type.
     pub fn type_of(&mut self, expr: &SyntaxNode) -> DataType {
         let met = self.diags.undetermined_met();
         let ty = self.query(|this| this.eval(expr, SELF, false).ty);

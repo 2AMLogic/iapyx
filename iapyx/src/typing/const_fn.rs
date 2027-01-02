@@ -914,9 +914,15 @@ impl<'a> Evaluator<'a> {
         // parentheses writes no array, and is not checked for the one it
         // would write.
         let pops = self.pops.take();
+        let unread = self.diags.unread_values_met();
         let operand = self.eval(node, SELF, false);
         self.pops = pops;
         self.initializer_calls = initializer_calls;
+        // No read of a value follows, so what was reported for want of one
+        // is final.
+        if self.diags.unread_values_met() != unread {
+            return Self::poison();
+        }
         if self.in_elaboration_constant
             && operand.ty != DataType::Error
             && !self.check_call_bodies(validate::typed_call_tree(node, self.scope, None, true))
@@ -4435,7 +4441,12 @@ impl Frame<'_> {
             })
             .value
         };
+        let errors = evaluator.diags.error_count();
         let Some(selected) = value(evaluator, &selector) else {
+            // What kept the selector from having a value is the one report.
+            if evaluator.diags.error_count() != errors {
+                return Err(());
+            }
             return report(
                 evaluator,
                 selector.text_range(),

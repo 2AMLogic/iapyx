@@ -321,6 +321,7 @@ fn a_bit_stream_cast_that_cannot_fit_is_rejected() {
         format!(
             "module top;
   typedef byte b_t[4];
+  string s; byte a[4]; int i;
   localparam int P = $bits(b_t'({operand}));
 endmodule\n",
         )
@@ -340,8 +341,15 @@ endmodule\n",
             "4:22",
         ),
         // A type query still checks a stream of known width.
-        (queried("{>>{16'h1234}}"), "3:28"),
-        (queried("{>>{64'h1234}}"), "3:28"),
+        (queried("{>>{16'h1234}}"), "4:28"),
+        (queried("{>>{64'h1234}}"), "4:28"),
+        // More bits are known than the target holds, whatever `s` adds.
+        (queried("{>>{64'h0, s}}"), "4:28"),
+        (queried("{>>{16'h0, {>>{32'h0, s}}}}"), "4:28"),
+        // One element, as the select `a[0]` gives.
+        (queried("{>>{a with [0]}}"), "4:28"),
+        (queried("{>>{a with [i]}}"), "4:28"),
+        (queried("{>>{a[0]}}"), "4:28"),
         // The conditional types both arms before reading the selected one.
         (
             "module top;
@@ -369,8 +377,128 @@ endmodule\n"
         );
         assert!(!run.stderr.contains(" [typing]"), "{}", run.stderr);
     }
-    sources.write("fits.sv", &queried("{>>{32'h1234}}"));
-    assert_only_the_cast_is_unsupported(&sources, "fits.sv", "3:28");
+    for operand in [
+        "{>>{32'h1234}}",
+        "{>>{s}}",
+        "{>>{16'h0, s}}",
+        "{>>{a with [0:3]}}",
+        "{>>{a with [0:i]}}",
+    ] {
+        sources.write("fits.sv", &queried(operand));
+        assert_only_the_cast_is_unsupported(&sources, "fits.sv", "4:28");
+    }
+}
+
+/// A module with a cast of the call `g()` in a constant expression, where
+/// `g` returns `value` of type `ty`. The declaration stands on line 8.
+fn operand_call_module(ty: &str, value: &str, declaration: &str) -> String {
+    format!(
+        "module top;
+  typedef byte b_t[4];
+  int runtime_value;
+  function automatic {ty} g();
+    return {value};
+  endfunction
+  localparam b_t z = '{{1, 2, 3, 4}};
+  {declaration}
+endmodule\n",
+    )
+}
+
+/// An operator types its operands before it reads them. What the value of a
+/// cast shows is reported all the same: the size of a string that does not
+/// fit and a read that is no constant are errors of the source, and the
+/// cast is unsupported only where nothing else is wrong with it.
+#[test]
+fn a_bit_stream_cast_under_an_operator_reports_what_its_value_shows() {
+    let sources = Sources::new("bit-stream-cast-operators");
+    for (declaration, column) in [
+        ("localparam b_t X = 1 ? b_t'(g()) : z;", 26),
+        ("localparam b_t X = 0 ? z : b_t'(g());", 30),
+        ("localparam b_t X = 1'bx ? z : b_t'(g());", 33),
+        ("localparam int X = b_t'(g()) == z;", 22),
+        ("localparam int X = z !== b_t'(g());", 28),
+        // The type of the parameter is read first, and its value after it.
+        ("localparam X = b_t'(g()) == z;", 18),
+        ("localparam int X = (1 ? b_t'(g()) : z) == z;", 27),
+        ("localparam b_t X = (z : b_t'(g()) : z);", 27),
+        ("localparam int X = 1 inside {b_t'(g())};", 32),
+        ("localparam int X = b_t'(g()).sum();", 22),
+        ("localparam int X = {>>{b_t'(g())}};", 26),
+        ("if (b_t'(g()) == z) begin : named wire w; end", 7),
+        (
+            "function automatic int f(); b_t y; b_t b = 1 ? b_t'(g()) : y; return b[0]; \
+             endfunction localparam int X = f();",
+            50,
+        ),
+        (
+            "function automatic int f(); case (b_t'(g()) == z) 1: return 1; \
+             default: return 0; endcase endfunction localparam int X = f();",
+            37,
+        ),
+    ] {
+        let rejected = |source: String, start: &str| {
+            let run = sources.write("cast.sv", &source).iapyx(&["cast.sv"]);
+            assert_eq!(run.status, REJECTED, "{source}{}", run.stderr);
+            assert_eq!(run.lines().len(), 1, "{source}{}", run.stderr);
+            assert!(
+                run.stderr.starts_with(&format!("cast.sv:{start}")),
+                "{source}{}",
+                run.stderr
+            );
+        };
+        rejected(
+            operand_call_module("string", "\"abc\"", declaration),
+            &format!("8:{column}: error: a value cannot be cast to"),
+        );
+        rejected(
+            operand_call_module("int", "runtime_value", declaration),
+            "5:12: error: `runtime_value` is a variable",
+        );
+        for (ty, value) in [("string", "\"abcd\""), ("int", "42")] {
+            sources.write("fits.sv", &operand_call_module(ty, value, declaration));
+            assert_only_the_cast_is_unsupported(&sources, "fits.sv", &format!("8:{column}"));
+        }
+    }
+}
+
+/// A cast that is typed and not run stays unsupported, and the string it
+/// would read is not counted: its function does not run. An error of the
+/// source in the same expression is the one report.
+#[test]
+fn a_bit_stream_cast_that_is_not_run_reads_no_operand() {
+    let sources = Sources::new("bit-stream-cast-unread");
+    for (declaration, location) in [
+        ("localparam b_t X = 1 ? z : b_t'(g());", "8:30"),
+        ("localparam int X = 1 || b_t'(g()) == z;", "8:27"),
+        ("localparam int X = $bits(b_t'(g()));", "8:28"),
+        ("localparam int X = $bits(1 ? b_t'(g()) : z);", "8:32"),
+    ] {
+        for value in ["\"abc\"", "\"abcd\""] {
+            sources.write(
+                "cast.sv",
+                &operand_call_module("string", value, declaration),
+            );
+            assert_only_the_cast_is_unsupported(&sources, "cast.sv", location);
+        }
+    }
+    for (declaration, location) in [
+        // The body of `g` is checked, though the arm is not selected.
+        ("localparam b_t X = 1 ? z : b_t'(g());", "5:12"),
+        // No operator takes an array and an integer.
+        ("localparam int X = b_t'(g()) + 1;", "8:22"),
+    ] {
+        let source = operand_call_module("int", "runtime_value", declaration);
+        let run = sources.write("cast.sv", &source).iapyx(&["cast.sv"]);
+        assert_eq!(run.status, REJECTED, "{source}{}", run.stderr);
+        assert_eq!(run.lines().len(), 1, "{source}{}", run.stderr);
+        assert!(
+            run.stderr
+                .starts_with(&format!("cast.sv:{location}: error: ")),
+            "{source}{}",
+            run.stderr
+        );
+    }
 }
 
 /// The return type of `g` supplies the width in both forms. A constant

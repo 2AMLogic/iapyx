@@ -1514,8 +1514,12 @@ fn bit_stream_casts_take_the_size_of_a_stream_from_its_value() {
 #[test]
 fn a_bit_stream_cast_checks_known_widths_without_reading_operands() {
     let scope = scope_of_sv(&format!(
-        "{STREAM_TARGETS} string s; shortint h; \
+        "{STREAM_TARGETS} string s; shortint h; int i; byte a[4]; byte more[]; int words[]; \
+         byte list[$]; localparam int LAST = 3; \
+         typedef byte triple_t[3]; typedef bit [3:0] nibbles_t[3]; \
+         typedef bit [3:0] many_nibbles_t[]; \
          function automatic string unread(); return s; endfunction \
+         function automatic int place(); return i; endfunction \
          function automatic shortint half(); return h; endfunction"
     ));
     for expression in [
@@ -1527,13 +1531,33 @@ fn a_bit_stream_cast_checks_known_widths_without_reading_operands() {
         "b_t'({>>{h, ({<<{unread()}})}})",
         "b_t'({>>{h, ({<<{half()}})}})",
         "b_t'({>>{32'h1234, {>>{EMPTY}}}})",
+        // What the string adds can make up the difference.
+        "b_t'({>>{16'h1234, s}})",
+        "b_t'({>>{8'h12, ({<<{8'h34, s}})}})",
+        "b_t'({>>{32'h1234, s}})",
+        "d_t'({>>{64'h1234, s}})",
+        "triple_t'({>>{more}})",
+        "b_t'({>>{words}})",
+        // Nibbles take the bytes of a string in pairs.
+        "many_nibbles_t'({>>{4'h1, s}})",
+        // A range names as many elements as its constant bounds say.
+        "b_t'({>>{a with [0:3]}})",
+        "b_t'({>>{a with [0:LAST]}})",
+        "b_t'({>>{a with [LAST-:4]}})",
+        "b_t'({>>{more with [i+:LAST + 1]}})",
+        "b_t'({>>{({>>{a with [0:1]}}), a with [2:3]}})",
+        // The other bounds are not read, and no call in one is run.
+        "b_t'({>>{a with [0:i]}})",
+        "b_t'({>>{a with [0:place()]}})",
+        "b_t'({>>{a with [0+:i]}})",
+        "b_t'({>>{32'h1234, list with [i:0]}})",
+        "b_t'({>>{32'h1234, list with [1:0]}})",
+        "b_t'({>>{32'h1234, a with [0+:0]}})",
     ] {
         let mut diagnostics = Diagnostics::new();
-        assert_eq!(
-            typed_sv_diags(&scope, expression, &mut diagnostics),
-            DataType::Error,
-            "{expression}"
-        );
+        // The cast writes its type, which an operator around it reads.
+        let ty = typed_sv_diags(&scope, expression, &mut diagnostics);
+        assert!(ty.is_aggregate(), "{expression}: {ty}");
         assert!(
             diagnostics.errors().is_empty(),
             "{expression}: {diagnostics:?}"
@@ -1557,6 +1581,27 @@ fn a_bit_stream_cast_checks_known_widths_without_reading_operands() {
         "w_t'({>>{({<<{h}})}})",
         // The empty stream's placeholder bit cannot supply the flag.
         "flagged_t'({>>{EMPTY}})",
+        // More bits are known than the destination holds.
+        "b_t'({>>{64'h0, s}})",
+        "b_t'({>>{16'h0, {>>{32'h0, s}}}})",
+        "b_t'({>>{40'h0, more}})",
+        "b_t'({>>{32'h0, a with [0:i]}})",
+        // No number of elements makes up the difference.
+        "b_t'({>>{4'h0, s}})",
+        "nibbles_t'(s)",
+        "triple_t'({>>{words}})",
+        "w_t'({>>{16'h0, words}})",
+        "flagged_t'(s)",
+        // A range gives the elements it names, and one index gives one.
+        "b_t'({>>{a with [0]}})",
+        "b_t'({>>{a with [i]}})",
+        "b_t'({>>{a with [place()]}})",
+        "b_t'({>>{a with [1:LAST]}})",
+        "b_t'({>>{more with [i+:2]}})",
+        "b_t'({>>{8'h0, {>>{a with [0:1]}}}})",
+        "b_t'({>>{a with [0+:0]}})",
+        "b_t'({>>{list with [1:0]}})",
+        "b_t'({>>{list with [0:7]}})",
     ] {
         let mut diagnostics = Diagnostics::new();
         assert_eq!(
@@ -1576,6 +1621,37 @@ fn a_bit_stream_cast_checks_known_widths_without_reading_operands() {
             "{error:?}"
         );
         assert_eq!(reported_text(expression, error.range), expression);
+    }
+}
+
+/// The value of a cast is read after its type, and replaces what its type
+/// reported: one report is left, of the size the value has (§6.24.3).
+#[test]
+fn a_bit_stream_cast_typed_before_its_value_is_reported_once() {
+    let scope = scope_of_sv(&format!(
+        "{STREAM_TARGETS} localparam b_t z = '{{1, 2, 3, 4}};"
+    ));
+    let read = |expression: &str| {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(eval_sv_diags(&scope, expression, &mut diagnostics), None);
+        diagnostics
+    };
+    for count in [3, 4] {
+        for around in ["@ == z", "1 ? @ : z", "(1 ? @ : z) === z", "!(z != @)"] {
+            let cast = format!("b_t'(text({count}))");
+            let expression = around.replace('@', &cast);
+            let diagnostics = read(&expression);
+            let (reports, others) = if count == 4 {
+                (diagnostics.unsupported_constructs(), diagnostics.errors())
+            } else {
+                (diagnostics.errors(), diagnostics.unsupported_constructs())
+            };
+            let [report] = reports else {
+                panic!("{expression}: {diagnostics:?}");
+            };
+            assert!(others.is_empty(), "{expression}: {diagnostics:?}");
+            assert_eq!(reported_text(&expression, report.range), cast);
+        }
     }
 }
 

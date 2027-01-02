@@ -34,6 +34,11 @@ pub struct Diagnostics {
     /// How often such a read was met, a repeated one included.
     undetermined_met: usize,
     unsupported: Vec<Diagnostic>,
+    /// The constructs reported by [`Self::unread_value`], each one of
+    /// `unsupported` as well.
+    unread_values: Vec<Diagnostic>,
+    /// How often such a construct was met, a repeated one included.
+    unread_values_met: usize,
 }
 
 impl Diagnostics {
@@ -113,10 +118,49 @@ impl Diagnostics {
     /// Reports a construct iapyx does not read yet, in the words a reader
     /// finds it: ``unsupported(range, "a streaming concatenation")``.
     pub fn unsupported(&mut self, range: TextRange, construct: impl Into<String>) {
-        self.unsupported.push(Diagnostic::error(
-            range,
-            format!("{} is not supported yet", construct.into()),
-        ));
+        self.unsupported
+            .push(Self::not_supported(range, &construct.into()));
+    }
+
+    /// Reports a construct whose type is known and whose value iapyx does
+    /// not give, met where only the type was read. An operator types its
+    /// operands before it reads their values, so the report is not final:
+    /// [`Self::reading_value`] withdraws it, and the read of the value says
+    /// what is wrong. Typed twice, the construct is reported once.
+    pub(super) fn unread_value(&mut self, range: TextRange, construct: &str) {
+        self.unread_values_met += 1;
+        let report = Self::not_supported(range, construct);
+        if !self.unread_values.contains(&report) {
+            self.unsupported.push(report.clone());
+            self.unread_values.push(report);
+        }
+    }
+
+    /// Withdraws the report [`Self::unread_value`] made of a construct whose
+    /// value is now read.
+    pub(super) fn reading_value(&mut self, range: TextRange, construct: &str) {
+        let report = Self::not_supported(range, construct);
+        if let Some(known) = self.unread_values.iter().position(|known| *known == report) {
+            self.unread_values.remove(known);
+            if let Some(known) = self.unsupported.iter().position(|known| *known == report) {
+                self.unsupported.remove(known);
+            }
+        }
+    }
+
+    /// Whether `report` was made by [`Self::unread_value`] and no read of the
+    /// value followed.
+    pub(crate) fn is_unread_value(&self, report: &Diagnostic) -> bool {
+        self.unread_values.contains(report)
+    }
+
+    /// How often [`Self::unread_value`] has been called so far.
+    pub(super) fn unread_values_met(&self) -> usize {
+        self.unread_values_met
+    }
+
+    fn not_supported(range: TextRange, construct: &str) -> Diagnostic {
+        Diagnostic::error(range, format!("{construct} is not supported yet"))
     }
 
     pub fn has_errors(&self) -> bool {
@@ -124,9 +168,11 @@ impl Diagnostics {
     }
 
     /// How many errors evaluation has encountered, including repeated reads.
+    /// A value that was not read yet is none: its type is known, and the
+    /// evaluation goes on to read it.
     pub(crate) fn error_count(&self) -> usize {
         self.errors.len()
-            + self.unsupported.len()
+            + (self.unsupported.len() - self.unread_values.len())
             + (self.undetermined_met - self.undetermined.len())
     }
 
@@ -193,11 +239,19 @@ impl Diagnostics {
         other
             .undetermined
             .retain(|error| !self.is_undetermined_read(error));
+        other.unsupported.retain(|report| {
+            !(other.unread_values.contains(report) && self.unread_values.contains(report))
+        });
+        other
+            .unread_values
+            .retain(|report| !self.unread_values.contains(report));
         self.errors.append(&mut other.errors);
         self.declared_twice.append(&mut other.declared_twice);
         self.undetermined.append(&mut other.undetermined);
         self.undetermined_met += other.undetermined_met;
         self.unsupported.append(&mut other.unsupported);
+        self.unread_values.append(&mut other.unread_values);
+        self.unread_values_met += other.unread_values_met;
     }
 }
 
@@ -237,6 +291,33 @@ mod tests {
         more.error(TextRange::at(0, 1), "first");
         diagnostics.extend(more);
         assert_eq!(diagnostics.all().len(), 3);
+    }
+
+    #[test]
+    fn the_report_of_an_unread_value_is_withdrawn_when_it_is_read() {
+        let (first, second) = (TextRange::at(2, 4), TextRange::at(8, 3));
+        let mut diagnostics = Diagnostics::new();
+        diagnostics.unread_value(first, "a cast");
+        diagnostics.unread_value(first, "a cast");
+        let mut more = Diagnostics::new();
+        more.unread_value(first, "a cast");
+        more.unread_value(second, "a cast");
+        diagnostics.extend(more);
+        assert_eq!(diagnostics.unread_values_met(), 4);
+        assert_eq!(diagnostics.unsupported_constructs().len(), 2);
+        assert!(diagnostics.has_errors());
+        assert_eq!(diagnostics.error_count(), 0);
+        diagnostics.reading_value(first, "a cast");
+        let [left] = diagnostics.unsupported_constructs() else {
+            panic!("{diagnostics:?}");
+        };
+        assert_eq!(left.range, second);
+        assert!(diagnostics.is_unread_value(left));
+        // A final report is not withdrawn.
+        diagnostics.unsupported(first, "a cast");
+        diagnostics.reading_value(first, "a cast");
+        assert_eq!(diagnostics.unsupported_constructs().len(), 2);
+        assert_eq!(diagnostics.error_count(), 1);
     }
 
     #[test]

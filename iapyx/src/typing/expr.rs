@@ -2468,7 +2468,10 @@ impl Evaluator<'_> {
     }
 
     /// Read a declaration-time value with the diagnostics kept apart.
-    fn probe<T>(&mut self, read: impl FnOnce(&mut Evaluator<'_>) -> T) -> (T, Diagnostics) {
+    pub(super) fn probe<T>(
+        &mut self,
+        read: impl FnOnce(&mut Evaluator<'_>) -> T,
+    ) -> (T, Diagnostics) {
         let mut diagnostics = Diagnostics::new();
         let mut probe = self.in_constant_scope();
         probe.value_probe = Some(ValueProbe::DeclarationConstant);
