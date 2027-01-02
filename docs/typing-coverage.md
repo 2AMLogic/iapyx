@@ -959,17 +959,22 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - and `void'`, which reads its operand and gives no value, as a function declared `void` does, so a value of that type gives no other type a value;
 - a cast stands before the member, the method call or the select of a `primary`, `e_t'(2).name()` and `string'(S).len()` (Annex A.8.1), which are read as on any other value
 - A fixed-size bit-stream cast (§6.24.3) from an integral value requires an equal number of bits in the target. Every array element and struct member must have a bit-stream type.
+- A target with a dynamically sized part (§6.24.3) takes the bits of its fixed-size parts first. Its first dynamic array, queue or string, which the cast reads as a dynamic array of bytes, takes what they leave in whole elements, and the ones after it stay empty. A stream too short for the fixed-size parts, or one that leaves part of an element, is an error at the cast.
+- An associative array is illegal as the target of a bit-stream cast, alone or as a part of one (§6.24.3).
+- A string operand gives eight bits for each character of its value, and a streaming concatenation the bits its value holds, none where its operands are empty. Until a value gives the size there is no difference to report.
 
 **What is not done**
 
 - A `bit-stream cast from an integral value` to an unpacked array or struct (§6.24.3). For a fixed-size target of the same width, the evaluator reports the cast as unsupported and gives no value.
+- A `bit-stream cast to a dynamic array`, a `bit-stream cast to a queue` and a `bit-stream cast to a struct with a dynamically sized member` (§6.24.3). Where the stream fits the target, the evaluator reports the cast as unsupported and gives no value.
+- A `bit-stream cast from a string` to an unpacked array or struct (§6.24.3). Where the bits of its value fit the target, or it has no value to count them from, the evaluator reports the cast as unsupported and gives no value.
 - A `bit-stream cast` of an unpacked array or struct to an integral type (§6.24.3).
 
 **Implemented by**
 
 - `cast`
-- `is_bit_stream`
-- `stream_slice_bits`
+- `stream_target`
+- `StreamTarget::takes`
 - `cast_type`
 - `cast_size_written`
 - `cast_width`
@@ -982,8 +987,16 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - `tests/typing_sv.rs::casts_convert_to_the_cast_type`
 - `tests/typing_sv.rs::bit_stream_casts_from_integral_values_to_unpacked_types_are_reported`
 - `tests/typing_sv.rs::invalid_casts_to_unpacked_types_are_language_errors`
+- `tests/typing_sv.rs::bit_stream_casts_to_dynamically_sized_types_are_reported`
+- `tests/typing_sv.rs::bit_stream_casts_from_strings_are_reported`
+- `tests/typing_sv.rs::bit_stream_casts_take_the_size_of_a_stream_from_its_value`
+- `tests/typing_sv.rs::bit_stream_casts_that_cannot_fit_are_language_errors`
+- `tests/typing_sv.rs::a_bit_stream_cast_of_an_unknown_size_is_reported_as_unsupported`
 - `tests/typing_sv.rs::casting_an_aggregate_is_reported`
 - `tests/cli.rs::a_bit_stream_cast_to_an_unpacked_type_reports_only_the_cast`
+- `tests/cli.rs::a_bit_stream_cast_of_a_dynamic_size_reports_only_the_cast`
+- `tests/cli.rs::a_bit_stream_cast_that_cannot_fit_is_rejected`
+- `tests/cli.rs::a_string_cast_to_an_integral_type_is_accepted`
 - `tests/typing_sv.rs::the_size_of_a_size_cast_is_a_constant_expression`
 - `tests/typing_sv.rs::a_string_cast_to_an_integral_type_keeps_its_low_bytes`
 - `tests/typing_sv.rs::a_cast_to_a_real_reads_the_known_bits_and_the_bytes_of_a_string`

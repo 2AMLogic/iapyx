@@ -1348,6 +1348,245 @@ fn invalid_casts_to_unpacked_types_are_language_errors() {
     }
 }
 
+/// The one report of a legal bit-stream cast that is not evaluated: it
+/// spans the cast, no error of the language stands beside it and the cast
+/// gives no value.
+fn assert_unevaluated_bit_stream_cast(scope: &MapScope, expression: &str, source: &str) {
+    let mut diagnostics = Diagnostics::new();
+    assert_eq!(eval_sv_diags(scope, expression, &mut diagnostics), None);
+    assert!(
+        diagnostics.errors().is_empty(),
+        "{expression}: {diagnostics:?}"
+    );
+    let [report] = diagnostics.unsupported_constructs() else {
+        panic!("{expression}: {diagnostics:?}");
+    };
+    assert!(
+        report
+            .message
+            .starts_with(&format!("a bit-stream cast from {source} to ")),
+        "{expression}: {report:?}"
+    );
+    assert_eq!(reported_text(expression, report.range), expression);
+}
+
+/// The one error of a bit-stream cast the language forbids: it spans the
+/// cast, and nothing is reported as unsupported beside it.
+fn assert_illegal_bit_stream_cast(scope: &MapScope, expression: &str) {
+    let mut diagnostics = Diagnostics::new();
+    assert_eq!(eval_sv_diags(scope, expression, &mut diagnostics), None);
+    assert!(
+        diagnostics.unsupported_constructs().is_empty(),
+        "{expression}: {diagnostics:?}"
+    );
+    let [error] = diagnostics.errors() else {
+        panic!("{expression}: {diagnostics:?}");
+    };
+    assert!(
+        error.message.starts_with("a value cannot be cast to"),
+        "{expression}: {error:?}"
+    );
+    assert_eq!(reported_text(expression, error.range), expression);
+}
+
+/// The declarations the tests of a dynamically sized destination share
+/// (IEEE 1800-2017 §6.24.3). `flagged_t` is the destination of the
+/// standard's own example, of 25 or 33 bits.
+const STREAM_TARGETS: &str = "typedef byte b_t[4]; typedef byte d_t[]; typedef byte q_t[$]; \
+     typedef byte bounded_t[$:1]; typedef int w_t[]; typedef byte rows_t[][2]; \
+     typedef byte lists_t[2][]; typedef int nested_t[][]; typedef string names_t[2]; \
+     typedef struct { byte head; byte data[]; byte tail; } m_t; \
+     typedef struct { byte a[$]; bit b; } flagged_t; \
+     typedef struct { byte first[]; int later[$]; string text; } greedy_t; \
+     typedef struct { shortint hi; shortint lo; } s_t; \
+     typedef byte a_t[int]; typedef byte any_t[*]; typedef byte keyed_rows_t[2][int]; \
+     typedef struct { byte a[$]; int keyed[int]; } keyed_member_t; \
+     typedef real r_t[]; typedef struct { real r; byte data[]; } real_member_t; \
+     typedef union { byte a; shortint b; } u_t; typedef u_t unions_t[]; \
+     localparam string S = \"abcd\"; localparam string SHORT = \"abc\"; \
+     localparam string EMPTY = \"\"; \
+     function automatic string text(input int count); \
+       string s = \"\"; \
+       repeat (count) s = {s, \"a\"}; \
+       return s; \
+     endfunction";
+
+/// A destination with a dynamically sized part takes any stream that fills
+/// its fixed-size parts and leaves a whole number of elements for the
+/// first dynamic array, queue or string among them; the ones after it stay
+/// empty (§6.24.3). The cast is legal and not evaluated yet.
+#[test]
+fn bit_stream_casts_to_dynamically_sized_types_are_reported() {
+    let scope = scope_of_sv(STREAM_TARGETS);
+    for expression in [
+        "d_t'(32'h12345678)",
+        "q_t'(32'h12345678)",
+        "d_t'(1'b1 ? 8'h12 : 8'h34)",
+        // The excess of a bounded queue is discarded, which is no error
+        // (§7.10.5).
+        "bounded_t'(32'h12345678)",
+        "w_t'(64'h12345678)",
+        // An element that is an array of a fixed size is filled whole.
+        "rows_t'(32'h12345678)",
+        // The first of two dynamic arrays takes every bit.
+        "lists_t'(24'h123456)",
+        // No element of the outer array has a size before the inner one.
+        "nested_t'(64'h12345678)",
+        // A string is a dynamic array of bytes.
+        "names_t'(24'h616263)",
+        // The two fixed bytes leave 16 bits, or none, for `data`.
+        "m_t'(32'h12345678)",
+        "m_t'(16'h1234)",
+        "flagged_t'(33'h012345678)",
+        "flagged_t'(25'h0123456)",
+        "flagged_t'(1'b1)",
+        "greedy_t'(40'h1234567890)",
+    ] {
+        assert_unevaluated_bit_stream_cast(&scope, expression, "an integral value");
+    }
+}
+
+/// A string gives eight bits for each character its value holds (§6.24.3),
+/// so the same cast is legal for one value and an error for another.
+#[test]
+fn bit_stream_casts_from_strings_are_reported() {
+    let scope = scope_of_sv(STREAM_TARGETS);
+    for expression in [
+        "b_t'(S)",
+        "s_t'(S)",
+        "b_t'(text(4))",
+        "d_t'(S)",
+        "d_t'(SHORT)",
+        "q_t'(text(5))",
+        "w_t'(S)",
+        // An empty string leaves a dynamic array empty.
+        "d_t'(EMPTY)",
+        "m_t'(SHORT)",
+    ] {
+        assert_unevaluated_bit_stream_cast(&scope, expression, "a string");
+    }
+    for expression in [
+        // Three bytes for four elements, and five.
+        "b_t'(SHORT)",
+        "b_t'(text(5))",
+        "b_t'(EMPTY)",
+        // No whole 32-bit element.
+        "w_t'(SHORT)",
+        // One byte for the two fixed ones.
+        "m_t'(text(1))",
+        "a_t'(S)",
+    ] {
+        assert_illegal_bit_stream_cast(&scope, expression);
+    }
+}
+
+/// A streaming concatenation gives the bits its value holds: its type
+/// lacks the operands whose size their value alone gives, and stands as
+/// one zero bit where they hold none (§11.4.14).
+#[test]
+fn bit_stream_casts_take_the_size_of_a_stream_from_its_value() {
+    let scope = scope_of_sv(STREAM_TARGETS);
+    for expression in [
+        "b_t'({>>{S}})",
+        "b_t'({>>{text(4)}})",
+        "b_t'({<< byte {text(3), 8'h64}})",
+        "d_t'({>>{text(3)}})",
+        // No bit at all leaves a dynamic array empty.
+        "d_t'({>>{EMPTY}})",
+        "m_t'({>>{text(2)}})",
+    ] {
+        assert_unevaluated_bit_stream_cast(&scope, expression, "an integral value");
+    }
+    for expression in [
+        "b_t'({>>{SHORT}})",
+        "b_t'({>>{text(5)}})",
+        "b_t'({>>{EMPTY}})",
+        "w_t'({>>{text(3)}})",
+        "m_t'({>>{text(1)}})",
+    ] {
+        assert_illegal_bit_stream_cast(&scope, expression);
+    }
+}
+
+/// A difference in size is an error as soon as the sizes can be compared
+/// (§6.24.3). A string variable has no value where only the type of the
+/// cast is asked for, and neither has a stream that reads one, so nothing
+/// shows a difference: the cast is reported as one that is not evaluated.
+#[test]
+fn a_bit_stream_cast_of_an_unknown_size_is_reported_as_unsupported() {
+    let scope = scope_of_sv(&format!("{STREAM_TARGETS} string s;"));
+    for expression in ["b_t'(s)", "d_t'(s)", "m_t'(s)", "b_t'({>>{s}})"] {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            typed_sv_diags(&scope, expression, &mut diagnostics),
+            DataType::Error,
+            "{expression}"
+        );
+        assert!(
+            diagnostics.errors().is_empty(),
+            "{expression}: {diagnostics:?}"
+        );
+        let [report] = diagnostics.unsupported_constructs() else {
+            panic!("{expression}: {diagnostics:?}");
+        };
+        assert!(
+            report.message.starts_with("a bit-stream cast from "),
+            "{report:?}"
+        );
+        assert_eq!(reported_text(expression, report.range), expression);
+    }
+    // The destination itself is an error whatever the size of the stream.
+    for expression in ["a_t'(s)", "r_t'(s)"] {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            typed_sv_diags(&scope, expression, &mut diagnostics),
+            DataType::Error,
+            "{expression}"
+        );
+        assert!(
+            diagnostics.unsupported_constructs().is_empty(),
+            "{expression}: {diagnostics:?}"
+        );
+        let [error] = diagnostics.errors() else {
+            panic!("{expression}: {diagnostics:?}");
+        };
+        assert_eq!(reported_text(expression, error.range), expression);
+    }
+}
+
+/// A difference in size is an error as soon as the sizes show it, and so
+/// is a destination no stream can fill (§6.24.3): an associative array,
+/// whose keys no bit names, and a part that is no bit-stream type.
+#[test]
+fn bit_stream_casts_that_cannot_fit_are_language_errors() {
+    let scope = scope_of_sv(STREAM_TARGETS);
+    for expression in [
+        // An associative array is illegal as a destination, alone or as a
+        // part of one.
+        "a_t'(32'h12345678)",
+        "any_t'(32'h12345678)",
+        "keyed_rows_t'(32'h12345678)",
+        "keyed_member_t'(32'h12345678)",
+        // No whole element: 16 bits for an `int`, 24 for two-byte rows.
+        "w_t'(16'h1234)",
+        "w_t'(48'h123456789abc)",
+        "rows_t'(24'h123456)",
+        "nested_t'(16'h1234)",
+        // A real and an unpacked union are no bit-stream types.
+        "r_t'(64'h12345678)",
+        "real_member_t'(72'h12345678)",
+        "unions_t'(16'h1234)",
+        // Even the fixed members do not fit.
+        "m_t'(8'h12)",
+        // The example of the standard: 32 bits for 25 or 33.
+        "flagged_t'(32'h12345678)",
+        // A real gives no stream.
+        "d_t'(1.25)",
+    ] {
+        assert_illegal_bit_stream_cast(&scope, expression);
+    }
+}
+
 /// A string cast to an integer type is the unsigned constant of its bytes:
 /// the type keeps its low bytes when it is narrower, with the low bits of
 /// the byte its width cuts, zeros extend it at the left when the type is

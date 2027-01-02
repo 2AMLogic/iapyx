@@ -69,6 +69,86 @@ fn stream_slice_bits(ty: &DataType) -> Option<u128> {
     }
 }
 
+/// What a bit-stream cast fills of a destination type (IEEE 1800-2017
+/// §6.24.3). The parts of a fixed size take their bits first. The first
+/// dynamically sized part, a dynamic array, a queue or a string, which the
+/// cast reads as a dynamic array of bytes, takes what they leave, and any
+/// later one is left empty.
+struct StreamTarget {
+    /// The bits of the parts whose size the type gives.
+    fixed: u128,
+    /// The bits of one element of the first dynamically sized part: the
+    /// stream gives it a whole number of them. `None` where every part has
+    /// a fixed size.
+    element: Option<u128>,
+}
+
+impl StreamTarget {
+    /// Whether a stream of `bits` bits fills the destination: a difference
+    /// in size is an error (§6.24.3). The fixed parts take exactly their
+    /// bits, and what is left is a whole number of elements of the first
+    /// dynamically sized part.
+    fn takes(&self, bits: u128) -> bool {
+        match (bits.checked_sub(self.fixed), self.element) {
+            (None, _) => false,
+            (Some(left), None) => left == 0,
+            (Some(left), Some(element)) => left % element == 0,
+        }
+    }
+}
+
+/// The destination of a bit-stream cast `ty` is (IEEE 1800-2017 §6.24.3).
+/// `None` for a type such a cast cannot fill: one with a part that is no
+/// bit-stream type, as a real or an unpacked union, or with an associative
+/// array, which is illegal as a destination: no bit of the stream names a
+/// key.
+fn stream_target(ty: &DataType) -> Option<StreamTarget> {
+    match ty {
+        DataType::Array(array) => {
+            let element = stream_target(&array.element_type())?;
+            match array.dims.first()? {
+                ArrayDimension::Fixed(range) => Some(StreamTarget {
+                    fixed: range.checked_len()?.checked_mul(element.fixed)?,
+                    element: element.element,
+                }),
+                // Empty until the stream gives it elements. An element with
+                // no fixed part of its own grows by the elements of its
+                // first dynamically sized part.
+                ArrayDimension::Dynamic | ArrayDimension::Queue { .. } => Some(StreamTarget {
+                    fixed: 0,
+                    element: match element.fixed {
+                        0 => element.element,
+                        bits => Some(bits),
+                    },
+                }),
+                ArrayDimension::Any | ArrayDimension::Associative(_) => None,
+            }
+        }
+        DataType::Struct(record) if !record.packed && !record.union => {
+            let mut target = StreamTarget {
+                fixed: 0,
+                element: None,
+            };
+            for member in record.members.iter() {
+                let member = stream_target(&member.ty)?;
+                target.fixed = target.fixed.checked_add(member.fixed)?;
+                target.element = target.element.or(member.element);
+            }
+            Some(target)
+        }
+        DataType::String => Some(StreamTarget {
+            fixed: 0,
+            element: Some(8),
+        }),
+        // Only an integral type is left: it takes its own width.
+        ty if ty.is_integral() => Some(StreamTarget {
+            fixed: ty.bit_width()?.into(),
+            element: None,
+        }),
+        _ => None,
+    }
+}
+
 /// What reports a stream operand whose width no type gives, where nothing
 /// around the stream gives the width either (IEEE 1800-2017 §11.4.14).
 const UNPLACED_OPERAND: &str = "a dynamically sized bit-stream operand of a streaming \
@@ -346,18 +426,52 @@ impl Evaluator<'_> {
             // type.
             return self.unsupported(node.text_range(), "a cast of an unpacked array or struct");
         }
-        // A fixed-size bit-stream cast requires equal widths before conversion
-        // (§6.24.3). A real contributes to a slice size but cannot be part of
-        // the bit stream, so check the target's members as well as its width.
+        // A bit-stream cast fills an unpacked array or struct from the bits
+        // of an integral value or of a string (§6.24.3). It is legal where
+        // the stream fits the destination, and it is not evaluated yet. A
+        // stream that does not fit is an error of the cast below, as a
+        // destination the stream cannot fill and an operand that gives no
+        // stream are.
         if cast_type.is_aggregate()
-            && operand_type.is_integral()
-            && super::system::is_bit_stream(&cast_type)
-            && stream_slice_bits(&cast_type) == operand_type.value_bits()
+            && (operand_type.is_integral() || operand_type == DataType::String)
         {
-            return self.unsupported(
-                node.text_range(),
-                "a bit-stream cast from an integral value to an unpacked array or struct",
-            );
+            if let Some(target) = stream_target(&cast_type) {
+                // The type of an integral operand gives its bits. The value
+                // alone gives those of a string, eight for each character,
+                // and those of a streaming concatenation, whose type lacks
+                // the operands it has not read and stands as one zero bit
+                // where it holds none. Without that value there is no size
+                // to compare, and no difference to report yet.
+                let typed = operand_type.bit_width().map(u128::from);
+                let bits = if typed.is_some() && stream_at(&inner).is_none() {
+                    typed
+                } else {
+                    let evaluated = read(self, SELF);
+                    if evaluated.ty == DataType::Error {
+                        return Self::poison();
+                    }
+                    match &evaluated.value {
+                        Some(_) if evaluated.state == OperandState::Ignored => Some(0),
+                        Some(Value::Int(bits, _)) => Some(bits.width().into()),
+                        Some(Value::Str(bytes)) => (bytes.len() as u128).checked_mul(8),
+                        _ => None,
+                    }
+                };
+                let source = match typed {
+                    Some(_) => "an integral value",
+                    None => "a string",
+                };
+                if bits.is_none_or(|bits| target.takes(bits)) {
+                    let sized = match target.element {
+                        Some(_) => "a dynamically sized unpacked array or struct",
+                        None => "an unpacked array or struct",
+                    };
+                    return self.unsupported(
+                        node.text_range(),
+                        format!("a bit-stream cast from {source} to {sized}"),
+                    );
+                }
+            }
         }
         if !cast_type.is_integral() && !cast_type.is_real() && cast_type != DataType::String {
             return self.error(

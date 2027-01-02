@@ -235,18 +235,126 @@ endmodule\n",
         ("concat.sv", "3:22"),
         ("struct.sv", "4:13"),
     ] {
-        let run = sources.iapyx(&[file]);
-        assert_eq!(run.status, UNSUPPORTED, "{}", run.stderr);
-        assert_eq!(run.lines().len(), 1, "{}", run.stderr);
+        assert_only_the_cast_is_unsupported(&sources, file, location);
+    }
+}
+
+/// The run of `file` waits on one construct alone, the bit-stream cast at
+/// `location`, which the typing section reports.
+fn assert_only_the_cast_is_unsupported(sources: &Sources, file: &str, location: &str) {
+    let run = sources.iapyx(&[file]);
+    assert_eq!(run.status, UNSUPPORTED, "{file}: {}", run.stderr);
+    assert_eq!(run.lines().len(), 1, "{file}: {}", run.stderr);
+    assert!(
+        run.stderr
+            .starts_with(&format!("{file}:{location}: error: ")),
+        "{}",
+        run.stderr
+    );
+    assert!(run.stderr.contains("bit-stream cast"), "{}", run.stderr);
+    assert!(run.stderr.ends_with(" [typing]\n"), "{}", run.stderr);
+}
+
+/// A cast to `b_t` in a constant function that declares the type: a
+/// typedef of a dynamically sized array in the module is reported by
+/// elaboration before the cast is read.
+fn local_cast_module(declaration: &str, operand: &str, result: &str) -> String {
+    format!(
+        "module top;
+  function automatic int f();
+    typedef {declaration};
+    b_t b = b_t'({operand});
+    return {result};
+  endfunction
+  localparam int P = f();
+endmodule\n",
+    )
+}
+
+/// A module whose last declaration reads the string parameter `S`, beside
+/// an array type of four bytes.
+fn string_cast_module(text: &str, declaration: &str) -> String {
+    format!(
+        "module top;
+  typedef byte b_t[4];
+  localparam string S = \"{text}\";
+  {declaration}
+endmodule\n",
+    )
+}
+
+/// The member `data` of the struct takes what its two fixed bytes leave.
+const DYNAMIC_MEMBER: &str = "struct { byte head; byte data[]; byte tail; } b_t";
+
+/// A bit-stream cast whose size a value gives is legal where the stream
+/// fits: into a dynamic array, a queue or a struct with one, and from a
+/// string (IEEE 1800-2017 §6.24.3). It waits on the evaluator and is no
+/// error of the source.
+#[test]
+fn a_bit_stream_cast_of_a_dynamic_size_reports_only_the_cast() {
+    let sources = Sources::new("dynamic-bit-stream-cast");
+    for (file, declaration, result) in [
+        ("dynamic.sv", "byte b_t[]", "b.size()"),
+        ("queue.sv", "byte b_t[$]", "b.size()"),
+        ("member.sv", DYNAMIC_MEMBER, "b.data.size()"),
+    ] {
+        sources.write(
+            file,
+            &local_cast_module(declaration, "32'h12345678", result),
+        );
+        assert_only_the_cast_is_unsupported(&sources, file, "4:13");
+    }
+    sources.write(
+        "string.sv",
+        &string_cast_module("abcd", "localparam b_t X = b_t'(S);"),
+    );
+    assert_only_the_cast_is_unsupported(&sources, "string.sv", "4:22");
+}
+
+/// A stream the destination cannot take is an error of the source, and
+/// nothing is reported as unsupported beside it (IEEE 1800-2017 §6.24.3).
+#[test]
+fn a_bit_stream_cast_that_cannot_fit_is_rejected() {
+    let sources = Sources::new("bit-stream-cast-fit");
+    let sized = |declaration, operand, result| local_cast_module(declaration, operand, result);
+    for (source, location) in [
+        // An associative array is illegal as a destination.
+        (sized("byte b_t[int]", "32'h12345678", "b.size()"), "4:13"),
+        // No whole 32-bit element fits.
+        (sized("int b_t[]", "16'h1234", "b.size()"), "4:13"),
+        // A real is no part of a bit stream.
+        (sized("real b_t[]", "64'h12345678", "b.size()"), "4:13"),
+        // Even the two fixed members do not fit.
+        (sized(DYNAMIC_MEMBER, "8'h12", "b.data.size()"), "4:13"),
+        // Three bytes for four elements.
+        (
+            string_cast_module("abc", "localparam b_t X = b_t'(S);"),
+            "4:22",
+        ),
+    ] {
+        let run = sources.write("cast.sv", &source).iapyx(&["cast.sv"]);
+        assert_eq!(run.status, REJECTED, "{source}{}", run.stderr);
+        assert_eq!(run.lines().len(), 1, "{source}{}", run.stderr);
         assert!(
-            run.stderr
-                .starts_with(&format!("{file}:{location}: error: ")),
-            "{}",
+            run.stderr.starts_with(&format!(
+                "cast.sv:{location}: error: a value cannot be cast to"
+            )),
+            "{source}{}",
             run.stderr
         );
-        assert!(run.stderr.contains("bit-stream cast"), "{}", run.stderr);
-        assert!(run.stderr.ends_with(" [typing]\n"), "{}", run.stderr);
+        assert!(!run.stderr.contains(" [typing]"), "{}", run.stderr);
     }
+}
+
+/// A string cast to an integral type is no bit-stream cast to an unpacked
+/// type: it is evaluated (IEEE 1800-2017 §6.24.1).
+#[test]
+fn a_string_cast_to_an_integral_type_is_accepted() {
+    let sources = Sources::new("string-integral-cast");
+    let source = string_cast_module("abcd", "localparam int X = int'(S);");
+    let run = sources.write("string.sv", &source).iapyx(&["string.sv"]);
+    assert_eq!(run.status, ACCEPTED, "{source}{}", run.stderr);
+    assert_eq!(run.stderr, "");
 }
 
 #[test]
