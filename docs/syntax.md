@@ -749,18 +749,19 @@ the file still parses.
   `VAR_DECL` child of the `FOR_SPEC`, with the comma between two of them
   between their nodes. After a comma, a data type of §A.2.2.1 with the
   declared name after it starts the next declaration, with `var` or
-  without it: a type named by an identifier, `word_t k = 2`, `pkg::t k =
-  2`, `C#(int)::t k = 2`, a `type(...)`, a struct, a union or an enum, as
-  a type that is one keyword does. A name alone is the next variable of
-  the declaration before it, so `int i = 0, j = 1, word_t k = 2, m = 3,
-  bit c = 1` is three declarations of two, two and one variables. The
-  same types start the first declaration. The initialization either
-  assigns or declares: a declaration after an assignment, `i = 0, word_t
-  k = 2`, is one error where the declaration starts, and is read as an
-  `ERROR` node. Verilator 5.054 reads the header forms as written; it
-  also reads a declaration after an assignment, which Annex A.6.8 does
-  not derive. Icarus Verilog 13.0 refuses every header that declares
-  more than one variable. The records are
+  without it: a type named by an identifier, `word_t k = 2`,
+  `pkg::t k = 2`, `C#(int)::t k = 2`, a `type(...)`, a struct, a union or
+  an enum, as a type that is one keyword does. A name alone is the next
+  variable of the declaration before it, so
+  `int i = 0, j = 1, word_t k = 2, m = 3, bit c = 1` is three declarations
+  of two, two and one variables. The same types start the first
+  declaration. The initialization either assigns or declares: a
+  declaration after an assignment, `i = 0, word_t k = 2`, is one error
+  where the declaration starts, and is read as an `ERROR` node.
+  Verilator 5.054 reads the header forms as written; it also reads a
+  declaration after an assignment, which Annex A.6.8 does not derive.
+  Icarus Verilog 13.0 refuses every header that declares more than one
+  variable. The records are
   [a second type](elaboration-coverage/disagreements/1510-a-second-type-in-a-for-header.md)
   and
   [a declaration after an assignment](elaboration-coverage/disagreements/1510-a-declaration-after-an-assignment-in-a-for-header.md).
