@@ -1702,6 +1702,13 @@ impl Elaborator<'_> {
             self.builder.sort_scope(ctx.scope);
         }
         self.hierarchy_names_of_objects(ctx, scope);
+        // An instance can precede an implicit net that the nested body
+        // reads. Give each net its planned first-use location before
+        // lowering children. Lookup checks that location against the
+        // reference in the body (§6.10, §23.4).
+        for (name, at) in hierarchy.implicit_nets(id) {
+            self.implicit_net(ctx, name, at);
+        }
         // The tasks and functions are declared before the processes, which
         // call them wherever they stand; the bodies the calls reach are
         // lowered after.
@@ -1711,8 +1718,6 @@ impl Elaborator<'_> {
             .peekable();
         let mut subroutines = Vec::new();
         let mut path_declarations = specify::PathDeclarations::default();
-        // Connections can declare implicit nets. Lower children in source order
-        // with the enclosing items so later expressions can see those nets.
         let mut children = scope.children.iter().copied().peekable();
         for item in &scope.items {
             if let ast::GenerateKind::Item(item) = item {

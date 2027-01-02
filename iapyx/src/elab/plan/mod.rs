@@ -492,6 +492,19 @@ pub(super) fn build(files: Vec<SourceFile>, top: Option<&str>) -> Plan {
 }
 
 impl Plan {
+    /// First uses in source order. The identifier key may have lost the
+    /// backslash of an escaped name, so keep the spelling at the use.
+    pub(super) fn implicit_nets(&self, id: ScopeId) -> impl Iterator<Item = (&str, Loc)> {
+        let scope = &self.scopes[id];
+        let source = self.files[scope.file].parse.source();
+        let mut sites: Vec<_> = scope.implicit_nets.values().copied().collect();
+        sites.sort_unstable();
+        sites.into_iter().map(move |at| {
+            let name = &source[at.start as usize..at.end as usize];
+            (name, at)
+        })
+    }
+
     /// The default net type at an offset, initially wire in each unit.
     pub(super) fn default_nettype_at(
         &self,

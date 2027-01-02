@@ -321,6 +321,61 @@ fn a_nested_body_reads_its_declaring_instance_after_generate_selection() {
 }
 
 #[test]
+fn a_nested_body_sees_implicit_nets_at_its_declaration_in_either_instance_order() {
+    for (site, child) in [
+        ("inner i();", "top.i"),
+        ("module user; inner i(); endmodule", "top.user.i"),
+    ] {
+        for (before, after) in [(site, ""), ("", site)] {
+            let found = systemverilog(&format!(
+                "module leaf(input wire a); endmodule
+                 module top;
+                   {before}
+                   leaf l(z);
+                   assign w = 1;
+                   module inner; leaf k(z); assign w = 0; endmodule
+                   {after}
+                 endmodule"
+            ));
+            assert!(found.diagnostics.is_empty(), "{}", found.render());
+            let z = object(&found, "top.z");
+            let w = object(&found, "top.w");
+            for (scope, leaf) in [("top", "l"), (child, "k")] {
+                let id = instance(&found, &format!("{scope}.{leaf}"));
+                let actual = found.design.instance(id).connections[0].expr.unwrap();
+                assert_eq!(expr(&found, actual).kind, Ref(z), "{scope}.{leaf}");
+                assert_eq!(expr(&found, assigns(&found, scope)[0].0).kind, Ref(w));
+            }
+            assert!(names(&found, child).is_empty());
+
+            let read = systemverilog(&format!(
+                "module top; {before} assign z = 1;
+                   module inner; wire q = z; endmodule
+                 {after} endmodule"
+            ));
+            assert!(read.diagnostics.is_empty(), "{}", read.render());
+            assert_eq!(
+                expr(&read, assigns(&read, child)[0].1).kind,
+                Ref(object(&read, "top.z"))
+            );
+        }
+    }
+
+    // A net introduced after the declaration is a distinct object, even
+    // when the explicit instance follows both assignments (§6.10, §23.4).
+    for (site, child) in [("", "top.inner"), ("inner i();", "top.i")] {
+        let found = systemverilog(&format!(
+            "module top; module inner; assign z = 1; endmodule assign z = 0; {site} endmodule"
+        ));
+        assert!(found.diagnostics.is_empty(), "{}", found.render());
+        for scope in ["top", child] {
+            let z = object(&found, &format!("{scope}.z"));
+            assert_eq!(expr(&found, assigns(&found, scope)[0].0).kind, Ref(z));
+        }
+    }
+}
+
+#[test]
 fn a_nested_definition_is_local_to_its_enclosing_body() {
     let found = systemverilog(concat!(
         "module a; inner i(); (* keep *) module inner; wire of_a; endmodule wire after_inner; endmodule\n",
@@ -506,6 +561,62 @@ fn a_nested_path_searches_the_declaring_scope_before_the_instantiation_site() {
             Ref(object(&found, "top.other.side.x"))
         );
         assert_eq!(value_of(&found, "top.other.side.W"), Some(int_const(9)));
+    }
+}
+
+#[test]
+fn a_nested_module_can_name_its_own_instance_in_a_path() {
+    let found = systemverilog(
+        "module top;
+           module inner;
+             parameter W=1;
+             wire [W-1:0] x;
+             wire q = inner.x;
+             defparam inner.W=3;
+           endmodule
+           inner i(), j();
+         endmodule",
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for child in ["top.i", "top.j"] {
+        let x = object(&found, &format!("{child}.x"));
+        assert_eq!(expr(&found, assigns(&found, child)[0].1).kind, Ref(x));
+        assert_eq!(value_of(&found, &format!("{child}.W")), Some(int_const(3)));
+        assert_eq!(
+            found.design.r#type(found.design.object(x).ty).width(),
+            Some(3)
+        );
+    }
+
+    // The definition alone gives the declaring module no such path.
+    let outside = systemverilog(
+        "module inner; parameter W=1; wire x; endmodule
+         module top;
+           module inner; parameter W=1; wire x; endmodule
+           inner i();
+           wire q = inner.x;
+           defparam inner.W=3;
+         endmodule",
+    );
+    assert_eq!(outside.diagnostics.len(), 2, "{}", outside.render());
+    assert!(outside.render().contains("no instance of that name"));
+    assert!(outside.render().contains("no instance named `inner.W`"));
+    assert_eq!(value_of(&outside, "inner.W"), Some(int_const(1)));
+    assert_eq!(value_of(&outside, "top.i.W"), Some(int_const(1)));
+
+    // An incomplete path through the local body cannot continue at a
+    // file-level module of the same name.
+    for site in ["", "inner i();"] {
+        let missing = systemverilog(&format!(
+            "module inner; wire x; endmodule
+             module top; module inner; wire q = inner.x; endmodule {site} endmodule"
+        ));
+        assert_eq!(missing.diagnostics.len(), 1, "{}", missing.render());
+        assert!(
+            missing.render().contains("declares no `x`"),
+            "{}",
+            missing.render()
+        );
     }
 }
 
@@ -6089,6 +6200,35 @@ fn a_connection_of_a_nested_instance_declares_a_hierarchical_count() {
             assert_eq!(value_of(&found, "top.W"), None, "{case}");
         }
     }
+}
+
+#[test]
+fn a_nested_string_count_can_name_its_own_module_from_a_generate_block() {
+    let found = systemverilog(
+        "module leaf(input var string p); endmodule
+         module top;
+           module inner;
+             string s;
+             if (1) begin : g
+               leaf v(.p({m{inner.s}}));
+               localparam int W = $bits(m);
+             end
+           endmodule
+           inner i();
+         endmodule",
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert_eq!(value_of(&found, "top.i.g.W"), Some(int_const(1)));
+    let actual = found
+        .design
+        .instance(instance(&found, "top.i.g.v"))
+        .connections[0]
+        .expr
+        .unwrap();
+    assert_eq!(
+        operands(&found, actual),
+        ["top.i.g.m", "top.i.s"].map(|path| object(&found, path))
+    );
 }
 
 #[test]

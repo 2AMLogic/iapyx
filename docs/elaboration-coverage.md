@@ -529,6 +529,7 @@ table, under a heading that names the row: `What is not elaborated` and
 - `tests/elaboration.rs::a_hierarchical_replication_stops_at_a_nested_instance`
 - `tests/elaboration.rs::a_connection_of_a_nested_instance_declares_a_hierarchical_count`
 - `tests/elaboration.rs::a_nested_string_count_follows_the_declaring_instance`
+- `tests/elaboration.rs::a_nested_string_count_can_name_its_own_module_from_a_generate_block`
 - `tests/elaboration.rs::a_hierarchical_string_replication_can_itself_supply_a_count`
 - `tests/elaboration.rs::a_defparam_that_changes_the_repeated_type_decides_the_count_of_a_hierarchical_replication`
 - `tests/elaboration.rs::a_driven_part_select_cannot_use_an_implicit_net_as_a_bound_or_width`
@@ -578,7 +579,8 @@ table, under a heading that names the row: `What is not elaborated` and
 
 - A module or macromodule declared inside a module belongs to that body (IEEE 1800-2017 §3.13, §23.4). An instantiation there selects the local declaration even before it appears. A file-level module of the same name remains a separate root if nothing else instantiates it.
 - In each enclosing instance, a portless local module gets one child under its own name unless an active instantiation names it. An empty port list and parameter declarations add no ports. A module with ports needs an explicit instance. An active instance through a sibling with ports counts in either declaration order. An unused sibling or an untaken generate branch suppresses no implicit instance.
-- A nested body reads objects and parameters of the instance that declares it unless a local name hides them (§23.4). Each child has its own parameters, objects and processes. Hierarchical references and `defparam` paths reach both implicit and explicit children. A relative path searches the declaring scopes before following the instantiation sites upward. An explicit `$root` path starts at the top-level modules (§23.8, §23.10).
+- A nested body reads objects and parameters of the instance that declares it unless a local name hides them (§23.4). It sees implicit nets introduced before its declaration, even when an earlier item instantiates it (§6.10). Each child has its own parameters, objects and processes.
+- Hierarchical references and `defparam` paths reach both implicit and explicit children. Inside `module inner`, the module name in `inner.x` or `defparam inner.W=3` selects the current instance. A relative path searches the declaring scopes before following the instantiation sites upward. An explicit `$root` path starts at the top-level modules (§23.8, §23.10).
 - A nested module can select different generate branches in different declaring instances, even without parameters of its own. Elaboration reports recursion if the same parameterless module repeats in the same declaring instance or if an implicit instance depends on its own suppression.
 - A nested name reserves its spelling when numbering unnamed generate blocks (§27.6). The local port directions determine which connections can declare implicit nets at the instantiation site (§6.10).
 - The [nested module comparison](elaboration-coverage/disagreements/1511-nested-modules.md) records which cases the pinned simulators accept.
@@ -591,12 +593,14 @@ table, under a heading that names the row: `What is not elaborated` and
 - `tests/elaboration.rs::an_instance_tree_that_loops_a_module_that_is_missing_or_a_design_without_modules_is_reported`
 - `tests/elaboration.rs::a_portless_nested_module_has_one_implicit_instance_unless_instantiated`
 - `tests/elaboration.rs::a_nested_body_reads_its_declaring_instance_after_generate_selection`
+- `tests/elaboration.rs::a_nested_body_sees_implicit_nets_at_its_declaration_in_either_instance_order`
 - `tests/elaboration.rs::a_nested_definition_is_local_to_its_enclosing_body`
 - `tests/elaboration.rs::a_nested_declaration_occupies_its_name_even_without_an_instance`
 - `tests/elaboration.rs::an_implicit_nested_module_can_instantiate_an_earlier_sibling`
 - `tests/elaboration.rs::an_active_use_through_a_nested_module_with_ports_suppresses_the_implicit_child`
 - `tests/elaboration.rs::only_the_final_nested_instances_contribute_uses_and_defparams`
 - `tests/elaboration.rs::a_nested_path_searches_the_declaring_scope_before_the_instantiation_site`
+- `tests/elaboration.rs::a_nested_module_can_name_its_own_instance_in_a_path`
 - `tests/elaboration.rs::a_nested_generate_can_terminate_recursion_in_a_new_declaring_instance`
 - `tests/elaboration.rs::an_implicit_nested_instance_cannot_suppress_itself`
 - `tests/elaboration.rs::a_nested_instance_has_its_own_parameters_and_objects`

@@ -3150,7 +3150,7 @@ impl Builder {
         let mut external = None;
         let mut nearest_error = None;
         for start in self.path_starts(defparam.scope, defparam.from_root) {
-            let local = matches!(start, PathStart::Local(_));
+            let local = start.is_local();
             let candidate = match start {
                 PathStart::Local(id) | PathStart::Enclosing(id) => {
                     let state = &self.scopes[id];
@@ -3178,12 +3178,15 @@ impl Builder {
                     }
                     child
                 }
-                PathStart::Module(id) => {
+                PathStart::Nested { instance: id, .. } | PathStart::Module(id) => {
                     let scope = &self.scopes[id].scope;
+                    // Only the module name belongs to the lexical search.
+                    // The instance name belongs to the instantiation site.
+                    let instance_name = !local && scope.segment.matches(first);
                     let module_name = first.indices.is_empty()
                         && matches!(scope.kind, ScopeKind::Instance { definition }
                             if design.definitions[definition].name == name);
-                    if !scope.segment.matches(first) && !module_name {
+                    if !instance_name && !module_name {
                         continue;
                     }
                     id

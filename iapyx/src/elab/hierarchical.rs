@@ -128,16 +128,29 @@ struct Segment {
 #[derive(Clone, Copy)]
 pub(super) enum PathStart<S> {
     Local(S),
+    /// The nested module's own name at the boundary of its body.
+    Nested {
+        instance: S,
+        owner: S,
+    },
     Module(S),
     Enclosing(S),
     Root,
 }
 
+impl<S> PathStart<S> {
+    pub(super) fn is_local(&self) -> bool {
+        matches!(self, Self::Local(_) | Self::Nested { .. })
+    }
+}
+
 /// Planning and lowering have different scope tables, but search them in
 /// the same order. First search lexical scopes, including the declaring
-/// instances of nested bodies (§23.4). If none declares the first name,
-/// restart at the original module and follow actual instantiation sites
-/// (§23.8). The instance's own name is a child of its parent scope.
+/// instances of nested bodies (§23.4). At a module boundary its own
+/// name refers to this instance before the search can reach its local
+/// definition in the declaring scope. Otherwise, if no declaration
+/// matches, restart at the original module and follow instantiation
+/// sites upward (§23.8).
 pub(super) fn path_starts<S: Copy>(
     scope: S,
     from_root: bool,
@@ -148,16 +161,21 @@ pub(super) fn path_starts<S: Copy>(
     use PathStart::*;
     let first = if from_root { Root } else { Local(scope) };
     std::iter::successors(Some(first), move |&start| match start {
-        Local(id) => Some(lexical_parent(id).map_or_else(
-            || {
+        Local(id) => Some(match lexical_parent(id) {
+            Some(owner) if block_parent(id).is_none() => Nested {
+                instance: id,
+                owner,
+            },
+            Some(parent) => Local(parent),
+            None => {
                 let mut module = scope;
                 while let Some(parent) = block_parent(module) {
                     module = parent;
                 }
                 Module(module)
-            },
-            Local,
-        )),
+            }
+        }),
+        Nested { owner, .. } => Some(Local(owner)),
         Module(id) => Some(instance_parent(id).map_or(Root, Enclosing)),
         Enclosing(id) => Some(block_parent(id).map_or(Module(id), Enclosing)),
         Root => None,
@@ -1938,7 +1956,10 @@ impl Elaborator<'_> {
                     };
                     child
                 }
-                PathStart::Module(scope) => {
+                PathStart::Nested {
+                    instance: scope, ..
+                }
+                | PathStart::Module(scope) => {
                     let instance = design.scope(scope).instance;
                     if !self.is_module_name(instance, first) {
                         continue;
@@ -1957,7 +1978,7 @@ impl Elaborator<'_> {
                 }
             };
             match candidate.and_then(|node| self.descend(tree, node, rest)) {
-                Err(Miss::Fault(found)) if !matches!(start, PathStart::Local(_)) => {
+                Err(Miss::Fault(found)) if !start.is_local() => {
                     fault.get_or_insert(found);
                 }
                 decided => return decided,

@@ -332,7 +332,7 @@ impl Context<'_> {
         }
         let starts = builder.path_starts(self.scope, from_root);
         'search: for start in starts {
-            let local = matches!(start, PathStart::Local(_));
+            let local = start.is_local();
             let mut target = match start {
                 PathStart::Local(id) | PathStart::Enclosing(id) => {
                     match ValueScope::planned(id).child(self, first) {
@@ -342,7 +342,7 @@ impl Context<'_> {
                         Child::Invalid | Child::Pending => return None,
                     }
                 }
-                PathStart::Module(id) => {
+                PathStart::Nested { instance: id, .. } | PathStart::Module(id) => {
                     let ScopeKind::Instance { definition } = scope(id).kind else {
                         continue;
                     };
