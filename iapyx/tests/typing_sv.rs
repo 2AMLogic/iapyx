@@ -23708,7 +23708,8 @@ fn a_cast_to_an_equivalent_unpacked_type_gives_what_an_assignment_gives() {
          typedef struct { int x; int y; } s_t; localparam s_t S = '{3, 4}; \
          localparam s_t T = s_t'(S); \
          typedef struct { int row[2]; } row_t; localparam row_t R = '{'{5, 6}}; \
-         typedef int queue_t[$]; typedef int short_t[$:1]; localparam queue_t Q = '{1, 2, 3};",
+         typedef int queue_t[$]; typedef int short_t[$:1]; localparam queue_t Q = '{1, 2, 3}; \
+         typedef int rows_t[$:1][0:1]; localparam int ROWS[$][3:2] = '{'{7, 9}, '{4, 5}, '{1, 2}};",
     );
     let fixed = |left, right| {
         DataType::Array(ArrayType {
@@ -23785,6 +23786,15 @@ fn a_cast_to_an_equivalent_unpacked_type_gives_what_an_assignment_gives() {
         eval_sv(&scope, "short_t'(Q)"),
         Value::Array(vec![int(1), int(2)])
     );
+    // Changing the row ranges and queue bound together preserves row order.
+    // Check the cast itself before an assignment could trim the result.
+    assert_eq!(
+        eval_sv(&scope, "rows_t'(ROWS)"),
+        Value::Array(vec![
+            Value::Array(vec![int(7), int(9)]),
+            Value::Array(vec![int(4), int(5)]),
+        ])
+    );
 
     // In a constant function, where the operand is a variable.
     for (body, expected) in [
@@ -23816,6 +23826,48 @@ fn a_cast_to_an_equivalent_unpacked_type_gives_what_an_assignment_gives() {
         ));
         assert!(diagnostics.is_empty(), "{body}: {:?}", diagnostics.all());
         assert_eq!(eval_sv(&scope, "P").to_i128(), Some(expected), "{body}");
+    }
+}
+
+/// A type query needs one walk down the casts. Evaluating a value also
+/// checks the operand type once at each level before converting it.
+#[test]
+fn nested_aggregate_casts_bound_operand_lookups() {
+    use std::cell::Cell;
+
+    struct Scope {
+        declarations: MapScope,
+        lookups: Cell<usize>,
+    }
+    impl Resolver for Scope {
+        fn lookup(&self, path: &[&str]) -> Option<Binding> {
+            if path == ["B"] {
+                self.lookups.set(self.lookups.get() + 1);
+            }
+            self.declarations.lookup(path)
+        }
+    }
+
+    let scope = Scope {
+        declarations: scope_of_sv("typedef int a_t[0:1]; a_t a; localparam int B[3:2] = '{7, 9};"),
+        lookups: Cell::new(0),
+    };
+    let target = typed_sv(&scope.declarations, "a");
+    let value = eval_sv(&scope.declarations, "B");
+    for depth in [8, 10, 12] {
+        let cast = format!("{}B{}", "a_t'(".repeat(depth), ")".repeat(depth));
+        let node = expr_sv(&cast);
+        let mut diagnostics = Diagnostics::new();
+        let mut evaluator = Evaluator::new(&scope, &mut diagnostics);
+        assert_eq!(evaluator.type_of(&node), target);
+        assert_eq!(scope.lookups.take(), 1, "type of {cast}");
+        assert_eq!(evaluator.evaluate(&node, None).as_ref(), Some(&value));
+        let evaluated = scope.lookups.take();
+        assert!(evaluated <= depth + 1, "{evaluated} lookups for {cast}");
+        let left = evaluator.evaluate(&expr_sv(&format!("$left({cast})")), None);
+        assert_eq!(left.and_then(|v| v.to_i128()), Some(0));
+        assert_eq!(scope.lookups.take(), 1, "$left({cast})");
+        assert!(diagnostics.is_empty(), "{cast}: {diagnostics:?}");
     }
 }
 

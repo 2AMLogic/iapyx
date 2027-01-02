@@ -992,10 +992,12 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - `tests/typing_sv.rs::a_void_cast_has_the_type_and_no_value`
 - `tests/typing_sv.rs::a_function_input_is_no_size_of_a_size_cast`
 - `tests/typing_sv.rs::a_cast_to_an_equivalent_unpacked_type_gives_what_an_assignment_gives`
+- `tests/typing_sv.rs::nested_aggregate_casts_bound_operand_lookups`
 - `tests/typing_sv.rs::a_cast_of_an_unpacked_value_gives_a_pattern_in_its_operand_no_type`
 - `tests/typing_sv.rs::casting_an_aggregate_is_reported`
 - `tests/elaboration.rs::a_cast_to_an_equivalent_unpacked_type_is_read_where_a_constant_is_read`
 - `tests/typing_differential.rs::casts_to_an_equivalent_unpacked_type_match_the_plain_assignment`
+- `tests/typing_differential.rs::a_queue_cast_keeps_element_order_when_the_bound_and_ranges_change`
 - `tests/typing_differential.rs::the_references_refuse_a_cast_to_an_equivalent_unpacked_type`
 
 ### 1800-2017 §7.2
@@ -5781,6 +5783,15 @@ with the casts read here, and
 `tests/typing_differential.rs::the_references_refuse_a_cast_to_an_equivalent_unpacked_type`
 holds what each reference says of the first and the third row. Measured on
 2027-01-01.
+
+When the queue bound and the range of its elements both change, the cast
+and the plain assignment here still agree (§6.22.2, §6.24.1, §7.6).
+Given `int b[$][3:2] = '{'{7, 9}, '{4, 5}, '{1, 2}};` and `int a[$:1][0:1];`,
+both `a = type(a)'(b);` and `a = b;` keep the first two rows (§7.10.5)
+and put 7 at `a[0][0]` and 9 at `a[0][1]`. Verilator 5.054 keeps two rows
+on plain assignment but puts 9 first and 7 second. Icarus Verilog 13.0
+rejects the declarations. Measured on 2027-01-02 and checked for Verilator in
+`tests/typing_differential.rs::a_queue_cast_keeps_element_order_when_the_bound_and_ranges_change`.
 
 ## How the table is kept true
 

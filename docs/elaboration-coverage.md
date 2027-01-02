@@ -1795,7 +1795,8 @@ table, under a heading that names the row: `What is not elaborated` and
 
 **What is not elaborated**
 
-- A static cast in a process or a continuous assignment is held, `ExprKind::Cast` with the size, the signing, `const` or the type it writes (IEEE 1800 §6.24.1), a size read with the parameters of the instance. A cast to a type the design does not hold, including a typedef name, is reported as not elaborated yet. A cast of an unpacked array or struct to an integral type is also reported as not elaborated yet, and so is a `const'` cast of one, which a constant expression reads (IEEE 1800 §6.24.1) and a process does not hold.
+- A static cast in a process or a continuous assignment is held, `ExprKind::Cast` with the size, the signing, `const` or the type it writes (IEEE 1800 §6.24.1), a size read with the parameters of the instance. A cast to a type the design does not hold, including a typedef name, is reported as not elaborated yet. A cast of an unpacked array or struct to an integral type is also reported as not elaborated yet.
+- A constant expression can read a `const'` cast of an unpacked array or struct. In a process, the elaborator reports the cast as unsupported when it knows the operand's type immediately. A hierarchical name defers that check. With `int a[2], b[2];` in `top`, it reports `initial a = const'(b);` but accepts `initial a = const'(top.b);`.
 - Every other expression of IEEE 1800 in a process expression, `inside`, `matches`, patterns, streaming concatenation, `new`, tagged unions, postfix and `dist`, and `let`.
 - A constant expression reads a cast, `inside` and a streaming concatenation through the typing layer (the row of the expressions says where).
 

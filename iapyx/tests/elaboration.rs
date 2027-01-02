@@ -26742,9 +26742,9 @@ fn size_casts_are_read_by_the_typing_layer_where_a_constant_is_read() {
 ///
 /// A cast to a type of another number of elements is no assignment, and the
 /// bit-stream cast it would be (§6.24.3) is not read yet: it is reported at
-/// the cast and the parameter takes no value. A process holds no cast that
-/// gives an unpacked array or struct: a cast to such a type and a `const'`
-/// cast of one are each reported as not elaborated, at the cast.
+/// the cast and the parameter takes no value. In a process, a cast to an
+/// unpacked typedef and a `const'` cast of a local array are each reported
+/// as not elaborated at the cast.
 #[test]
 fn a_cast_to_an_equivalent_unpacked_type_is_read_where_a_constant_is_read() {
     for (body, expected) in [

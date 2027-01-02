@@ -226,11 +226,9 @@ impl Elaborator<'_> {
             .operand_type(ctx, node, Code::Assignment)
             .is_some_and(|ty| ty.is_aggregate())
         {
-            // A constant expression reads the cast of an unpacked array or
-            // struct to its own type (IEEE 1800 §6.22.2, §6.24.1). A process
-            // holds no cast that gives one: `cast_target` refuses a type
-            // that is one, which leaves `const'`, whose type is its
-            // operand's.
+            // `cast_target` already refused explicit unpacked targets. Only
+            // `const'` can give the operand's aggregate type here (§6.24.1).
+            // A hierarchical operand goes through `check_cast_operand` later.
             let what = "a `const` cast of an unpacked array or struct";
             self.unsupported(Section::SvExpressions, loc, what);
         }

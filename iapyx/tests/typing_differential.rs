@@ -6424,6 +6424,33 @@ fn casts_to_an_equivalent_unpacked_type_match_the_plain_assignment() {
     );
 }
 
+/// The cast and plain assignment keep the first two rows in left-to-right
+/// order (§6.24.1, §7.6, §7.10.5). Verilator 5.054 reverses each row on
+/// assignment when its range changes direction inside a queue. Icarus
+/// Verilog 13.0 rejects the declarations.
+#[test]
+fn a_queue_cast_keeps_element_order_when_the_bound_and_ranges_change() {
+    let cast = "function automatic int f();
+        int b[$][3:2] = '{'{7, 9}, '{4, 5}, '{1, 2}};
+        int a[$:1][0:1];
+        a = type(a)'(b);
+        return 100 * a.size() + 10 * a[0][0] + a[0][1];
+    endfunction";
+    let plain = cast.replace("type(a)'(b)", "b");
+    for function in [cast, &plain] {
+        let scope = typing_common::scope_of_sv(function);
+        assert_eq!(typing_common::eval_sv(&scope, "f()").to_i128(), Some(279));
+    }
+    if have_reference("verilator", "check the order of a queue's array elements") {
+        let dir = Scratch::new("iapyx-typing-differential", "queue-cast");
+        let source = format!(
+            "module top; {plain} initial begin $display(\"result %0d\", f()); $finish; end endmodule\n"
+        );
+        let output = run_verilator(&dir, "queue_cast", &source);
+        assert!(output.lines().any(|line| line == "result 297"), "{output}");
+    }
+}
+
 /// What each reference says of a cast of an unpacked array or struct to its
 /// own type (IEEE 1800-2017 §6.24.1), which this crate reads: Verilator
 /// 5.054 takes the operand of a cast for a number and does not cast a

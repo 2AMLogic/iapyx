@@ -333,16 +333,19 @@ impl Evaluator<'_> {
         if let Some(message) = cast_type.cast_operand_error(&operand_type) {
             return self.error(inner.text_range(), message);
         }
-        // An unpacked array or struct whose type matches the cast's or is
-        // equivalent to it is assignment compatible with it, so the cast
-        // gives what a variable of its type holds once assigned the operand
-        // (IEEE 1800-2017 §6.22.1, §6.22.2, §6.24.1): the operand's parts in
-        // their order, under the bounds the cast's type declares.
-        if cast_type.is_aggregate()
-            && operand_type.is_aggregate()
-            && (cast_type.matches_type(&operand_type)
-                || cast_type.equivalent_element(&operand_type))
-        {
+        if operand_type.is_aggregate() {
+            // Equivalent types include matching types (§6.22.2). Bit-stream
+            // casts (§6.24.3) and changes of array kind (§7.6) remain unread.
+            if !cast_type.is_aggregate() || !cast_type.equivalent_element(&operand_type) {
+                return self.unsupported(node.text_range(), UNREAD_AGGREGATE_CAST);
+            }
+            // The operand was already typed in SELF. Repeating that walk
+            // for a type query would double the work at each nested cast.
+            if !want {
+                return Evaluated::new(cast_type, None);
+            }
+            // Convert as an assignment to the cast's type (§6.24.1),
+            // keeping the parts in order under the destination's bounds.
             let evaluated = read(self, SELF);
             if evaluated.ty == DataType::Error {
                 return Self::poison();
@@ -359,13 +362,6 @@ impl Evaluator<'_> {
             }
             let value = evaluated.value.map(|value| value.convert_to(&cast_type));
             return Evaluated::new(cast_type, value);
-        }
-        if operand_type.is_aggregate() {
-            // A cast of an aggregate to any other type is a bit-stream cast
-            // (§6.24.3) or changes the kind of an array (§7.6), neither of
-            // which is read yet; the operand would otherwise keep its
-            // aggregate value under the cast's type.
-            return self.unsupported(node.text_range(), UNREAD_AGGREGATE_CAST);
         }
         if !cast_type.is_integral() && !cast_type.is_real() && cast_type != DataType::String {
             return self.error(
