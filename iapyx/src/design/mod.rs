@@ -96,7 +96,9 @@ pub use clocking::{
     ClockingBlock, ClockingDirection, ClockingSignal, ClockingSkew, ClockingVar, SkewDelay,
 };
 pub use diagnostic::{render_all, Code, Diagnostic, Note, Section, Severity};
-pub use expr::{BinaryOp, Callee, CastForm, CastTarget, Const, Expr, ExprKind, Select, UnaryOp};
+pub use expr::{
+    BinaryOp, Callee, CastForm, CastTarget, Const, Expr, ExprKind, PatternElement, Select, UnaryOp,
+};
 pub(crate) use ports::{PortBinding, PortSelect};
 pub use source::{Expansion, Loc, Place, Position, SourceUnit, Sources};
 pub use specify::{
@@ -1895,6 +1897,7 @@ impl Design {
             | ExprKind::Ref(_)
             | ExprKind::Scope(_)
             | ExprKind::Concat(_)
+            | ExprKind::PatternTarget { .. }
             | ExprKind::Replicate { .. }
             | ExprKind::Select { .. }
             | ExprKind::Clockvar(_)
@@ -1986,6 +1989,14 @@ impl Design {
             ExprKind::Concat(parts) => {
                 out.push('{');
                 self.write_list(out, parts, 1);
+                out.push('}');
+            }
+            // The targets in order say all the write does: two arrays that are
+            // assignment compatible have equivalent elements (§7.6).
+            ExprKind::PatternTarget { elements, .. } => {
+                let targets: Vec<ExprId> = elements.iter().map(|one| one.target).collect();
+                out.push_str("'{");
+                self.write_list(out, &targets, 1);
                 out.push('}');
             }
             ExprKind::Replicate { count, parts } => {
@@ -2535,6 +2546,7 @@ impl Design {
             | ExprKind::Binary { .. }
             | ExprKind::Conditional { .. }
             | ExprKind::Concat(_)
+            | ExprKind::PatternTarget { .. }
             | ExprKind::Replicate { .. }
             | ExprKind::Select { .. }
             | ExprKind::Call { .. }

@@ -59,6 +59,13 @@ impl PatternTarget {
         self.node.text_range()
     }
 
+    /// What is written at each position of the pattern, without its key.
+    pub(crate) fn values(&self) -> impl Iterator<Item = SyntaxNode> + use<> {
+        self.pattern
+            .items()
+            .filter_map(|item| item.value()?.node().cloned())
+    }
+
     /// The names the pattern assigns, through the patterns written as its
     /// members, in source order.
     pub(crate) fn paths(&self) -> impl Iterator<Item = SyntaxNode> + use<> {
@@ -87,6 +94,16 @@ pub(crate) struct PatternWrite {
     pub(crate) members: Vec<Member>,
 }
 
+/// Who says whether the names a pattern assigns can be written.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Writable {
+    /// The evaluator, for the variables of a function body.
+    Checked,
+    /// Elaboration, which reads it from the objects the names lower to: a
+    /// continuous assignment writes nets.
+    ByElaboration,
+}
+
 /// The error of an operator applied to a pattern target: `+=`, `++` and the
 /// like read the left-hand side, and a pattern there has no value (IEEE
 /// 1800-2017 §10.9, §11.4.1).
@@ -105,9 +122,28 @@ impl Evaluator<'_> {
         target: &PatternTarget,
         value: Option<&SyntaxNode>,
     ) -> Option<PatternWrite> {
+        self.check_pattern_write(target, value, Writable::Checked)
+    }
+
+    /// [`Self::check_pattern_target`] for a write of a process or of a
+    /// continuous assignment, whose targets elaboration has lowered.
+    pub(crate) fn check_lowered_pattern_target(
+        &mut self,
+        target: &PatternTarget,
+        value: &SyntaxNode,
+    ) -> Option<PatternWrite> {
+        self.check_pattern_write(target, Some(value), Writable::ByElaboration)
+    }
+
+    fn check_pattern_write(
+        &mut self,
+        target: &PatternTarget,
+        value: Option<&SyntaxNode>,
+        writable: Writable,
+    ) -> Option<PatternWrite> {
         let members = self.pattern_target_items(&target.pattern)?;
         let source = self.pattern_target_source(target, value)?;
-        self.pattern_target_members(target, &members, source)
+        self.pattern_target_members(target, &members, source, writable)
     }
 
     /// The members of a pattern target: at least one, each at its position
@@ -251,13 +287,14 @@ impl Evaluator<'_> {
         target: &PatternTarget,
         members: &[ast::Expr],
         source: DataType,
+        writable: Writable,
     ) -> Option<PatternWrite> {
         let at = target.pattern.syntax().text_range();
         let elements = self.pattern_target_elements(at, &source, members.len())?;
         let mut written = Vec::with_capacity(members.len());
         let mut valid = true;
         for (member, element) in members.iter().zip(&elements) {
-            match self.pattern_target_member(member, element) {
+            match self.pattern_target_member(member, element, writable) {
                 Some(member) => written.push(member),
                 None => valid = false,
             }
@@ -361,7 +398,12 @@ impl Evaluator<'_> {
     /// One member of a pattern target, which takes a value of `element`: a
     /// variable of a bit-stream type that `element` can be assigned to and
     /// that has as many bits (§10.9, §6.24.3), or a pattern of such.
-    fn pattern_target_member(&mut self, member: &ast::Expr, element: &DataType) -> Option<Member> {
+    fn pattern_target_member(
+        &mut self,
+        member: &ast::Expr,
+        element: &DataType,
+        writable: Writable,
+    ) -> Option<Member> {
         let (at, text) = (member.text_range(), member.text());
         let node = member.node();
         if let Some(nested) = node.and_then(PatternTarget::cast) {
@@ -377,7 +419,7 @@ impl Evaluator<'_> {
                 None => element.clone(),
             };
             return self
-                .pattern_target_members(&nested, &members, source)
+                .pattern_target_members(&nested, &members, source, writable)
                 .map(Member::Pattern);
         }
         match node.map(SyntaxNode::kind) {
@@ -399,7 +441,7 @@ impl Evaluator<'_> {
             }
         }
         let path = ast::PathExpr::from_syntax(node?.clone());
-        if !self.check_writable(&path) {
+        if writable == Writable::Checked && !self.check_writable(&path) {
             return None;
         }
         let typed = self.type_with_array_target(path.syntax(), None);

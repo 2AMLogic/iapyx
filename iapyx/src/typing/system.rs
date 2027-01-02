@@ -18,11 +18,11 @@ use iapyx_value::{Bit, Sign, Vec4};
 use crate::format::{self, Argument};
 use crate::typing::data_type::{ArrayDimension, DataType, Range};
 use crate::typing::evaluator::{Evaluated, Evaluator};
-use crate::typing::expr::integral_bits;
+use crate::typing::expr::{index_number, integral_bits};
 use crate::typing::methods::compare_assoc_keys;
 use crate::typing::value::{convert_bits, narrow_single, widen_single, Value};
 
-/// The type `$clog2`, `$bits` and the array query functions give: `int`.
+/// The `int` result of `$clog2`, `$bits` and the two dimension counts.
 fn int(number: i128) -> Evaluated {
     Evaluated::new(DataType::int(), Some(Value::int(number, 32, Sign::Signed)))
 }
@@ -743,7 +743,7 @@ pub(crate) fn count_matching_bits(bits: &Vec4, controls: &[Bit]) -> u32 {
 
 /// A dimension of a type, for the array query functions.
 #[derive(Clone, Copy, Debug)]
-pub(crate) enum Dimension {
+enum Dimension {
     Fixed(Range),
     /// A string value's descending packed bit range, before reading its bytes.
     PackedString,
@@ -753,101 +753,50 @@ pub(crate) enum Dimension {
     Unbounded,
 }
 
-/// What an array query function answers of the dimensions of a type
-/// (IEEE 1800-2017 §20.7).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ArrayQuery {
-    /// The value of the function.
-    Value(i128),
-    /// `$size` of a dimension whose size is not constant. A legal runtime
-    /// query can be typed without a value.
-    NotConstant,
-    /// The dimension asked for is beyond those of the type.
-    Fewer { count: usize },
-}
-
-/// The value an array query function gives of the dimensions of a type
-/// (IEEE 1800-2017 §20.7). `dimensions` holds the unpacked ones first and
-/// the packed ones after, `unpacked` of them unpacked, and `number` the
-/// dimension asked for, 1 the outermost; `None` when no dimension is
-/// written, which reads dimension 1, and a type with no dimension as one
-/// element. `name` is the function's without its `$`.
-pub(crate) fn array_query(
-    name: &str,
-    dimensions: &[Dimension],
-    unpacked: usize,
-    number: Option<usize>,
-) -> ArrayQuery {
-    if name == "dimensions" {
-        return ArrayQuery::Value(dimensions.len() as i128);
-    }
-    if name == "unpacked_dimensions" {
-        return ArrayQuery::Value(unpacked as i128);
-    }
-    let index = match number {
-        Some(number) => number.checked_sub(1),
-        None if dimensions.is_empty() => {
-            // A type with no dimension is one element, asked without a
-            // dimension.
-            return ArrayQuery::Value(if name == "size" { 1 } else { 0 });
-        }
-        None => Some(0),
-    };
-    let Some(dimension) = index.and_then(|index| dimensions.get(index)) else {
-        return ArrayQuery::Fewer {
-            count: dimensions.len(),
-        };
-    };
-    query_bound(name, *dimension)
-}
-
-/// The result for a single selected dimension.
-fn query_bound(name: &str, dimension: Dimension) -> ArrayQuery {
+/// The result for a selected dimension (IEEE 1800-2017 §20.7), or
+/// `None` when the answer needs a length that is unavailable.
+fn query_bound(name: &str, dimension: Dimension) -> Option<i128> {
     let range = match dimension {
         // A dynamic array and a queue index their elements from 0 (IEEE
         // 1800-2017 §7.5.1, §7.10.1), so the dimension is `[0:size-1]`, which
         // names no element where the array holds none.
         Dimension::Dynamic(size) => {
             return match name {
-                "size" => size.map_or(ArrayQuery::NotConstant, |size| {
-                    ArrayQuery::Value(size as i128)
-                }),
-                "left" | "low" => ArrayQuery::Value(0),
+                "size" => size.map(|size| size as i128),
+                "left" | "low" => Some(0),
                 // An unavailable length leaves the upper bound unknown; only
                 // a known length, empty included, gives `size - 1`.
-                "right" | "high" => size.map_or(ArrayQuery::NotConstant, |size| {
-                    ArrayQuery::Value(size as i128 - 1)
-                }),
+                "right" | "high" => size.map(|size| size as i128 - 1),
                 // IEEE 1800-2017 §20.7 specifies -1 at every length.
-                _ => ArrayQuery::Value(-1),
+                _ => Some(-1),
             };
         }
         Dimension::Unbounded => {
             return match name {
-                "size" => ArrayQuery::NotConstant,
-                "left" | "low" => ArrayQuery::Value(0),
-                "right" | "high" => ArrayQuery::Value(-1),
-                _ => ArrayQuery::Value(1),
+                "size" => None,
+                "left" | "low" => Some(0),
+                "right" | "high" => Some(-1),
+                _ => Some(1),
             }
         }
         Dimension::PackedString => {
             return match name {
-                "right" | "low" => ArrayQuery::Value(0),
-                "increment" => ArrayQuery::Value(1),
-                _ => ArrayQuery::NotConstant,
+                "right" | "low" => Some(0),
+                "increment" => Some(1),
+                _ => None,
             };
         }
         Dimension::Fixed(range) => range,
     };
     match name {
-        "size" => ArrayQuery::Value(range.right.abs_diff(range.left) as i128 + 1),
-        "left" => ArrayQuery::Value(range.left),
-        "right" => ArrayQuery::Value(range.right),
-        "high" => ArrayQuery::Value(range.left.max(range.right)),
-        "low" => ArrayQuery::Value(range.left.min(range.right)),
+        "size" => Some(range.right.abs_diff(range.left) as i128 + 1),
+        "left" => Some(range.left),
+        "right" => Some(range.right),
+        "high" => Some(range.left.max(range.right)),
+        "low" => Some(range.left.min(range.right)),
         // A dimension written `[left:right]` with `left` at or above
         // `right` counts up, as `[3:0]` does; `[0:3]` counts down (§20.7).
-        _ => ArrayQuery::Value(if range.left < range.right { -1 } else { 1 }),
+        _ => Some(if range.left < range.right { -1 } else { 1 }),
     }
 }
 
@@ -1481,10 +1430,9 @@ impl Evaluator<'_> {
 
     /// `$size`, `$left`, `$right`, `$high`, `$low`, `$increment`,
     /// `$dimensions` and `$unpacked_dimensions` over a dimension of a type
-    /// (IEEE 1800-2017 §20.7). Dimension 1 is the outermost, and the
-    /// dimension asked for shall be positive and within the type's. It is
-    /// constant where the query is; a query the design runs takes any
-    /// expression (Syntax 20-8).
+    /// (IEEE 1800-2017 §20.7). Dimension 1 is the outermost. The selector
+    /// must be constant where the query is constant and can be a runtime
+    /// expression otherwise (Syntax 20-8).
     /// A dynamic array and a queue index their elements from 0 (IEEE
     /// 1800-2017 §7.5.1, §7.10.1): where a value is asked for and the
     /// argument is an expression, the elements it holds give the outermost
@@ -1533,8 +1481,14 @@ impl Evaluator<'_> {
                 ),
             );
         }
+        match name {
+            "dimensions" => return int(dimensions.len() as i128),
+            "unpacked_dimensions" => return int(unpacked as i128),
+            _ => {}
+        }
+        let result = |value| Evaluated::new(DataType::integer(), value);
         let number = match rest {
-            [] => None,
+            [] => 1,
             [dimension] => {
                 let selector_required = self
                     .skipped_reads
@@ -1581,7 +1535,7 @@ impl Evaluator<'_> {
                 if !evaluated.ty.is_integral() || evaluated.is_type {
                     return self.error(
                         dimension.syntax().text_range(),
-                        "the dimension shall be a positive constant",
+                        "the dimension shall be an integral expression",
                     );
                 }
                 let folds = !runs
@@ -1605,7 +1559,7 @@ impl Evaluator<'_> {
                         };
                         let mut bounds = dimensions.iter().take(count).map(|&dim| {
                             matches!(dim, Dimension::Dynamic(_) | Dimension::PackedString)
-                                && query_bound(name, dim) == ArrayQuery::NotConstant
+                                && query_bound(name, dim).is_none()
                         });
                         let first = bounds.next().unwrap_or(false);
                         let needs_arguments = self.scope.is_constant_function()
@@ -1625,29 +1579,37 @@ impl Evaluator<'_> {
                             site.value_query_args.push(arg.syntax().clone());
                         }
                     }
-                    return Evaluated::new(DataType::int(), None);
+                    return result(None);
                 }
-                match evaluated
-                    .value
-                    .and_then(|value| value.to_i128())
-                    .and_then(|number| usize::try_from(number).ok())
-                {
-                    Some(number) if number > 0 => Some(number),
-                    _ => {
-                        return self.array_dimension_error(
-                            dimension.syntax().text_range(),
-                            "the dimension shall be a positive constant",
-                            want,
-                        )
-                    }
-                }
+                // A wide selector can still denote a small dimension. Overflow
+                // in either direction is outside every possible array.
+                let number = match evaluated.value {
+                    Some(Value::Int(bits, sign)) => index_number(&bits, sign).unwrap_or_else(Some),
+                    _ => None,
+                };
+                let Some(number) = number else {
+                    return self.array_dimension_error(
+                        dimension.syntax().text_range(),
+                        "the dimension shall be a known integer",
+                        want,
+                    );
+                };
+                number
             }
             _ => return self.error(range, format!("`${name}` takes one or two arguments")),
         };
-        let selected = number.unwrap_or(1) - 1;
+        // §20.7 gives 'x both for an out-of-range selector and when
+        // $dimensions is zero, even with the selector omitted.
+        let Some(dimension) = usize::try_from(number)
+            .ok()
+            .and_then(|number| number.checked_sub(1))
+            .and_then(|index| dimensions.get_mut(index))
+        else {
+            return result(Some(Value::unknown(32, Sign::Signed)));
+        };
         // A query on an expression may select a dynamic array or queue
         // dimension only at dimension 1 (§20.7.1).
-        if selected > 0 && matches!(dimensions.get(selected), Some(Dimension::Dynamic(_))) {
+        if number > 1 && matches!(dimension, Dimension::Dynamic(_)) {
             let message = if name == "size" {
                 format!(
                     "the size of a dimension of `{}` is not constant",
@@ -1664,21 +1626,17 @@ impl Evaluator<'_> {
         }
         // Resolve the dimension before reading the argument. Type-determined
         // queries must not evaluate an expression that happens to be an array.
-        let runtime_length = matches!(
-            dimensions.get(selected),
-            Some(Dimension::Dynamic(_) | Dimension::PackedString)
-        );
-        let mut answer = array_query(name, &dimensions, unpacked, number);
-        if want && runtime_length && answer == ArrayQuery::NotConstant {
-            if let Err(reported) = self.read_dimension(arg, &mut dimensions[selected]) {
+        let runtime_length = matches!(dimension, Dimension::Dynamic(_) | Dimension::PackedString);
+        let mut answer = query_bound(name, *dimension);
+        if want && runtime_length && answer.is_none() {
+            if let Err(reported) = self.read_dimension(arg, dimension) {
                 return reported;
             }
-            answer = array_query(name, &dimensions, unpacked, number);
+            answer = query_bound(name, *dimension);
         }
         match answer {
-            ArrayQuery::Value(value) => int(value),
-            // A legal runtime size query has type int even without a value.
-            ArrayQuery::NotConstant if !want && runtime_length => {
+            Some(value) => result(Some(Value::int(value, 32, Sign::Signed))),
+            None if !want && runtime_length => {
                 // The selected bound needs the argument's runtime length, so
                 // a skipped read of it is a value read (§11.4.11).
                 if let Some(reads) = &self.skipped_reads {
@@ -1688,10 +1646,10 @@ impl Evaluator<'_> {
                         .value_query_args
                         .push(arg.syntax().clone());
                 }
-                Evaluated::new(DataType::int(), None)
+                result(None)
             }
             // Legal at run time: an optional constant fold may fall back.
-            ArrayQuery::NotConstant if runtime_length => {
+            None if runtime_length => {
                 self.diags.runtime_value_error(
                     arg.syntax().text_range(),
                     format!(
@@ -1701,22 +1659,12 @@ impl Evaluator<'_> {
                 );
                 Self::poison()
             }
-            ArrayQuery::NotConstant => self.error(
+            None => self.error(
                 arg.syntax().text_range(),
                 format!(
                     "the size of a dimension of `{}` is not constant",
                     evaluated.ty
                 ),
-            ),
-            ArrayQuery::Fewer { count } => self.array_dimension_error(
-                arg.syntax().text_range(),
-                format!(
-                    "`{}` has {count} dimension{}, not {}",
-                    evaluated.ty,
-                    if count == 1 { "" } else { "s" },
-                    number.unwrap_or(1)
-                ),
-                want,
             ),
         }
     }

@@ -34,6 +34,12 @@ const TYPE_COMPARISONS: &str = "`==`, `!=`, `===` or `!==`";
 /// The report of a type reference that stands where a value is read.
 pub(super) const TYPE_AS_VALUE: &str = "`type ( expression )` is a type, not a value: it is compared with another `type ( expression )` by `==`, `!=`, `===` or `!==`, or in a `case`";
 
+/// The report of a packed dimension after a type reference, which the grammar
+/// does not give it (IEEE 1800-2017 §6.23, Annex A.2.2.1). Elaboration and the
+/// typing layer read the same declarations, so both say it in these words and
+/// under one code, and it is reported once whichever reads it first.
+pub(crate) const TYPE_OPERATOR_RANGE: &str = "the type operator takes no range";
+
 /// The parts of a type as a declaration writes them, before the names.
 #[derive(Default)]
 struct TypeParts {
@@ -46,6 +52,9 @@ struct TypeParts {
     /// A struct, a union or an enum written in place, or the type of a
     /// `DATA_TYPE` node.
     record: Option<DataType>,
+    /// The type is a `type ( ... )` reference, which takes no packed
+    /// dimension.
+    type_operator: bool,
     /// Keep the position of a type name for source-order checks.
     named: Option<SyntaxNode>,
 }
@@ -532,6 +541,16 @@ impl Evaluator<'_> {
                 });
                 TypeStep::More
             }
+            // A `type_reference` is a whole `data_type`, with no packed
+            // dimension after it (IEEE 1800-2017 §6.23, Annex A.2.2.1). The
+            // first one is reported, and no bound is read.
+            SyntaxKind::DIMENSION if parts.type_operator => {
+                if parts.record != Some(DataType::Error) {
+                    self.error(child.text_range(), TYPE_OPERATOR_RANGE);
+                    parts.record = Some(DataType::Error);
+                }
+                TypeStep::More
+            }
             SyntaxKind::DIMENSION => {
                 if let Some(range) = self.range_of(child) {
                     parts.dims.push(range);
@@ -549,6 +568,7 @@ impl Evaluator<'_> {
             }
             SyntaxKind::DATA_TYPE => {
                 parts.record = self.type_in(child);
+                parts.type_operator = child.child_node(SyntaxKind::TYPE_EXPR).is_some();
                 TypeStep::More
             }
             SyntaxKind::STRUCT_DECL | SyntaxKind::UNION_DECL | SyntaxKind::ENUM_DECL => {
@@ -561,6 +581,7 @@ impl Evaluator<'_> {
             }
             SyntaxKind::TYPE_EXPR => {
                 parts.record = Some(self.type_reference(child));
+                parts.type_operator = true;
                 TypeStep::More
             }
             SyntaxKind::CLASS_TYPE => {

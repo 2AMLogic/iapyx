@@ -61,7 +61,8 @@ hierarchy, `u.f(1)`, which the call writes as it was written. A dynamic
 `$cast` call records whether it is a task or a function (§6.24.2). The
 function form includes `void'($cast(dst, src));`, which discards the return
 value. An expression can also be a
-`min:typ:max` triple; or
+`min:typ:max` triple; an assignment pattern as the left-hand side of an
+assignment, `ExprKind::PatternTarget` (IEEE 1800-2017 §10.9); or
 an unread expression, which elaboration reports where it stands. A
 statement is one of the statements of Verilog-2005 (IEEE 1364-2005
 clause 9): assignments with their intra-assignment timing control,
@@ -104,6 +105,18 @@ An integer atom allows one more select for its bits (§7.4.1). Thus
 `pk[1][2][0]` for `logic [1:0][3:0] pk` and `v[1][0]` for `logic [3:0] v`
 are errors at the target. A hierarchical target is checked once its name
 resolves.
+
+An assignment pattern as a target, `'{a, b} = c;` or `a_t'{a, b} = c;`
+(IEEE 1800-2017 §10.9, A.8.5), is the left-hand side of one assignment whose
+right-hand side is the whole value. `ExprKind::PatternTarget` holds the
+unpacked array type it takes apart, the one written or that of the value,
+and for each target, in the order written, the index of its element in the
+first dimension of that type. The kernel evaluates the right-hand side once,
+as a value of that type, before it writes any target (§10.4.1). A nonblocking
+assignment keeps the value of the time the statement ran (§10.4.2). The value
+is assigned to the type by position from the left bound (§7.6), so
+`int c[5:4]` gives `a_t'{a, b}` of `typedef int a_t[2]` its `c[5]` as element
+0. A target that is a pattern takes its own element apart in the same way.
 
 Indexing a `string` selects a byte (§6.16). As in a constant function,
 iapyx accepts assignments to a bit or part of that byte, such as
@@ -461,9 +474,10 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   two-state operands, or a nested concatenation or replication. A cast to
   a data type has that type's state. A `signed'` or `unsigned'` cast keeps
   the state its operand would give a concatenation. A call has the state
-  of its result, an `int` for `$bits`, `$clog2`, the bit counts and the
-  array query functions, an `integer` for `$rtoi` and a `time` for
-  `$realtobits`, and a constant function's declared return type. A bare number literal gives
+  of its result. `$bits`, `$clog2`, the bit counts and the two dimension
+  counts return `int`. The six queries of a single dimension and `$rtoi`
+  return `integer`, and `$realtobits` returns `time`. A constant function
+  has its declared return type. A bare number literal gives
   four-state behavior (§5.7), including when selected by a min:typ:max
   expression or kept by a signing cast. An operand is also four-state if its
   evaluation produces an unknown bit that a later operation may mask, or if
@@ -651,7 +665,11 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   type or of a type parameter, and of the width of another integral value
   (IEEE 1800-2017 §20.7): the unpacked dimensions first and the packed
   ones after, an integer type's implicit bit range included, and dimension
-  1 the outermost. A query of a fixed-size function result reads the
+  1 the outermost. The first six return a signed four-state `integer`.
+  An out-of-range selector or an operand with zero dimensions gives 32 X
+  bits (§20.7). Omitting the selector requests dimension 1. The two counts
+  still give zero for a scalar `bit` or a `real`.
+  A query of a fixed-size function result reads the
   return shape without executing the function. A string value is read from
   the value as the packed constant of its characters, with a minimum of
   one packed byte for an empty string, and a type parameter written with a
