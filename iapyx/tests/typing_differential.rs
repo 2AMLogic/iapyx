@@ -10539,6 +10539,103 @@ fn a_disable_of_a_labelled_statement_matches_verilator_at_runtime() {
     );
 }
 
+/// Constant functions whose `for` header holds several declarations, each
+/// with a type of its own (IEEE 1800-2017 §12.7.1, Annex A.6.8
+/// `for_variable_declaration`): a type named by a typedef after a comma,
+/// one first, a name alone that goes on with the type before it, and `var`
+/// before each type. `f` is the function of #1510 as it is written there.
+/// The others tell a variable of the named type from one of the type before
+/// it: by its width, by the value a `byte` wraps to, by the initializers
+/// running once and in the order written, and by a later one reading an
+/// earlier variable. All results have the return type `int`.
+const FOR_HEADER_TYPES: &str = "typedef int row_t[2]; typedef byte b_t; \
+    function automatic int f(); \
+      for (int i = 0, b_t k = 2, m = 3, row_t r = '{1, 2}; i < 1; i++) \
+        return $bits(i) + $bits(k) + $bits(m) + 10 * r[0] + r[1]; \
+      return -1; \
+    endfunction \
+    function automatic int fh_five(); \
+      for (int i = 0, j = 1, b_t k = 2, m = 3, bit c = 1; i < 1; i++) \
+        return $bits(i) + 2 * $bits(j) + 4 * $bits(k) + 8 * $bits(m) + 1000 * $bits(c) \
+          + j + 10 * k + 100 * m + 10000 * c; \
+      return -1; \
+    endfunction \
+    function automatic int fh_once(); int s = 0; \
+      for (int i = 0, b_t k = 2, m = 3; i < 3; i++) begin k++; s = 10 * k + m; end \
+      return s; \
+    endfunction \
+    function automatic int fh_wraps(); int s = 0; \
+      for (int i = 0, b_t k = 127, m = 127; i < 1; i++) begin k++; m += 2; s = 1000 * k + m; end \
+      return s; \
+    endfunction \
+    function automatic int fh_order(); \
+      for (int i = 4, b_t k = i + 1, m = k + 1, bit c = m[0]; i < 5; i++) \
+        return 100 * k + 10 * m + c; \
+      return -1; \
+    endfunction \
+    function automatic int fh_first(); int s = 0; \
+      for (b_t k = 2, int i = 0, row_t r = '{3, 4}; i < 2; i++) begin k += r[i]; s = 100 * $bits(k) + k; end \
+      return s; \
+    endfunction \
+    function automatic int fh_var(); \
+      for (var int i = 0, var b_t k = 2, m = 3; i < 1; i++) return $bits(k) + $bits(m) + k + m; \
+      return -1; \
+    endfunction \
+    function automatic int fh_copy(); row_t src = '{5, 6}; \
+      for (int i = 0, row_t r = src; i < 1; i++) return 10 * r[0] + r[1] + 100 * $size(r); \
+      return -1; \
+    endfunction";
+
+/// A `for` header with declarations of several types in a constant function
+/// (IEEE 1800-2017 §12.7.1, Annex A.6.8), the functions of
+/// [`FOR_HEADER_TYPES`] run by Verilator 5.054 at run time. `f()` is 60 as
+/// #1510 writes it: 32 bits of `i`, 8 of `k`, 8 of `m`, which a name alone
+/// after `b_t k = 2` declares as a `b_t`, and the two elements of the
+/// pattern. The value is checked here before Verilator is asked, so a run
+/// without it still holds it. Icarus Verilog 13.0 refuses a `for` header
+/// that declares more than one variable, so it is not asked;
+/// `tests/elaboration_differential/for_header_declarations.rs` pins that.
+#[test]
+fn for_headers_that_declare_several_types_match_verilator_at_runtime() {
+    let scope = typing_common::scope_of_sv(FOR_HEADER_TYPES);
+    let ours = [
+        ("f()", 60),
+        ("fh_five()", 11_513),
+        ("fh_once()", 53),
+        ("fh_wraps()", -128_127),
+        ("fh_order()", 560),
+        ("fh_first()", 809),
+        ("fh_var()", 21),
+        ("fh_copy()", 256),
+    ];
+    for (call, value) in ours {
+        assert_eq!(
+            typing_common::eval_sv(&scope, call).to_i128(),
+            Some(value),
+            "{call}"
+        );
+    }
+    if !have_reference(
+        "verilator",
+        "compare a `for` header that declares several types",
+    ) {
+        return;
+    }
+    let fixture = Fixture {
+        language: Language::SystemVerilog,
+        declarations: "",
+        functions: FOR_HEADER_TYPES,
+    };
+    let cases = cases_of(&ours.map(|(call, _)| call));
+    compare_at_runtime(
+        &["verilator"],
+        "for-header-types",
+        "calls of a function whose `for` header declares several types",
+        &fixture,
+        &cases,
+    );
+}
+
 /// An assignment pattern as an actual argument of a call takes the type of
 /// the formal argument (IEEE 1800-2017 §10.9, §13.5). Neither reference
 /// reads such a call as a constant; Verilator reads the forms at run time,
