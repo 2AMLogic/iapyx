@@ -6645,21 +6645,84 @@ fn a_runtime_count_in_a_connection_can_repeat_strings_but_not_bits() {
     }
 }
 
+/// A constant function that assigns a concatenation (IEEE 1364-2005 §9.2,
+/// Annex A.8.5; IEEE 1800-2017 §10.4.1, §11.4.12) gives elaboration its
+/// value wherever a constant is needed: a parameter, the condition of a
+/// generate construct, the range of a net, the range of an array of
+/// instances and the bounds of a part select of a connection. `split(13)`
+/// gives `r` the bits `2'b11` and `q` the bits `2'b01`, and returns `q`.
+#[test]
+fn a_constant_function_that_assigns_a_concatenation_gives_elaboration_its_value() {
+    let text = "module leaf(input wire p); endmodule
+         module quad(input wire [3:0] p); endmodule
+         module top;
+           function integer split(input integer a);
+             reg [1:0] r, q;
+             begin {r, q} = a; split = q; end
+           endfunction
+           function integer carry(input [3:0] a, input [3:0] b);
+             reg c; reg [3:0] s;
+             begin {c, s} = a + b; carry = {c, s}; end
+           endfunction
+           localparam integer Q = split(13);
+           localparam integer C = carry(4'd9, 4'd8);
+           wire [C:0] w;
+           if (split(13) == 1) begin : taken wire ok; end
+           else begin : untaken wire ok; end
+           leaf u[split(7):0](.p(w[split(7):0]));
+           quad v(.p(w[split(7) +: 4]));
+         endmodule";
+    for (language, found) in both_languages(text) {
+        assert!(
+            found.diagnostics.is_empty(),
+            "{language}: {}",
+            found.render()
+        );
+        assert!(found.design.is_complete(), "{language}");
+        let value = |path: &str| match &found.design.object(object(&found, path)).kind {
+            ObjKind::Param { value, .. } => value.clone().unwrap_or_else(|| panic!("`{path}`")),
+            other => panic!("`{path}` is {other:?}"),
+        };
+        assert_eq!(displayed(&value("top.Q")), "1", "{language}");
+        // 9 + 8 is read in the five bits of `{c, s}`, so the carry is kept.
+        assert_eq!(displayed(&value("top.C")), "17", "{language}");
+        assert!(found.design.find("top.taken.ok").is_some(), "{language}");
+        assert!(found.design.find("top.untaken.ok").is_none(), "{language}");
+        // `split(7)` is 3: four instances, each given one bit of `w[3:0]`.
+        assert!(found.design.find("top.u[3]").is_some(), "{language}");
+        assert!(found.design.find("top.u[4]").is_none(), "{language}");
+    }
+}
+
 /// An optional fold of a port expression can fail even when its operand
 /// is constant. An array needs the actual width, so its evaluator reports
 /// the unsupported construct. A failed parameter has its own diagnostic.
+///
+/// The function the fold does not read assigns a streaming concatenation
+/// (IEEE 1800-2017 §11.4.14.3). The concatenation that stood here is read
+/// now
+/// (`a_constant_function_that_assigns_a_concatenation_gives_elaboration_its_value`),
+/// and nothing a constant function does not read is left that elaboration
+/// lowers without a word. So where the call is lowered to run, elaboration
+/// reports the stream once in its own words, and the fold adds nothing to
+/// that; where the value is needed, the report of the constant evaluator
+/// stands beside it or alone.
 #[test]
 fn a_connection_distinguishes_an_unread_constant_function_from_a_runtime_value() {
-    for (body, expected) in [
-        ("quad u(.p(w[f(3):0]));", None),
-        ("outl u(.p(w[f(3):0]));", None),
-        ("quad u(.p({f(3){1'b1}}));", None),
-        ("quad u(.p(w[0 +: f(3)]));", None),
-        ("quad u(.p(w[h(3):0]));", None),
-        ("leaf u[3:0](.p(w[f(3):0]));", Some(Code::Assignment)),
+    let unread = "a streaming concatenation as the target of an assignment in a constant function";
+    // The body, the code of what the constant evaluator reports, and
+    // whether elaboration lowers the call of `f` to run.
+    for (body, expected, lowered) in [
+        ("quad u(.p(w[f(3):0]));", None, true),
+        ("outl u(.p(w[f(3):0]));", None, true),
+        ("quad u(.p({f(3){1'b1}}));", None, true),
+        ("quad u(.p(w[0 +: f(3)]));", None, true),
+        ("quad u(.p(w[h(3):0]));", None, false),
+        ("leaf u[3:0](.p(w[f(3):0]));", Some(Code::Assignment), true),
         (
             "localparam integer Q = f(3); quad u(.p(w[Q:0]));",
             Some(Code::Unsupported),
+            false,
         ),
     ] {
         let text = format!(
@@ -6669,7 +6732,7 @@ fn a_connection_distinguishes_an_unread_constant_function_from_a_runtime_value()
              module top;
                function integer f(input integer a);
                  reg [1:0] r, q;
-                 begin {{r, q}} = a; f = q; end
+                 begin {{>>{{r, q}}}} = a; f = q; end
                endfunction
                function integer h(input integer a);
                  begin $display(a); h = a; end
@@ -6678,22 +6741,33 @@ fn a_connection_distinguishes_an_unread_constant_function_from_a_runtime_value()
                {body}
              endmodule"
         );
-        for (language, found) in both_languages(&text) {
-            if let Some(code) = expected {
-                let [error] = &found.diagnostics[..] else {
-                    panic!("{language}: {body}: {}", found.render());
-                };
-                assert_eq!(error.code, code, "{}", found.render());
-                assert!(error
-                    .message
-                    .contains("an assignment to a concatenation in a constant function"));
-            } else {
-                assert!(
-                    found.diagnostics.is_empty(),
-                    "{language}: {body}: {}",
-                    found.render()
-                );
-            }
+        let found = systemverilog(&text);
+        let (evaluated, lowering): (Vec<_>, Vec<_>) = found
+            .diagnostics
+            .iter()
+            .partition(|diagnostic| diagnostic.message.contains(unread));
+        // What elaboration says of the stream it does not lower.
+        assert_eq!(
+            lowering.len(),
+            usize::from(lowered),
+            "{body}: {}",
+            found.render()
+        );
+        for diagnostic in lowering {
+            assert_eq!(diagnostic.code, Code::Unsupported, "{}", found.render());
+            assert!(
+                diagnostic.message.contains("a streaming concatenation"),
+                "{}",
+                found.render()
+            );
+        }
+        if let Some(code) = expected {
+            let [error] = &evaluated[..] else {
+                panic!("{body}: {}", found.render());
+            };
+            assert_eq!(error.code, code, "{}", found.render());
+        } else {
+            assert!(evaluated.is_empty(), "{body}: {}", found.render());
         }
     }
 
